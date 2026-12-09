@@ -1481,6 +1481,26 @@ async def create_payment_intent(
     token = secrets.token_hex(16)
     final_amt = pricing["final_amount"]
 
+    # Guard against concurrent 100%-promo zero-cash intents while the first is settling
+    if (
+        final_amt <= 0.0
+        and pricing.get("promo_code_id")
+        and pricing.get("promo_discount_rub", 0.0) >= pricing.get("gross_amount", 0.0) > 0.0
+    ):
+        existing_open_promo = await session.scalar(
+            select(PaymentIntent.id).where(
+                PaymentIntent.user_id == user_id,
+                PaymentIntent.promo_code_id == pricing["promo_code_id"],
+                PaymentIntent.provider == "zero_cash",
+                PaymentIntent.status.in_(["pending", "settling", "paid"]),
+            )
+        )
+        if existing_open_promo is not None:
+            await session.rollback()
+            raise PlanNotEligibleError(
+                "Этот промокод со 100% скидкой уже использован или прямо сейчас активируется."
+            )
+
     if final_amt <= 0.0:
         intent_provider = "zero_cash"
         intent_status = "pending"
@@ -1533,7 +1553,17 @@ async def create_payment_intent(
     await session.commit()
 
     if final_amt <= 0.0 and bot:
-        await settle_payment_intent(session, bot, intent, payment_charge_id=f"zero_{intent.token}", notify_user=notify_user)
+        settle_res = await settle_payment_intent(
+            session, bot, intent, payment_charge_id=f"zero_{intent.token}", notify_user=notify_user
+        )
+        if not (settle_res and settle_res.get("settled")):
+            await session.execute(
+                update(PaymentIntent)
+                .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
+                .values(status="cancelled")
+            )
+            await session.commit()
+        await session.refresh(intent)
 
     return intent
 
@@ -10755,7 +10785,7 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery, bot: Bot):
                     await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счёт не найден. Пожалуйста, выбери тариф заново.")
                     return
                 if intent.provider != "telegram_pay":
-                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Этот счёт оформлен для другого способа оплаты.")
+                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверный провайдер оплаты.")
                     return
                 if intent.status not in ("pending", "authorized"):
                     await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счёт устарел или уже оплачен. Пожалуйста, выбери тариф заново.")
@@ -10763,14 +10793,14 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery, bot: Bot):
 
                 expected_amount = int(round(intent.final_amount * 100))
                 if pre_checkout_query.total_amount != expected_amount:
-                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Сумма счёта изменилась. Пожалуйста, выбери тариф заново.")
+                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная сумма счета.")
                     return
                 expected_currency = (getattr(intent, "currency", None) or "RUB").upper()
                 if currency != expected_currency:
-                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная валюта счёта.")
+                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная валюта счета.")
                     return
                 if from_uid and from_uid != intent.user_id:
-                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Этот счёт выставлен другому пользователю.")
+                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счет выставлен другому пользователю.")
                     return
 
                 now = msk_now()

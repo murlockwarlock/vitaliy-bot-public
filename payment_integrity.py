@@ -580,6 +580,7 @@ def get_effective_promo_discount(
     plan_id: int | None,
     *,
     spent_one_time_promo_ids: set[int] | None = None,
+    now: datetime | None = None,
 ) -> tuple[int, int | None]:
     """Single source of truth for effective promo discount across checkout, keyboards, and scheduler.
 
@@ -602,10 +603,11 @@ def get_effective_promo_discount(
     selected_promo_id: int | None = None
 
     if user_sub is not None and (getattr(user_sub, "discount_percent", 0) or 0) > 0:
+        ref_now = normalize_msk_naive(now) if now is not None else msk_now()
         is_expired_trial_promo = (
             getattr(user_sub, "plan_id", None) is None
             and getattr(user_sub, "end_date", None) is not None
-            and normalize_msk_naive(user_sub.end_date) <= msk_now()
+            and normalize_msk_naive(user_sub.end_date) <= ref_now
         )
         if not is_expired_trial_promo:
             banked_promo_id = getattr(user_sub, "discount_promo_code_id", None)

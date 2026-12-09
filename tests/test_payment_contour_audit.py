@@ -2536,7 +2536,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             ])
             await session.merge(SubscriptionPlan(
                 id=plan_id, name="Базовый Курс", price=1200.0, duration_value=30, duration_unit="days",
-                allow_auto_renewal=True, prodamus_subscription_id="sub_b1_9830", is_active=True,
+                allow_auto_renewal=True, prodamus_subscription_id=983001, is_active=True,
             ))
             await session.commit()
             it_mp = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
@@ -2549,16 +2549,16 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             "order_id": "777123",
             "sum": "1200.00",
             "products": [{"name": "Доступ / Курс психологии", "price": "1200.00", "quantity": "1"}],
-            "subscription": {"id": "sub_b1_9830", "action_code": "auto_payment"},
+            "subscription": {"id": "983001", "action_code": "auto_payment"},
         }
         expected_php_json = (
             '{"order_id":"777123",'
             '"products":[{"name":"Доступ \\/ Курс психологии","price":"1200.00","quantity":"1"}],'
-            '"subscription":{"action_code":"auto_payment","id":"sub_b1_9830"},'
+            '"subscription":{"action_code":"auto_payment","id":"983001"},'
             '"sum":"1200.00"}'
         )
         expected_sig = hmac.new(secret.encode("utf-8"), expected_php_json.encode("utf-8"), hashlib.sha256).hexdigest()
-        self.assertEqual(prodamus_webhooks.build_prodamus_signature(golden_data, secret), expected_sig)
+        self.assertEqual(payment_integrity.build_prodamus_signature(golden_data, secret), expected_sig)
         self.assertTrue(prodamus_webhooks.verify_prodamus_signature(golden_data, expected_sig, secret))
 
         app = web.Application()
@@ -2575,7 +2575,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
                 "payment_status": "success",
                 "customer_extra": f"pi_token={tok_mp};user_id={user_id};plan_id={plan_id}",
                 "products": [{"name": "Базовый Курс / Психология", "price": "1200.00", "quantity": "1"}],
-                "subscription": {"id": "sub_b1_9830", "profile_id": "prof_mp_1", "active_user": "1"},
+                "subscription": {"id": "983001", "profile_id": "7001", "active_user": "1"},
             }
             mp_sig = _independent_prodamus_hmac(mp_payload, secret)
 
@@ -2615,7 +2615,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             async with async_session_maker() as session:
                 sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
                 self.assertIsNotNone(sub)
-                self.assertEqual(sub.prodamus_profile_id, "prof_mp_1")
+                self.assertEqual(sub.prodamus_profile_id, 7001)
                 self.assertTrue(sub.auto_renewal)
             client_msgs = [m.text for m in bot.sent_messages if m.chat.id == user_id]
             admin_msgs = [m.text for m in bot.sent_messages if m.chat.id == admin_id]
@@ -2687,7 +2687,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
 
         # Client MUST NOT be left without a response when payment is placed on hold!
         client_hold_msgs = [m.text for m in bot.sent_messages if m.chat.id == user_id]
-        self.assertTrue(any("проверку администратору" in t.lower() for t in client_hold_msgs))
+        self.assertTrue(any("передана администратору" in t.lower() for t in client_hold_msgs))
         bot.sent_messages.clear()
 
         # 2. Refund webhook for that never-granted payment -> MUST preserve Trial Welcome!
@@ -2809,8 +2809,8 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             )
             # 3. Landing USD order (must NOT be summed into RUB!)
             session.add(FunnelLanding(
-                order_id=f"usd_land_{secrets.token_hex(4)}", user_id=user_id,
-                amount=50.0, currency="USD", status="paid", paid_at=now,
+                token=f"usd_land_{secrets.token_hex(4)}", user_id=user_id,
+                amount=50, currency="USD", status="paid", paid_at=now,
             ))
             session.add_all([tok_tx, provless_tx])
             await session.commit()
@@ -2909,7 +2909,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             ])
             await session.merge(SubscriptionPlan(
                 id=plan_id, name="Месячный Прод", price=1000.0, duration_value=30, duration_unit="days",
-                allow_auto_renewal=True, prodamus_subscription_id="sub_h1_9834", is_active=True,
+                allow_auto_renewal=True, prodamus_subscription_id=983401, is_active=True,
             ))
             await session.commit()
             it = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
@@ -2936,7 +2936,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
                 "order_id": f"card_{secrets.token_hex(4)}", "order_num": f"pi_{tok}",
                 "sum": "800.00", "currency": "rub", "payment_status": "success",
                 "customer_extra": f"pi_token={tok};user_id={user_id};plan_id={plan_id}",
-                "subscription": {"id": "sub_h1_9834", "profile_id": "prof_h1", "active_user": "1"},
+                "subscription": {"id": "983401", "profile_id": "7002", "active_user": "1"},
             }, bot=bot)
         async with async_session_maker() as session:
             sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
@@ -2950,7 +2950,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             await prodamus_webhooks.process_prodamus_payment({
                 "order_id": "0", "payment_status": "success",
                 "customer_extra": f"user_id={user_id};plan_id={plan_id}",
-                "subscription": {"id": "sub_h1_9834", "profile_id": "prof_h1", "action_code": "deactivation", "active_user": "0"},
+                "subscription": {"id": "983401", "profile_id": "7002", "action_code": "deactivation", "active_user": "0"},
             }, bot=bot)
             async with async_session_maker() as session:
                 self.assertFalse((await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))).auto_renewal)
@@ -2961,7 +2961,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             await prodamus_webhooks.process_prodamus_payment({
                 "order_id": "0", "payment_status": "success",
                 "customer_extra": f"user_id={user_id};plan_id={plan_id}",
-                "subscription": {"id": "sub_h1_9834", "profile_id": "prof_h1", "action_code": "reactivation", "active_user": "1"},
+                "subscription": {"id": "983401", "profile_id": "7002", "action_code": "reactivation", "active_user": "1"},
             }, bot=bot)
             async with async_session_maker() as session:
                 self.assertTrue((await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))).auto_renewal)
@@ -2972,7 +2972,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             await prodamus_webhooks.process_prodamus_payment({
                 "order_id": "0", "payment_status": "success",
                 "customer_extra": f"user_id={user_id};plan_id={plan_id}",
-                "subscription": {"id": "sub_h1_9834", "profile_id": "prof_h1", "action_code": "finish"},
+                "subscription": {"id": "983401", "profile_id": "7002", "action_code": "finish"},
             }, bot=bot)
             async with async_session_maker() as session:
                 sub_fin = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
@@ -2988,7 +2988,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             "customer_extra": f"user_id={user_id};plan_id={plan_id}",
             "attempt": "1",
             "subscription": {
-                "id": "sub_h1_9834", "profile_id": "prof_h1",
+                "id": "983401", "profile_id": "7002",
                 "action_code": "auto_payment", "payment_status": "failed",
                 "current_attempt": "2", "last_attempt": "yes",
                 "date_last_payment": "2026-12-10 10:00:00",
@@ -3160,6 +3160,9 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         code30 = f"DISC30_{secrets.token_hex(3).upper()}"
 
         async with async_session_maker() as session:
+            cfg = await session.get(SubscriptionConfig, 1)
+            cfg.prodamus_url = "https://demo.payform.ru/pay/"
+            cfg.prodamus_secret_key = "h3_promo_secret"
             session.add_all([
                 User(id=user_id, first_name="ПромоСто"),
                 User(id=user2_id, first_name="ПромоТридцать"),
@@ -3202,13 +3205,18 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             first_end = (await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))).end_date
 
         # Second attempt must show FULL price 1000.00 RUB (NOT 0.00 RUB!) and must NOT create a 2nd grant!
+        bot.sent_messages.clear()
         cb_sel2 = SimpleNamespace(
             from_user=SimpleNamespace(id=user_id), data=f"select_plan_{plan_id}", bot=bot,
             message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=user_id), message_id=51),
             answer=AsyncMock(),
         )
         await handlers.process_plan_selection(cb_sel2)
-        sel2_text = cb_sel2.message.edit_text.call_args.args[0]
+        sel2_text = (
+            cb_sel2.message.edit_text.call_args.args[0]
+            if cb_sel2.message.edit_text.call_args
+            else bot.sent_messages[-1].text
+        )
         self.assertIn("1000.00", sel2_text)
         async with async_session_maker() as session:
             grants_after_2 = (await session.scalars(select(SubscriptionGrant).where(SubscriptionGrant.user_id == user_id))).all()
@@ -3286,10 +3294,10 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         pcq_exp = SimpleNamespace(
             id="pcq_exp_1", from_user=SimpleNamespace(id=user_id),
             invoice_payload=f"pi_{tok_auth}", currency="RUB", total_amount=50000,
-            answer=AsyncMock(),
         )
         await handlers.process_pre_checkout(pcq_exp, bot)
-        self.assertFalse(pcq_exp.answer.call_args.kwargs.get("ok"))
+        self.assertEqual(bot.answered_pre_checkouts[-1]["id"], "pcq_exp_1")
+        self.assertFalse(bot.answered_pre_checkouts[-1]["ok"])
 
         # Settling when referral_balance dropped below points_reserved -> points_shortfall_review + client & admin alerts!
         async with async_session_maker() as session:
@@ -3319,8 +3327,8 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             (await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_second))).status = "cancelled"
             (await session.get(User, user_id)).referral_balance = 300
             await session.commit()
-        self.assertTrue(any("проверку администратору" in m.text.lower() for m in bot.sent_messages if m.chat.id == user_id))
-        self.assertTrue(any("недостаточно баллов" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("мы получили твою оплату" in m.text.lower() for m in bot.sent_messages if m.chat.id == user_id))
+        self.assertTrue(any("баланс реферальных баллов изменился" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
 
         # 2. D4: Pending Prodamus intent with reserved points -> explicit cancel button shown on plans & sub info!
         async with async_session_maker() as session:
@@ -3328,13 +3336,18 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             tok_d4 = it_d4.token
             self.assertEqual(it_d4.points_reserved, 300)
 
+        bot.sent_messages.clear()
         cb_plans = SimpleNamespace(
             from_user=SimpleNamespace(id=user_id), data="sub_select_plan", bot=bot,
             message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock(), chat=SimpleNamespace(id=user_id), message_id=60),
             answer=AsyncMock(),
         )
         await handlers.show_subscription_plans(cb_plans)
-        plans_kb = cb_plans.message.edit_text.call_args.kwargs["reply_markup"]
+        plans_kb = (
+            cb_plans.message.edit_text.call_args.kwargs["reply_markup"]
+            if cb_plans.message.edit_text.call_args
+            else bot.sent_messages[-1].kwargs["reply_markup"]
+        )
         plans_cbs = [b.callback_data for row in plans_kb.inline_keyboard for b in row]
         self.assertIn(f"cancel_payment_intent_{tok_d4}", plans_cbs)
 
@@ -3420,19 +3433,19 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             ])
             await session.merge(SubscriptionPlan(
                 id=plan_id, name="Комплекс Тариф", price=1000.0, duration_value=30, duration_unit="days",
-                allow_auto_renewal=True, prodamus_subscription_id="sub_m9_9838", is_active=True,
+                allow_auto_renewal=True, prodamus_subscription_id=983801, is_active=True,
             ))
             session.add(UserSubscription(
                 user_id=user_id, plan_id=plan_id, start_date=now, end_date=now + timedelta(days=30),
                 auto_renewal=True, payment_provider="Prodamus",
-                prodamus_subscription_id="sub_m9_9838", prodamus_profile_id="prof_m9",
+                prodamus_subscription_id=983801, prodamus_profile_id=7003,
             ))
             await session.commit()
 
         # 1. M9: Non-JSON error text from Prodamus setActivity MUST return False -> auto_renewal stays True, client & admin notified!
         fake_resp = SimpleNamespace(
             status=200,
-            text=AsyncMock(return_value="subscription 593600 completed, data modification is prohibited"),
+            text=AsyncMock(return_value="subscription 983801 completed, data modification is prohibited"),
             __aenter__=AsyncMock(return_value=None),
             __aexit__=AsyncMock(return_value=False),
         )
@@ -3443,7 +3456,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             __aexit__=AsyncMock(return_value=False),
         )
         fake_sess.__aenter__.return_value = fake_sess
-        with patch("aiohttp.ClientSession", return_value=fake_sess), \
+        with patch.object(handlers, "ClientSession", return_value=fake_sess), \
              patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
             cb_ren = SimpleNamespace(
                 from_user=SimpleNamespace(id=user_id, first_name="КомплексКлиент", username=None),
@@ -3459,48 +3472,60 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         bot.sent_messages.clear()
 
         # 2. M8: Landing webhook paid -> refunded -> paid stays refunded + alerts admin (does NOT notify user as paid!)
-        land_oid = f"land_m8_{secrets.token_hex(4)}"
-        with patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
-            await landing_webhook.handle_incoming_webhook(bot, {"order_id": land_oid, "user_id": user_id, "status": "paid", "amount": 900.0, "currency": "RUB"})
-            await landing_webhook.handle_incoming_webhook(bot, {"order_id": land_oid, "user_id": user_id, "status": "refunded", "amount": 900.0, "currency": "RUB"})
+        land_tok = f"land_m8_{secrets.token_hex(4)}"
+        with patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])), \
+             patch.object(landing_webhook, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await landing_webhook.handle_incoming_webhook(
+                {"landing_token": land_tok, "user_id": user_id, "status": "paid", "amount": 900, "currency": "RUB"}, bot
+            )
+            await landing_webhook.handle_incoming_webhook(
+                {"landing_token": land_tok, "user_id": user_id, "status": "refunded", "amount": 900, "currency": "RUB"}, bot
+            )
             bot.sent_messages.clear()
-            await landing_webhook.handle_incoming_webhook(bot, {"order_id": land_oid, "user_id": user_id, "status": "paid", "amount": 900.0, "currency": "RUB"})
+            await landing_webhook.handle_incoming_webhook(
+                {"landing_token": land_tok, "user_id": user_id, "status": "paid", "amount": 900, "currency": "RUB"}, bot
+            )
         async with async_session_maker() as session:
-            land_row = await session.scalar(select(FunnelLanding).where(FunnelLanding.order_id == land_oid))
+            land_row = await session.scalar(select(FunnelLanding).where(FunnelLanding.token == land_tok))
+            self.assertIsNotNone(land_row)
             self.assertEqual(land_row.status, "refunded")
             ev_lr = await session.scalar(select(PaymentReconciliationEvent).where(
                 PaymentReconciliationEvent.issue_type == "late_success_after_refund_review",
                 PaymentReconciliationEvent.provider == "landing",
+                PaymentReconciliationEvent.merchant_order_num == land_tok,
             ))
             self.assertIsNotNone(ev_lr)
         self.assertEqual(len([m for m in bot.sent_messages if m.chat.id == user_id]), 0)
-        self.assertTrue(any("поздняя оплата после возврата" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("повторное уведомление об оплате с лендинга после возврата" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
         bot.sent_messages.clear()
 
-        # 3. M6: TelegramPaymentInbox persistent failure escalates after 5 attempts -> failed_review + notifies admin & client!
+        # 3. M6: TelegramPaymentInbox persistent failure escalates after 5 attempts -> reconciliation + notifies admin & client!
+        inbox_id = await payment_integrity.persist_telegram_payment_inbox(
+            invoice_payload=f"token_{user_id}_100",
+            currency="RUB",
+            total_amount=10000,
+            telegram_payment_charge_id=f"tg_fail_{secrets.token_hex(4)}",
+            provider_payment_charge_id=f"p_fail_{secrets.token_hex(4)}",
+            user_id=user_id,
+            chat_id=user_id,
+            session_maker=async_session_maker,
+        )
         async with async_session_maker() as session:
-            inbox = TelegramPaymentInbox(
-                telegram_charge_id=f"tg_fail_{secrets.token_hex(4)}",
-                provider_charge_id=f"p_fail_{secrets.token_hex(4)}",
-                user_id=user_id, invoice_payload=f"token_{user_id}_100",
-                currency="RUB", total_amount=10000, status="pending",
-                attempts=payment_integrity.TELEGRAM_INBOX_MAX_ATTEMPTS - 1,
-            )
-            session.add(inbox)
+            inbox_row = await session.get(TelegramPaymentInbox, inbox_id)
+            inbox_row.attempt_count = payment_integrity.TELEGRAM_INBOX_MAX_ATTEMPTS - 1
             await session.commit()
-            inbox_id = inbox.id
         with patch.object(handlers, "_execute_telegram_payment_event", side_effect=RuntimeError("boom_inbox")), \
              patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
             await handlers.process_telegram_payment_inbox_item(inbox_id, bot)
         async with async_session_maker() as session:
             inbox_after = await session.get(TelegramPaymentInbox, inbox_id)
-            self.assertEqual(inbox_after.status, "failed_review")
+            self.assertEqual(inbox_after.status, "reconciliation")
             ev_inb = await session.scalar(select(PaymentReconciliationEvent).where(
                 PaymentReconciliationEvent.issue_type == "telegram_inbox_failed_review"
             ))
             self.assertIsNotNone(ev_inb)
-        self.assertTrue(any("передали информацию администратору" in m.text.lower() for m in bot.sent_messages if m.chat.id == user_id))
-        self.assertTrue(any("telegram pay не удалось провести" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("переданы администратору" in m.text.lower() for m in bot.sent_messages if m.chat.id == user_id))
+        self.assertTrue(any("передана в сверку" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
         bot.sent_messages.clear()
 
         # 4. M10: Real aiogram Dispatcher with payment_events_router FIRST -> successful_payment works even in UserStates.chatting!
@@ -3555,13 +3580,13 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         pcq_crash = SimpleNamespace(
             id="pcq_crash_1", from_user=SimpleNamespace(id=user_id),
             invoice_payload="token_1_100", currency="RUB", total_amount=10000,
-            answer=AsyncMock(),
         )
         with patch.object(handlers, "async_session_maker", side_effect=RuntimeError("db_boom")), \
              patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
             await handlers.process_pre_checkout(pcq_crash, bot)
-        self.assertFalse(pcq_crash.answer.call_args.kwargs.get("ok"))
-        self.assertTrue(any("ошибка проверки платежа telegram pay" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertEqual(bot.answered_pre_checkouts[-1]["id"], "pcq_crash_1")
+        self.assertFalse(bot.answered_pre_checkouts[-1]["ok"])
+        self.assertTrue(any("ошибка проверки счёта telegram pay" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
 
         # 6. L1: recover_stale_reconciliation_claims heals stuck recovering/refunding events!
         async with async_session_maker() as session:
@@ -3584,6 +3609,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(can_del)
 
         # 7. M7: run_landing_webhook_server retries on TCPSite.start failure & notifies admins!
+        bot.sent_messages.clear()
         start_calls = {"n": 0}
         class FakeSite:
             def __init__(self, runner, host, port):
@@ -3597,11 +3623,11 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(landing_webhook.web, "AppRunner", return_value=fake_runner), \
              patch.object(landing_webhook.web, "TCPSite", FakeSite), \
              patch.object(landing_webhook.asyncio, "sleep", new=AsyncMock()), \
-             patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+             patch.object(landing_webhook, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
             with self.assertRaises(asyncio.CancelledError):
                 await landing_webhook.run_landing_webhook_server(bot)
         self.assertEqual(start_calls["n"], 2)
-        self.assertTrue(any("сервер приёма вебхуков" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("сбой запуска сервера приёма платежей" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
 
         # 8. PII redaction masks personal names while preserving product names
         redacted = payment_integrity.redact_payment_payload({

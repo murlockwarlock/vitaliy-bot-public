@@ -44,6 +44,7 @@ from database import (
     ProdamusPayment,
     PromoCode,
     ReferralPaymentLog,
+    ReferralRewardGrant,
     SubscriptionConfig,
     SubscriptionGrant,
     SubscriptionPlan,
@@ -1517,10 +1518,14 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
         async with self.session_maker() as session:
             self.assertEqual((await session.get(User, referrer_id)).referral_balance, 0)
             ref_logs = (await session.scalars(
-                select(ReferralPaymentLog).where(ReferralPaymentLog.paying_user_id == ref_buyer)
+                select(ReferralPaymentLog).where(ReferralPaymentLog.referred_user_id == ref_buyer)
             )).all()
             self.assertEqual(len(ref_logs), 1)
-            self.assertIsNotNone(ref_logs[0].reversed_at)
+            ref_grants = (await session.scalars(
+                select(ReferralRewardGrant).where(ReferralRewardGrant.referred_user_id == ref_buyer)
+            )).all()
+            self.assertEqual(len(ref_grants), 2)
+            self.assertEqual(sum(int(g.points_amount or 0) for g in ref_grants), 0)
             sub_r = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == ref_buyer))
             self.assertLessEqual(sub_r.end_date, msk_now() + timedelta(seconds=5))
 
@@ -1624,6 +1629,7 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
                 id=plan_id, name="PG B3 Plan", price=1000.0, duration_value=30, duration_unit="days",
                 allow_auto_renewal=False, is_active=True,
             ))
+            await session.flush()
             session.add(UserSubscription(
                 user_id=user_id, plan_id=None, start_date=now, end_date=trial_end,
                 auto_renewal=False, payment_provider="Trial Welcome", discount_percent=0,

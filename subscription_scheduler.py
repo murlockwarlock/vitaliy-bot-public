@@ -172,6 +172,7 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                             list(user.promo_codes or []),
                             None,
                             spent_one_time_promo_ids=spent_ids,
+                            now=now,
                         )
                         remaining_seconds = time_left.total_seconds()
                         if remaining_seconds > 86400:
@@ -216,6 +217,7 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                                     list(user.promo_codes or []),
                                     plan_to_charge.id,
                                     spent_one_time_promo_ids=spent_ids,
+                                    now=now,
                                 )
 
                                 price = plan_to_charge.price * (1 - current_discount / 100)
