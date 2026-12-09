@@ -1139,7 +1139,10 @@ async def grant_referral_payment_reward(
     dialect_name = bind.dialect.name if bind else ""
     if dialect_name != "sqlite":
         paying_user = await session.scalar(
-            select(User).where(User.id == paying_user_id).with_for_update()
+            select(User)
+            .where(User.id == paying_user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     else:
         paying_user = await session.get(User, paying_user_id)
@@ -1477,18 +1480,26 @@ async def settle_payment_intent(
         await session.execute(
             update(User).where(User.id == intent.user_id).values(referral_balance=User.referral_balance)
         )
-        user = await session.get(User, intent.user_id)
+        user = await session.scalar(
+            select(User).where(User.id == intent.user_id).execution_options(populate_existing=True)
+        )
         user_sub = await session.scalar(
-            select(UserSubscription).where(UserSubscription.user_id == intent.user_id)
+            select(UserSubscription)
+            .where(UserSubscription.user_id == intent.user_id)
+            .execution_options(populate_existing=True)
         )
     else:
         user = await session.scalar(
-            select(User).where(User.id == intent.user_id).with_for_update()
+            select(User)
+            .where(User.id == intent.user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         user_sub = await session.scalar(
             select(UserSubscription)
             .where(UserSubscription.user_id == intent.user_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
     plan = await session.get(SubscriptionPlan, intent.plan_id) if intent.plan_id else None
@@ -10796,11 +10807,18 @@ async def process_successful_payment(message: Message, bot: Bot):
             if dialect_name != "sqlite":
                 await session.execute(select(User.id).where(User.id == user.id).with_for_update())
                 user_sub = await session.scalar(
-                    select(UserSubscription).where(UserSubscription.user_id == user.id).with_for_update()
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == user.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             else:
                 await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
-                user_sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user.id))
+                user_sub = await session.scalar(
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == user.id)
+                    .execution_options(populate_existing=True)
+                )
 
             existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
             end_date = _extend_subscription_end_date(existing_end, now, plan.duration_value, plan.duration_unit)
@@ -12643,7 +12661,10 @@ async def process_user_promo_code(message: Message, state: FSMContext, bot: Bot)
 
         if dialect_name != "sqlite" and user_sub is not None:
             user_sub = await session.scalar(
-                select(UserSubscription).where(UserSubscription.user_id == user.id).with_for_update()
+                select(UserSubscription)
+                .where(UserSubscription.user_id == user.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         if not user_sub:
             user_sub = UserSubscription(

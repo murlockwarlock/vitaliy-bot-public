@@ -1274,18 +1274,26 @@ async def _process_successful_payment(
         await session.execute(
             update(User).where(User.id == user_id).values(subscription_end=User.subscription_end)
         )
-        paying_user = await session.get(User, user_id)
+        paying_user = await session.scalar(
+            select(User).where(User.id == user_id).execution_options(populate_existing=True)
+        )
         user_sub = await session.scalar(
-            select(UserSubscription).where(UserSubscription.user_id == user_id)
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user_id)
+            .execution_options(populate_existing=True)
         )
     else:
         paying_user = await session.scalar(
-            select(User).where(User.id == user_id).with_for_update()
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         user_sub = await session.scalar(
             select(UserSubscription)
             .where(UserSubscription.user_id == user_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
     existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None

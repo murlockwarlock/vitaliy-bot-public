@@ -917,10 +917,13 @@ async def recover_reconciliation_event(
             select(UserSubscription)
             .where(UserSubscription.user_id == user.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     except Exception:
         user_sub = await session.scalar(
-            select(UserSubscription).where(UserSubscription.user_id == user.id)
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user.id)
+            .execution_options(populate_existing=True)
         )
 
     end_date = _extend_subscription_end_date(

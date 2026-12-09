@@ -143,14 +143,32 @@ class MockBot:
 
 
 class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
+    _db_initialized = False
+
     async def asyncSetUp(self):
-        await init_db()
+        if not PaymentContourAuditTests._db_initialized:
+            await init_db()
+            PaymentContourAuditTests._db_initialized = True
         async with async_session_maker() as session:
-            # Ensure baseline config rows exist and are clean for deterministic tests
+            # Snapshot existing global singleton configs so we leave the shared DB spotless in asyncTearDown
             sub_cfg = await session.get(SubscriptionConfig, 1)
             if sub_cfg is None:
                 sub_cfg = SubscriptionConfig(id=1)
                 session.add(sub_cfg)
+                await session.flush()
+            self._orig_sub_cfg = {
+                "subscriptions_enabled": sub_cfg.subscriptions_enabled,
+                "notifications_enabled": sub_cfg.notifications_enabled,
+                "referral_enabled": sub_cfg.referral_enabled,
+                "referral_reward_mode": sub_cfg.referral_reward_mode,
+                "referral_first_pay_percent": sub_cfg.referral_first_pay_percent,
+                "referral_recurring_pay_percent": sub_cfg.referral_recurring_pay_percent,
+                "referral_pay_bonus_days": sub_cfg.referral_pay_bonus_days,
+                "referral_pay_bonus_first_only": sub_cfg.referral_pay_bonus_first_only,
+                "prodamus_url": sub_cfg.prodamus_url,
+                "prodamus_secret_key": sub_cfg.prodamus_secret_key,
+                "prodamus_paid_content": sub_cfg.prodamus_paid_content,
+            }
             sub_cfg.subscriptions_enabled = True
             sub_cfg.notifications_enabled = True
             sub_cfg.referral_enabled = True
@@ -167,6 +185,13 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             if pay_cfg is None:
                 pay_cfg = PaymentConfig(id=1)
                 session.add(pay_cfg)
+                await session.flush()
+            self._orig_pay_cfg = {
+                "mode": pay_cfg.mode,
+                "currency_ratio": pay_cfg.currency_ratio,
+                "cost_per_message": pay_cfg.cost_per_message,
+                "low_balance_threshold": pay_cfg.low_balance_threshold,
+            }
             pay_cfg.mode = "subscription"
             pay_cfg.currency_ratio = 2.0
             pay_cfg.cost_per_message = 0.1
@@ -176,7 +201,25 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             if ref_cfg is None:
                 ref_cfg = ReferralConfig(id=1, points_per_invite=100)
                 session.add(ref_cfg)
+                await session.flush()
+            self._orig_ref_points = ref_cfg.points_per_invite
+            ref_cfg.points_per_invite = 100
 
+            await session.commit()
+
+    async def asyncTearDown(self):
+        async with async_session_maker() as session:
+            sub_cfg = await session.get(SubscriptionConfig, 1)
+            if sub_cfg and hasattr(self, "_orig_sub_cfg"):
+                for k, v in self._orig_sub_cfg.items():
+                    setattr(sub_cfg, k, v)
+            pay_cfg = await session.get(PaymentConfig, 1)
+            if pay_cfg and hasattr(self, "_orig_pay_cfg"):
+                for k, v in self._orig_pay_cfg.items():
+                    setattr(pay_cfg, k, v)
+            ref_cfg = await session.get(ReferralConfig, 1)
+            if ref_cfg and hasattr(self, "_orig_ref_points"):
+                ref_cfg.points_per_invite = self._orig_ref_points
             await session.commit()
 
     def _uid(self) -> int:

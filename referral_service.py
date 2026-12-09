@@ -189,6 +189,7 @@ async def grant_payment_bonus_days_reward(
             select(UserSubscription)
             .where(UserSubscription.user_id == referrer_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     except Exception:
         referrer_sub = await session.scalar(
@@ -293,6 +294,7 @@ async def reverse_referral_reward_for_payment(
                     select(UserSubscription)
                     .where(UserSubscription.user_id == orig.referrer_id)
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             except Exception:
                 ref_sub = await session.scalar(
