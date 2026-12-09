@@ -606,6 +606,7 @@ RECONCILIATION_ISSUE_LABELS: dict[str, str] = {
     "amount_mismatch_review": "Расхождение суммы оплаты и заказа",
     "currency_mismatch_review": "Неверная валюта оплаты",
     "wrong_provider_review": "Оплата пришла через другого провайдера",
+    "wrong_user_review": "Оплата поступила от другого пользователя",
     "unmatched_review": "Несопоставленный платёж (не найден клиент или тариф)",
     "ambiguous_subscriber_review": "Неоднозначный подписчик (общий ID подписки Prodamus)",
     "demo_payment_ignored": "Тестовый демо-платёж (demo_mode=1)",
@@ -626,6 +627,12 @@ RECONCILIATION_ISSUE_LABELS: dict[str, str] = {
     "legacy_transaction_review": "Историческая транзакция с неоднозначной суммой/источником",
 }
 
+BLOCKED_MISMATCH_ISSUES: frozenset[str] = frozenset({
+    "currency_mismatch_review",
+    "wrong_provider_review",
+    "wrong_user_review",
+})
+
 NON_RECOVERABLE_ISSUES: frozenset[str] = frozenset({
     "demo_payment_ignored",
     "refund_review",
@@ -640,12 +647,13 @@ NON_RECOVERABLE_ISSUES: frozenset[str] = frozenset({
     "telegram_invalid_token_payment",
     "telegram_invalid_sub_payment",
     "legacy_transaction_review",
+    "currency_mismatch_review",
+    "wrong_provider_review",
+    "wrong_user_review",
 })
 
 MISMATCH_ISSUES: frozenset[str] = frozenset({
     "amount_mismatch_review",
-    "currency_mismatch_review",
-    "wrong_provider_review",
 })
 
 GENERIC_LEGACY_PROVIDERS: frozenset[str] = frozenset({
@@ -896,44 +904,130 @@ async def record_subscription_grant(
         return False
 
 
+def _evaluate_refund_end_date(
+    all_grants: list[Any],
+    refunded_grant: Any,
+    current_end_date: datetime | None,
+    now: datetime,
+) -> tuple[datetime | None, str | None]:
+    """Safely isolate ONLY the unused portion of refunded_grant without cutting other paid/bonus periods.
+
+    Returns (new_end_date, None) when safe, or (None, reason) when the timeline is ambiguous
+    and must be routed to manual reconciliation without shortening access.
+    """
+    now_naive = normalize_msk_naive(now)
+    cur_end = normalize_msk_naive(current_end_date) if current_end_date else now_naive
+
+    if (
+        refunded_grant.granted_start_at is None
+        or refunded_grant.granted_end_at is None
+        or normalize_msk_naive(refunded_grant.granted_end_at) <= normalize_msk_naive(refunded_grant.granted_start_at)
+    ):
+        return None, "missing_or_invalid_grant_interval"
+
+    if cur_end <= now_naive:
+        return cur_end, None
+
+    ordered_all = sorted(
+        all_grants,
+        key=lambda g: (normalize_msk_naive(g.granted_start_at), int(g.id or 0)),
+    )
+
+    # Reconstruct exact shifts caused by earlier completed refunds (where refunded_at is set)
+    # in chronological refund order so multi-refund timelines stay exact.
+    prior_refunded = sorted(
+        (
+            g for g in ordered_all
+            if g.status == "refunded" and g.id != refunded_grant.id and g.refunded_at is not None
+        ),
+        key=lambda g: (normalize_msk_naive(g.refunded_at), int(g.id or 0)),
+    )
+    applied_refunds: list[tuple[datetime, datetime, float]] = []
+    for pr in prior_refunded:
+        if pr.granted_start_at is None or pr.granted_end_at is None:
+            return None, "incomplete_grant_history"
+        pr_start = normalize_msk_naive(pr.granted_start_at)
+        pr_end = normalize_msk_naive(pr.granted_end_at)
+        pr_created = normalize_msk_naive(pr.created_at) if pr.created_at else pr_start
+        pr_ref_at = normalize_msk_naive(pr.refunded_at)
+        pr_shift = sum(
+            u_secs
+            for ar_orig_end, ar_ref_at, u_secs in applied_refunds
+            if pr_created < ar_ref_at and pr_start >= ar_orig_end - timedelta(seconds=5)
+        )
+        pr_eff_start = pr_start - timedelta(seconds=pr_shift)
+        pr_eff_end = pr_end - timedelta(seconds=pr_shift)
+        unused_pr = max(0.0, (pr_eff_end - max(pr_ref_at, pr_eff_start)).total_seconds())
+        applied_refunds.append((pr_end, pr_ref_at, unused_pr))
+
+    effective_active: list[tuple[Any, datetime, datetime]] = []
+    target_eff_start: datetime | None = None
+    target_eff_end: datetime | None = None
+
+    for g in ordered_all:
+        if g.granted_start_at is None or g.granted_end_at is None:
+            return None, "incomplete_grant_history"
+        g_start = normalize_msk_naive(g.granted_start_at)
+        g_end = normalize_msk_naive(g.granted_end_at)
+        if g_end <= g_start:
+            return None, "invalid_grant_bounds"
+
+        is_target = (g.id == refunded_grant.id)
+        is_still_active = g.status in ("active", "partially_refunded")
+        if not is_target and not is_still_active:
+            continue
+
+        g_created = normalize_msk_naive(g.created_at) if g.created_at else g_start
+        shift_secs = sum(
+            u_secs
+            for ar_orig_end, ar_ref_at, u_secs in applied_refunds
+            if g_created < ar_ref_at and g_start >= ar_orig_end - timedelta(seconds=5)
+        )
+        eff_start = g_start - timedelta(seconds=shift_secs)
+        eff_end = g_end - timedelta(seconds=shift_secs)
+        if is_target:
+            target_eff_start = eff_start
+            target_eff_end = eff_end
+        effective_active.append((g, eff_start, eff_end))
+
+    if target_eff_start is None or target_eff_end is None:
+        return None, "target_grant_not_found"
+
+    # Overlapping active grants mean the intervals cannot be cleanly isolated
+    effective_active.sort(key=lambda item: (item[1], int(item[0].id or 0)))
+    for idx in range(1, len(effective_active)):
+        prev_end = effective_active[idx - 1][2]
+        next_start = effective_active[idx][1]
+        if next_start < prev_end - timedelta(seconds=5):
+            return None, "overlapping_active_grants"
+
+    # If subscription end_date was manually reduced below active grants' effective end,
+    # we cannot determine which period was shortened — require manual review without cutting access.
+    latest_eff_end = max(item[2] for item in effective_active)
+    if cur_end < latest_eff_end - timedelta(seconds=5):
+        return None, "subscription_end_shorter_than_active_grants"
+
+    # Subtract ONLY the remaining unused portion of refunded_grant in [now, target_eff_end].
+    # Elapsed days of refunded_grant (<= now) never cut into subsequent paid periods,
+    # and untracked bonus / admin extensions (cur_end > latest_eff_end) are preserved in full.
+    unused_secs = max(0.0, (target_eff_end - max(now_naive, target_eff_start)).total_seconds())
+    new_end = cur_end - timedelta(seconds=unused_secs)
+    if new_end < now_naive:
+        new_end = now_naive
+    return min(cur_end, new_end), None
+
+
 def recompute_end_date_after_refund(
     all_grants: list[Any],
     refunded_grant: Any,
     current_end_date: datetime | None,
     now: datetime,
 ) -> datetime:
-    """Deterministically recompute subscription end_date preserving ALL other active paid periods."""
-    now_naive = normalize_msk_naive(now)
-    cur_end = normalize_msk_naive(current_end_date) if current_end_date else now_naive
-    if cur_end <= now_naive:
-        return cur_end
-
-    ordered_all = sorted(
-        all_grants,
-        key=lambda g: (normalize_msk_naive(g.created_at), int(g.id or 0)),
-    )
-    remaining_active = [
-        g for g in ordered_all
-        if g.status in ("active", "partially_refunded") and g.id != refunded_grant.id
-    ]
-
-    # Preserve pre-existing untracked access (e.g. welcome bonus or legacy subscription prior to first grant)
-    cursor: datetime | None = None
-    if ordered_all:
-        earliest = ordered_all[0]
-        e_start = normalize_msk_naive(earliest.granted_start_at)
-        e_created = normalize_msk_naive(earliest.created_at)
-        if e_start > e_created + timedelta(seconds=5):
-            cursor = e_start
-
-    for g in remaining_active:
-        g_created = normalize_msk_naive(g.created_at)
-        g_secs = max(0, int(g.granted_seconds or 0))
-        start = max(cursor, g_created) if cursor is not None else g_created
-        cursor = start + timedelta(seconds=g_secs)
-
-    recomputed = cursor if (cursor is not None and cursor > now_naive) else now_naive
-    return min(cur_end, recomputed)
+    """Deterministically recompute subscription end_date preserving ALL other active paid & bonus periods."""
+    new_end, reason = _evaluate_refund_end_date(all_grants, refunded_grant, current_end_date, now)
+    if reason is not None or new_end is None:
+        return normalize_msk_naive(current_end_date) if current_end_date else normalize_msk_naive(now)
+    return new_end
 
 
 async def process_payment_refund(
@@ -977,85 +1071,164 @@ async def process_payment_refund(
     ) or payment_key
     refund_dedup_key = f"refund:{provider}:{prodamus_order_id or raw_key}"
 
-    # 1. Exact transaction matching (STRICTLY by transaction ID, never blindly by shared merchant_order_num)
-    grant = None
-    grant_conds = [SubscriptionGrant.payment_key == canon_key, SubscriptionGrant.payment_key == raw_key]
-    if prodamus_order_id:
-        grant_conds.append(SubscriptionGrant.prodamus_order_id == str(prodamus_order_id))
-    grant = await session.scalar(select(SubscriptionGrant).where(or_(*grant_conds)))
+    async def _lock_user_and_sub(uid: int | None):
+        if not uid:
+            return None, None
+        bind = session.get_bind()
+        dialect_name = bind.dialect.name if bind else ""
+        if dialect_name == "sqlite":
+            await session.execute(
+                update(User).where(User.id == uid).values(subscription_end=User.subscription_end)
+            )
+            u_obj = await session.scalar(
+                select(User).where(User.id == uid).execution_options(populate_existing=True)
+            )
+            u_sub = await session.scalar(
+                select(UserSubscription)
+                .where(UserSubscription.user_id == uid)
+                .execution_options(populate_existing=True)
+            )
+            return u_obj, u_sub
+        u_obj = await session.scalar(
+            select(User).where(User.id == uid).with_for_update().execution_options(populate_existing=True)
+        )
+        u_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == uid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return u_obj, u_sub
 
-    pmt = None
-    if prodamus_order_id:
-        pmt = await session.scalar(
-            select(ProdamusPayment).where(
+    # 0. Discover user_id & lock User -> UserSubscription BEFORE reading/writing refund state
+    # so concurrent success and refund webhooks strictly serialize in a consistent order!
+    lock_uid = user_id
+    if lock_uid is None and intent_token:
+        lock_uid = await session.scalar(
+            select(PaymentIntent.user_id).where(PaymentIntent.token == str(intent_token))
+        )
+    if lock_uid is None and prodamus_order_id:
+        lock_uid = await session.scalar(
+            select(ProdamusPayment.user_id).where(
                 or_(
                     ProdamusPayment.prodamus_order_id == str(prodamus_order_id),
                     ProdamusPayment.order_id == str(prodamus_order_id),
                 )
             )
         )
-    if pmt is None and raw_key:
-        pmt = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == str(raw_key)))
-    if pmt is None and not prodamus_order_id and merchant_order_num:
-        # Only fall back to merchant_order_num when there is NO prodamus_order_id AND unambiguously 1 payment!
-        matches = (
-            await session.scalars(
+    if lock_uid is None and raw_key:
+        lock_uid = await session.scalar(
+            select(SubscriptionGrant.user_id).where(
+                or_(SubscriptionGrant.payment_key == canon_key, SubscriptionGrant.payment_key == raw_key)
+            )
+        )
+    if lock_uid is None and raw_key:
+        lock_uid = await session.scalar(
+            select(Transaction.user_id).where(
+                or_(
+                    Transaction.payment_key == canon_key,
+                    Transaction.payment_key == raw_key,
+                    Transaction.provider_payment_charge_id == str(prodamus_order_id or raw_key),
+                    Transaction.telegram_payment_charge_id == str(raw_key),
+                )
+            )
+        )
+
+    user_obj, user_sub = await _lock_user_and_sub(lock_uid)
+
+    async def _load_exact_records():
+        g_conds = [SubscriptionGrant.payment_key == canon_key, SubscriptionGrant.payment_key == raw_key]
+        if prodamus_order_id:
+            g_conds.append(SubscriptionGrant.prodamus_order_id == str(prodamus_order_id))
+        _grant = await session.scalar(
+            select(SubscriptionGrant).where(or_(*g_conds)).execution_options(populate_existing=True)
+        )
+
+        _pmt = None
+        if prodamus_order_id:
+            _pmt = await session.scalar(
                 select(ProdamusPayment).where(
-                    ProdamusPayment.merchant_order_num == str(merchant_order_num),
-                    ProdamusPayment.status.in_(["completed", "refunded"]),
+                    or_(
+                        ProdamusPayment.prodamus_order_id == str(prodamus_order_id),
+                        ProdamusPayment.order_id == str(prodamus_order_id),
+                    )
+                ).execution_options(populate_existing=True)
+            )
+        if _pmt is None and raw_key:
+            _pmt = await session.scalar(
+                select(ProdamusPayment)
+                .where(ProdamusPayment.order_id == str(raw_key))
+                .execution_options(populate_existing=True)
+            )
+        if _pmt is None and not prodamus_order_id and merchant_order_num:
+            _matches = (
+                await session.scalars(
+                    select(ProdamusPayment).where(
+                        ProdamusPayment.merchant_order_num == str(merchant_order_num),
+                        ProdamusPayment.status.in_(["completed", "refunded"]),
+                    ).execution_options(populate_existing=True)
                 )
-            )
-        ).all()
-        if len(matches) == 1:
-            pmt = matches[0]
+            ).all()
+            if len(_matches) == 1:
+                _pmt = _matches[0]
 
-    tx = await session.scalar(
-        select(Transaction).where(
-            or_(
-                Transaction.payment_key == canon_key,
-                Transaction.payment_key == raw_key,
-                Transaction.provider_payment_charge_id == str(prodamus_order_id or raw_key),
-                Transaction.telegram_payment_charge_id == str(raw_key),
-                Transaction.provider == str(prodamus_order_id or raw_key),
-            )
+        _tx = await session.scalar(
+            select(Transaction).where(
+                or_(
+                    Transaction.payment_key == canon_key,
+                    Transaction.payment_key == raw_key,
+                    Transaction.provider_payment_charge_id == str(prodamus_order_id or raw_key),
+                    Transaction.telegram_payment_charge_id == str(raw_key),
+                    Transaction.provider == str(prodamus_order_id or raw_key),
+                )
+            ).execution_options(populate_existing=True)
         )
-    )
 
-    # Match initial PaymentIntent ONLY if this refund truly corresponds to the initial intent charge!
-    matched_initial_intent = None
-    candidate_intent = None
-    eff_intent_token = intent_token or (grant.intent_token if grant else None)
-    if eff_intent_token:
-        candidate_intent = await session.scalar(
-            select(PaymentIntent).where(PaymentIntent.token == str(eff_intent_token))
-        )
-    if candidate_intent is not None:
-        is_same_initial_charge = False
-        if grant is not None and grant.intent_token == candidate_intent.token:
-            is_same_initial_charge = True
-        elif prodamus_order_id and candidate_intent.provider_payment_id:
-            is_same_initial_charge = (str(prodamus_order_id) == str(candidate_intent.provider_payment_id))
-        elif not prodamus_order_id and (
-            (raw_key and candidate_intent.provider_payment_id and str(raw_key) == str(candidate_intent.provider_payment_id))
-            or (raw_key and candidate_intent.telegram_payment_charge_id and str(raw_key) == str(candidate_intent.telegram_payment_charge_id))
-            or (raw_key == f"pi_{candidate_intent.token}")
-            or (raw_key == f"pi:{candidate_intent.token}")
-        ):
-            is_same_initial_charge = True
-        elif pmt is not None and pmt.payment_num in (None, 1) and (pmt.event_type or "").lower() != "auto_payment":
-            if not candidate_intent.provider_payment_id or str(pmt.prodamus_order_id or pmt.order_id) == str(candidate_intent.provider_payment_id):
+        _matched_intent = None
+        _cand_intent = None
+        _eff_tok = intent_token or (_grant.intent_token if _grant else None)
+        if _eff_tok:
+            _cand_intent = await session.scalar(
+                select(PaymentIntent)
+                .where(PaymentIntent.token == str(_eff_tok))
+                .execution_options(populate_existing=True)
+            )
+        if _cand_intent is not None:
+            is_same_initial_charge = False
+            if _grant is not None and _grant.intent_token == _cand_intent.token:
                 is_same_initial_charge = True
+            elif prodamus_order_id and _cand_intent.provider_payment_id:
+                is_same_initial_charge = (str(prodamus_order_id) == str(_cand_intent.provider_payment_id))
+            elif not prodamus_order_id and (
+                (raw_key and _cand_intent.provider_payment_id and str(raw_key) == str(_cand_intent.provider_payment_id))
+                or (raw_key and _cand_intent.telegram_payment_charge_id and str(raw_key) == str(_cand_intent.telegram_payment_charge_id))
+                or (raw_key == f"pi_{_cand_intent.token}")
+                or (raw_key == f"pi:{_cand_intent.token}")
+            ):
+                is_same_initial_charge = True
+            elif _pmt is not None and _pmt.payment_num in (None, 1) and (_pmt.event_type or "").lower() != "auto_payment":
+                if not _cand_intent.provider_payment_id or str(_pmt.prodamus_order_id or _pmt.order_id) == str(_cand_intent.provider_payment_id):
+                    is_same_initial_charge = True
 
-        if is_same_initial_charge:
-            matched_initial_intent = candidate_intent
-            if grant is None:
-                grant = await session.scalar(
-                    select(SubscriptionGrant).where(SubscriptionGrant.intent_token == candidate_intent.token)
-                )
-            if tx is None:
-                tx = await session.scalar(
-                    select(Transaction).where(Transaction.payment_key == f"pi:{candidate_intent.token}")
-                )
+            if is_same_initial_charge:
+                _matched_intent = _cand_intent
+                if _grant is None:
+                    _grant = await session.scalar(
+                        select(SubscriptionGrant)
+                        .where(SubscriptionGrant.intent_token == _cand_intent.token)
+                        .execution_options(populate_existing=True)
+                    )
+                if _tx is None:
+                    _tx = await session.scalar(
+                        select(Transaction)
+                        .where(Transaction.payment_key == f"pi:{_cand_intent.token}")
+                        .execution_options(populate_existing=True)
+                    )
+
+        return _grant, _pmt, _tx, _matched_intent
+
+    # 1. Exact transaction matching UNDER User lock (strictly by transaction ID, never blindly by shared order_num)
+    grant, pmt, tx, matched_initial_intent = await _load_exact_records()
 
     if user_id is None:
         user_id = (
@@ -1063,7 +1236,11 @@ async def process_payment_refund(
             or (pmt.user_id if pmt else None)
             or (tx.user_id if tx else None)
             or (matched_initial_intent.user_id if matched_initial_intent else None)
+            or lock_uid
         )
+    if user_id and user_id != lock_uid:
+        user_obj, user_sub = await _lock_user_and_sub(user_id)
+        grant, pmt, tx, matched_initial_intent = await _load_exact_records()
 
     plan_id = (
         (grant.plan_id if grant else None)
@@ -1243,35 +1420,65 @@ async def process_payment_refund(
             "issue_type": "refund_ambiguous_review",
         }
 
-    # 6. Exact full refund: lock User -> UserSubscription, update ONLY this payment's records, recompute end_date
-    if user_id:
-        bind = session.get_bind()
-        dialect_name = bind.dialect.name if bind else ""
-        if dialect_name == "sqlite":
-            await session.execute(
-                update(User).where(User.id == user_id).values(subscription_end=User.subscription_end)
-            )
-            user_obj = await session.scalar(
-                select(User).where(User.id == user_id).execution_options(populate_existing=True)
-            )
-            user_sub = await session.scalar(
-                select(UserSubscription)
-                .where(UserSubscription.user_id == user_id)
+    # 6. Exact full refund under User -> UserSubscription lock:
+    # First verify whether the refunded period can be safely isolated without cutting other paid/bonus periods!
+    all_grants = []
+    computed_new_end: datetime | None = None
+    interval_ambiguity: str | None = None
+    if revoke_access and user_id and user_sub is not None and grant is not None:
+        cur_end = normalize_msk_naive(user_sub.end_date) if user_sub.end_date else now
+        all_grants = (
+            await session.scalars(
+                select(SubscriptionGrant)
+                .where(SubscriptionGrant.user_id == user_id)
                 .execution_options(populate_existing=True)
             )
-        else:
-            user_obj = await session.scalar(
-                select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
-            )
-            user_sub = await session.scalar(
-                select(UserSubscription)
-                .where(UserSubscription.user_id == user_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-    else:
-        user_obj = None
-        user_sub = None
+        ).all()
+        computed_new_end, interval_ambiguity = _evaluate_refund_end_date(all_grants, grant, cur_end, now)
+
+    if interval_ambiguity is not None:
+        # Mark payment records refunded (tombstone blocks late success & replay) with refunded_at=None,
+        # and route to manual reconciliation WITHOUT reducing active subscription access!
+        if grant is not None:
+            grant.status = "refunded"
+            grant.refunded_at = None
+        if pmt is not None:
+            pmt.status = "refunded"
+            pmt.review_reason = f"{reason}:{interval_ambiguity}"
+            pmt.processed_at = now
+        if tx is not None:
+            tx.status = "refunded"
+        if matched_initial_intent is not None and matched_initial_intent.status == "paid":
+            matched_initial_intent.status = "refunded"
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider=provider,
+            issue_type="refund_ambiguous_review",
+            event_dedup_key=refund_dedup_key,
+            user_id=user_id,
+            plan_id=plan_id,
+            intent_token=matched_initial_intent.token if matched_initial_intent else None,
+            provider_payment_id=prodamus_order_id or raw_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            amount=amount if amount is not None else paid_amount,
+            currency=currency,
+            details=(
+                f"Не удалось безопасно выделить возвращаемый период ({interval_ambiguity}; {reason}). "
+                "Платёж помечен возвращённым, но текущий доступ клиента сохранён без сокращения до ручной сверки."
+            ),
+            payload=payload,
+        )
+        await session.flush()
+        return {
+            "already_processed": False,
+            "reconciliation_id": rec_event.id if rec_event else None,
+            "user_id": user_id,
+            "access_revoked": False,
+            "referral_reversed": False,
+            "manual_review": True,
+            "issue_type": "refund_ambiguous_review",
+        }
 
     if grant is not None:
         grant.status = "refunded"
@@ -1292,24 +1499,18 @@ async def process_payment_refund(
     preserved_other_paid = False
     if revoke_access and user_id and user_sub is not None:
         cur_end = normalize_msk_naive(user_sub.end_date) if user_sub.end_date else now
-        if grant is not None:
-            all_grants = (
-                await session.scalars(
-                    select(SubscriptionGrant).where(SubscriptionGrant.user_id == user_id)
-                )
-            ).all()
-            new_end = recompute_end_date_after_refund(all_grants, grant, cur_end, now)
+        if grant is not None and computed_new_end is not None:
             has_other_active_grants = any(
                 g.status in ("active", "partially_refunded")
                 and g.id != grant.id
                 and normalize_msk_naive(g.granted_end_at) > now
                 for g in all_grants
             )
-            preserved_other_paid = bool(has_other_active_grants and new_end > now)
-            if new_end < cur_end:
-                user_sub.end_date = new_end
+            preserved_other_paid = bool(computed_new_end > now)
+            if computed_new_end < cur_end:
+                user_sub.end_date = computed_new_end
                 revoked_sub = True
-            if not preserved_other_paid:
+            if not (has_other_active_grants and computed_new_end > now):
                 user_sub.auto_renewal = False
             if user_obj is not None:
                 user_obj.subscription_end = user_sub.end_date
@@ -1442,25 +1643,36 @@ async def recover_reconciliation_event(
 
     now = msk_now()
 
-    # 1. Block non-recoverable events (demo, refunds, unconfirmed/invalid payloads, legacy audit entries)
+    # 1. Block non-recoverable events (demo, refunds, currency/provider/user mismatches, unconfirmed payloads)
     if event.issue_type in NON_RECOVERABLE_ISSUES:
         event.status = "open"
         await session.commit()
+        if event.issue_type in BLOCKED_MISMATCH_ISSUES:
+            return (
+                False,
+                "Автоматическое проведение по исходному заказу запрещено из-за несовпадения валюты, провайдера "
+                "или пользователя (это исказит выручку и принадлежность платежа). Оставьте запись в сверке.",
+            )
         if event.issue_type == "demo_payment_ignored":
             return False, "Демо-платёж нельзя восстановить как боевую оплату."
         if event.issue_type.startswith("refund") or event.issue_type == "late_success_after_refund_review":
             return False, "Возвращённый платёж нельзя восстановить."
         return False, "Это событие не содержит подтверждённого платежа и не может быть восстановлено автоматически."
 
-    # 2. Mismatch events require explicit admin override acknowledgment
-    if event.issue_type in MISMATCH_ISSUES and not allow_mismatch_override:
-        event.status = "open"
-        await session.commit()
-        return (
-            False,
-            "Обнаружено расхождение суммы, валюты или провайдера. "
-            "Требуется явное подтверждение администратора после проверки фактического поступления.",
-        )
+    # 2. Same-currency amount mismatch requires explicit admin confirmation and positive received amount
+    if event.issue_type in MISMATCH_ISSUES:
+        if not allow_mismatch_override:
+            event.status = "open"
+            await session.commit()
+            return (
+                False,
+                "Обнаружено расхождение суммы. Требуется явное подтверждение администратора "
+                "после проверки фактического поступления в кабинете провайдера.",
+            )
+        if event.amount is None or float(event.amount) <= 0:
+            event.status = "open"
+            await session.commit()
+            return False, "Нельзя провести расхождение суммы без корректной фактически полученной суммы."
 
     # 3. Refuse recovery if this payment was EVER refunded!
     raw_ext_id = strip_prodamus_prefix(event.prodamus_order_id or event.provider_payment_id)
@@ -1524,6 +1736,42 @@ async def recover_reconciliation_event(
                 await session.commit()
                 return False, "Заказ уже был оплачен и активирован ранее."
 
+            # Strict financial integrity check: NEVER settle onto an intent with mismatched currency, provider, or user!
+            ev_currency = (event.currency or "").strip().upper()
+            intent_currency = (getattr(intent, "currency", None) or "RUB").strip().upper()
+            if ev_currency and ev_currency != intent_currency:
+                event.status = "open"
+                await session.commit()
+                return (
+                    False,
+                    f"Нельзя провести платёж в валюте {ev_currency} по заказу в {intent_currency}. "
+                    "Оставьте событие в сверке для ручной проверки или возврата.",
+                )
+            if event.provider and intent.provider and event.provider != intent.provider:
+                event.status = "open"
+                await session.commit()
+                return (
+                    False,
+                    f"Нельзя провести платёж провайдера {event.provider} по заказу {intent.provider} "
+                    "(это исказит учёт выручки). Оставьте событие в сверке.",
+                )
+            if (event.user_id and event.user_id != intent.user_id) or (
+                override_user_id and override_user_id != intent.user_id
+            ):
+                event.status = "open"
+                await session.commit()
+                return (
+                    False,
+                    "Нельзя провести платёж от другого пользователя по исходному заказу. "
+                    "Оставьте событие в сверке.",
+                )
+
+            override_amt = (
+                round(float(event.amount), 2)
+                if (allow_mismatch_override and event.issue_type == "amount_mismatch_review" and event.amount is not None)
+                else None
+            )
+
             # Lock User row FIRST before inserting child ProdamusPayment (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
             bind_p1 = session.get_bind()
             if bind_p1 and bind_p1.dialect.name != "sqlite":
@@ -1568,16 +1816,19 @@ async def recover_reconciliation_event(
                         event.resolution_note = "Платёж Prodamus уже был проведён вебхуком"
                         await session.commit()
                         return False, "Платёж уже был обработан ранее."
+                    pmt_update_vals = {
+                        "status": "completed",
+                        "prodamus_order_id": event.prodamus_order_id or existing_pmt.prodamus_order_id,
+                        "resolved_at": now,
+                        "resolved_by_admin_id": admin_id,
+                        "processed_at": now,
+                    }
+                    if override_amt is not None:
+                        pmt_update_vals["amount"] = override_amt
                     cas_pmt = await session.execute(
                         update(ProdamusPayment)
                         .where(ProdamusPayment.id == existing_pmt.id, ProdamusPayment.status != "completed")
-                        .values(
-                            status="completed",
-                            prodamus_order_id=event.prodamus_order_id or existing_pmt.prodamus_order_id,
-                            resolved_at=now,
-                            resolved_by_admin_id=admin_id,
-                            processed_at=now,
-                        )
+                        .values(**pmt_update_vals)
                     )
                     if cas_pmt.rowcount == 0:
                         event.status = "resolved_duplicate"
@@ -1591,7 +1842,7 @@ async def recover_reconciliation_event(
                             session.add(ProdamusPayment(
                                 user_id=intent.user_id,
                                 plan_id=intent.plan_id,
-                                amount=float(event.amount if event.amount is not None else intent.final_amount),
+                                amount=float(override_amt if override_amt is not None else (event.amount if event.amount is not None else intent.final_amount)),
                                 order_id=raw_ext_id or f"pi_{intent.token}",
                                 prodamus_order_id=event.prodamus_order_id,
                                 merchant_order_num=event.merchant_order_num or f"pi_{intent.token}",
@@ -1634,11 +1885,6 @@ async def recover_reconciliation_event(
                 return False, "Заказ уже был оплачен или возвращён."
 
             await session.refresh(intent)
-            override_amt = (
-                float(event.amount)
-                if (allow_mismatch_override and event.issue_type == "amount_mismatch_review" and event.amount is not None)
-                else None
-            )
             settle_res = await settle_payment_intent(
                 session,
                 bot,
@@ -1682,6 +1928,15 @@ async def recover_reconciliation_event(
             return True, f"Заказ {intent.token} успешно восстановлен и доступ выдан."
 
     # 5. Path 2: Non-intent / recurring / unmatched payment using EXACT canonical key shared with webhooks
+    if event.currency and event.currency.strip().upper() != "RUB":
+        event.status = "open"
+        await session.commit()
+        return (
+            False,
+            f"Нельзя автоматически провести платёж в валюте {event.currency.strip().upper()} для рублёвого тарифа. "
+            "Оставьте событие в сверке.",
+        )
+
     if not target_user_id or not target_plan_id:
         event.status = "open"
         await session.commit()

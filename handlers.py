@@ -65,6 +65,7 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     DEFAULT_NOTIF_TRIAL_EXPIRING, DEFAULT_NOTIF_TRIAL_DISCOUNT, DEFAULT_NOTIF_TRIAL_FINISHED, \
     DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE
 from payment_integrity import (
+    BLOCKED_MISMATCH_ISSUES,
     GENERIC_LEGACY_PROVIDERS,
     MISMATCH_ISSUES,
     NON_RECOVERABLE_ISSUES,
@@ -1499,18 +1500,8 @@ async def settle_payment_intent(
         intent.status = "expired"
         raise ValueError("Payment intent has expired")
 
-    # Atomic CAS claim transition: only ONE caller can transition from pending/authorized to settling
-    claim_res = await session.execute(
-        update(PaymentIntent)
-        .where(PaymentIntent.id == intent.id, PaymentIntent.status.in_(["pending", "authorized"]))
-        .values(status="settling")
-    )
-    if claim_res.rowcount == 0:
-        return {"settled": False, "reason": "already_claimed", "end_date": None}
-
-    intent.status = "settling"
-
-    # Lock User -> UserSubscription to prevent lost subscription extensions & point race conditions
+    # Lock User -> UserSubscription FIRST (consistent global lock ordering before PaymentIntent/child rows
+    # to prevent AB-BA deadlocks with concurrent refunds and serialize concurrent settlements).
     bind = session.get_bind()
     dialect_name = bind.dialect.name if bind else ""
     if dialect_name == "sqlite":
@@ -1538,6 +1529,49 @@ async def settle_payment_intent(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+
+    # Re-read PaymentIntent & refund tombstones UNDER the User lock!
+    fresh_intent = await session.scalar(
+        select(PaymentIntent)
+        .where(PaymentIntent.id == intent.id)
+        .execution_options(populate_existing=True)
+    )
+    if fresh_intent is None:
+        await session.rollback()
+        return {"settled": False, "reason": "intent_not_found", "end_date": None}
+    intent = fresh_intent
+
+    if intent.status == "refunded" or await is_payment_refunded(
+        session,
+        provider=intent.provider,
+        payment_key=payment_charge_id or None,
+        prodamus_order_id=payment_charge_id if intent.provider == "prodamus" else None,
+        telegram_charge_id=telegram_charge_id or None,
+        provider_charge_id=payment_charge_id or None,
+        intent_token=intent.token,
+        is_initial_intent=True,
+    ):
+        await session.rollback()
+        return {"settled": False, "reason": "refunded", "end_date": None}
+
+    if intent.paid_at or intent.status == "paid":
+        await session.rollback()
+        return {"settled": False, "reason": "already_paid", "end_date": None}
+    if intent.status in ("settling", "cancelled", "expired"):
+        await session.rollback()
+        return {"settled": False, "reason": intent.status, "end_date": None}
+
+    # Atomic CAS claim transition: only ONE caller can transition from pending/authorized to settling
+    claim_res = await session.execute(
+        update(PaymentIntent)
+        .where(PaymentIntent.id == intent.id, PaymentIntent.status.in_(["pending", "authorized"]))
+        .values(status="settling")
+    )
+    if claim_res.rowcount == 0:
+        await session.rollback()
+        return {"settled": False, "reason": "already_claimed", "end_date": None}
+
+    intent.status = "settling"
 
     plan = await session.get(SubscriptionPlan, intent.plan_id) if intent.plan_id else None
     if not user:
@@ -10691,9 +10725,19 @@ async def _execute_telegram_payment_event(
 
             expected_amount = int(round(intent.final_amount * 100))
             expected_currency = (getattr(intent, "currency", None) or "RUB").upper()
-            if total_minor != expected_amount or currency != expected_currency or (from_uid and from_uid != intent.user_id):
+            if (from_uid and from_uid != intent.user_id) or currency != expected_currency or total_minor != expected_amount:
+                if from_uid and from_uid != intent.user_id:
+                    mismatch_issue = "wrong_user_review"
+                    mismatch_title = "Сверка Telegram Pay: оплата от другого пользователя"
+                elif currency != expected_currency:
+                    mismatch_issue = "currency_mismatch_review"
+                    mismatch_title = "Сверка Telegram Pay: неверная валюта оплаты"
+                else:
+                    mismatch_issue = "amount_mismatch_review"
+                    mismatch_title = "Сверка Telegram Pay: расхождение суммы оплаты"
                 payments_logger.error(
-                    "Telegram payment mismatch: user_id=%s, intent_user=%s, total_amount=%s, expected=%s, currency=%s",
+                    "Telegram payment mismatch (%s): user_id=%s, intent_user=%s, total_amount=%s, expected=%s, currency=%s",
+                    mismatch_issue,
                     from_uid,
                     intent.user_id,
                     total_minor,
@@ -10703,7 +10747,7 @@ async def _execute_telegram_payment_event(
                 rec_ev, _ = await record_reconciliation_event(
                     session,
                     provider="telegram_pay",
-                    issue_type="amount_mismatch_review",
+                    issue_type=mismatch_issue,
                     event_dedup_key=f"tg:mismatch:{tg_charge_id or prov_charge_id or intent.token}",
                     user_id=from_uid or intent.user_id,
                     plan_id=intent.plan_id,
@@ -10717,7 +10761,7 @@ async def _execute_telegram_payment_event(
                 await session.commit()
                 await _notify_admins_telegram_reconciliation(
                     bot,
-                    "Сверка Telegram Pay: несоответствие суммы/валюты/пользователя",
+                    mismatch_title,
                     f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
                     f"• Intent: <code>{intent.token}</code>\n"
                     f"• Получено: <b>{amount_rub:.2f} {html.escape(currency)}</b> от <code>{from_uid}</code>\n"
@@ -10762,7 +10806,101 @@ async def _execute_telegram_payment_event(
                 payment_charge_id=prov_charge_id or tg_charge_id,
                 telegram_charge_id=tg_charge_id,
             )
-            return "processed" if (settle_res and settle_res.get("settled")) else "duplicate"
+            if settle_res and settle_res.get("settled"):
+                return "processed"
+
+            # Post-CAS verification: distinguish a true duplicate retry from a SECOND distinct charge
+            # concurrently paying the same PaymentIntent (or a concurrent refund)!
+            reason = (settle_res or {}).get("reason")
+            await session.rollback()
+            fresh_intent = await session.scalar(
+                select(PaymentIntent)
+                .where(PaymentIntent.token == token)
+                .execution_options(populate_existing=True)
+            )
+            if reason == "refunded" or (fresh_intent is not None and fresh_intent.status == "refunded"):
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="late_success_after_refund_review",
+                    event_dedup_key=f"tg:late_after_refund:{tg_charge_id or prov_charge_id or token}",
+                    user_id=from_uid or (fresh_intent.user_id if fresh_intent else None),
+                    plan_id=fresh_intent.plan_id if fresh_intent else None,
+                    intent_token=token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"successful_payment arrived concurrently with or after refund for intent {token}.",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Заблокирована повторная активация возвращённого платежа Telegram Pay",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{token}</code>\n"
+                    f"• Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                )
+                return "reconciliation"
+
+            if fresh_intent is not None and (fresh_intent.status == "paid" or fresh_intent.paid_at is not None):
+                same_charge = bool(
+                    (tg_charge_id and getattr(fresh_intent, "telegram_payment_charge_id", None) == tg_charge_id)
+                    or (prov_charge_id and fresh_intent.provider_payment_id == prov_charge_id)
+                    or (not tg_charge_id and not prov_charge_id)
+                )
+                if same_charge:
+                    return "duplicate"
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="duplicate_order_paid_review",
+                    event_dedup_key=f"tg:dup_paid:{tg_charge_id or prov_charge_id}:{token}",
+                    user_id=from_uid or fresh_intent.user_id,
+                    plan_id=fresh_intent.plan_id,
+                    intent_token=fresh_intent.token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=(
+                        f"Distinct concurrent Telegram charge ({tg_charge_id or prov_charge_id}) arrived for "
+                        f"already-paid intent {fresh_intent.token} "
+                        f"(original_tg={getattr(fresh_intent, 'telegram_payment_charge_id', None)}, "
+                        f"original_prov={fresh_intent.provider_payment_id})"
+                    ),
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: повторная оплата оплаченного заказа",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{fresh_intent.token}</code>\n"
+                    f"• Новый Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                )
+                return "reconciliation"
+
+            if fresh_intent is not None and fresh_intent.status == "settling":
+                raise RuntimeError(f"Concurrent settlement still in progress for intent {token}")
+
+            rec_ev, _ = await record_reconciliation_event(
+                session,
+                provider="telegram_pay",
+                issue_type="late_success_review",
+                event_dedup_key=f"tg:unsettle:{tg_charge_id or prov_charge_id or token}",
+                user_id=from_uid or (fresh_intent.user_id if fresh_intent else None),
+                plan_id=fresh_intent.plan_id if fresh_intent else None,
+                intent_token=token,
+                provider_payment_id=tg_charge_id or prov_charge_id or None,
+                amount=amount_rub,
+                currency=currency or "RUB",
+                details=f"Settlement not applied (reason={reason}, intent_status={fresh_intent.status if fresh_intent else 'missing'})",
+                payload=raw_tg_payload,
+            )
+            await session.commit()
+            return "reconciliation"
 
         if payload.startswith("token_"):
             parsed_tok = _parse_token_invoice_payload(payload)
@@ -10791,10 +10929,16 @@ async def _execute_telegram_payment_event(
 
             payload_uid, rub_amount = parsed_tok
             if (from_uid and from_uid != payload_uid) or currency != "RUB" or total_minor != rub_amount * 100:
+                if from_uid and from_uid != payload_uid:
+                    tok_issue = "wrong_user_review"
+                elif currency != "RUB":
+                    tok_issue = "currency_mismatch_review"
+                else:
+                    tok_issue = "amount_mismatch_review"
                 rec_ev, _ = await record_reconciliation_event(
                     session,
                     provider="telegram_pay",
-                    issue_type="amount_mismatch_review",
+                    issue_type=tok_issue,
                     event_dedup_key=f"tg:tok_mismatch:{charge_dedup_key}",
                     user_id=from_uid or payload_uid,
                     provider_payment_id=tg_charge_id or prov_charge_id or None,
@@ -10844,6 +10988,29 @@ async def _execute_telegram_payment_event(
             bind_tok = session.get_bind()
             if bind_tok and bind_tok.dialect.name != "sqlite":
                 await session.execute(select(User.id).where(User.id == payload_uid).with_for_update())
+
+            if await is_payment_refunded(
+                session,
+                provider="telegram_pay",
+                payment_key=charge_dedup_key,
+                telegram_charge_id=tg_charge_id or None,
+                provider_charge_id=prov_charge_id or None,
+                is_initial_intent=False,
+            ):
+                await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="late_success_after_refund_review",
+                    event_dedup_key=f"tg:late_after_refund:{tg_charge_id or prov_charge_id or payload}",
+                    user_id=payload_uid,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency="RUB",
+                    details="Поступило пополнение токенов по ранее возвращённому платежу. Начисление заблокировано.",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                return "reconciliation"
 
             # Atomic DB-level deduplication BEFORE crediting balance!
             try:
@@ -10968,6 +11135,30 @@ async def _execute_telegram_payment_event(
                     .where(UserSubscription.user_id == user.id)
                     .execution_options(populate_existing=True)
                 )
+
+            if await is_payment_refunded(
+                session,
+                provider="telegram_pay",
+                payment_key=charge_dedup_key,
+                telegram_charge_id=tg_charge_id or None,
+                provider_charge_id=prov_charge_id or None,
+                is_initial_intent=False,
+            ):
+                await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="late_success_after_refund_review",
+                    event_dedup_key=f"tg:late_after_refund:{tg_charge_id or prov_charge_id or payload}",
+                    user_id=user.id,
+                    plan_id=plan.id,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency="RUB",
+                    details="Поступило событие legacy sub по ранее возвращённому платежу. Активация заблокирована.",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                return "reconciliation"
 
             # Atomic DB-level dedup BEFORE granting access (and do NOT drain referral points!)
             try:
@@ -13715,15 +13906,27 @@ async def admin_reconciliation_view(callback: CallbackQuery, state: FSMContext |
     if ev.resolution_note:
         text += f"\n<b>Итог обработки:</b> {html.escape(ev.resolution_note[:300])}\n"
 
+    has_intent_mismatch_conflict = bool(
+        intent is not None
+        and (
+            (ev.currency and ev.currency.strip().upper() != (getattr(intent, "currency", None) or "RUB").strip().upper())
+            or (ev.provider and intent.provider and ev.provider != intent.provider)
+            or (ev.user_id and ev.user_id != intent.user_id)
+        )
+    )
     can_recover_normal = (
         ev.status == "open"
         and ev.issue_type not in NON_RECOVERABLE_ISSUES
         and ev.issue_type not in MISMATCH_ISSUES
+        and not has_intent_mismatch_conflict
         and bool(ev.intent_token or (ev.user_id and ev.plan_id))
     )
     can_recover_override = (
         ev.status == "open"
         and ev.issue_type in MISMATCH_ISSUES
+        and not has_intent_mismatch_conflict
+        and ev.amount is not None
+        and float(ev.amount) > 0
         and bool(ev.intent_token or (ev.user_id and ev.plan_id))
     )
     can_record_refund = (
@@ -13740,7 +13943,11 @@ async def admin_reconciliation_view(callback: CallbackQuery, state: FSMContext |
             )
         elif can_recover_override:
             action_hints.append(
-                "• <b>Подтвердить расхождение и выдать доступ</b> — выдаст доступ по фактически полученной сумме после вашей ручной проверки в кабинете провайдера."
+                "• <b>Подтвердить расхождение суммы и выдать доступ</b> — выдаст доступ по фактически полученной сумме в той же валюте после вашей проверки в кабинете провайдера."
+            )
+        elif ev.issue_type in BLOCKED_MISMATCH_ISSUES or has_intent_mismatch_conflict:
+            action_hints.append(
+                "• Автоматическое проведение по исходному заказу запрещено: не совпадает валюта, провайдер или пользователь (это исказило бы учёт выручки и принадлежность платежа). Оставьте запись в сверке для ручной проверки или возврата."
             )
         elif ev.issue_type in NON_RECOVERABLE_ISSUES:
             action_hints.append(
@@ -13837,9 +14044,9 @@ async def confirm_admin_reconciliation_action(callback: CallbackQuery, state: FS
         ),
         "recoveroverride": (
             f"{header}{expected_str}"
-            "⚠️ <b>Внимание: обнаружено расхождение суммы, валюты или провайдера.</b>\n"
+            "⚠️ <b>Внимание: обнаружено расхождение суммы (в той же валюте).</b>\n"
             "Подтвердите, что вы проверили фактическое поступление денег в кабинете провайдера "
-            "и разрешаете выдать доступ с фиксацией полученной суммы."
+            "и разрешаете выдать доступ с фиксацией фактически полученной суммы."
         ),
         "refund": (
             f"{header}"

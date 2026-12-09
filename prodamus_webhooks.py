@@ -983,6 +983,97 @@ async def _process_successful_payment(
     if should_use_intent_path and intent is not None:
         from handlers import settle_payment_intent
 
+        async def _record_duplicate_order_paid(settled_intent: PaymentIntent):
+            await _upsert_prodamus_payment_review(
+                session,
+                user_id=settled_intent.user_id,
+                plan_id=settled_intent.plan_id,
+                amount=amount,
+                payment_key=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{settled_intent.token}",
+                subscription_id=subscription_id,
+                profile_id=profile_id,
+                currency=currency or "RUB",
+                is_demo=False,
+                attempt=attempt,
+                payment_num=payment_num,
+                error_code=None,
+                event_code=event_code,
+                status="duplicate_order_paid_review",
+                review_reason=(
+                    f"Distinct Prodamus transaction {payment_key} arrived for already-paid intent "
+                    f"{settled_intent.token} (original={settled_intent.provider_payment_id})"
+                ),
+                payload=payload,
+                now=now,
+            )
+            rec_ev, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="duplicate_order_paid_review",
+                event_dedup_key=f"prodamus:dup_order_paid:{payment_key}",
+                user_id=settled_intent.user_id,
+                plan_id=settled_intent.plan_id,
+                intent_token=settled_intent.token,
+                provider_payment_id=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{settled_intent.token}",
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=amount,
+                currency=currency or "RUB",
+                details=(
+                    f"New Prodamus transaction {payment_key} arrived for already-paid non-recurring intent "
+                    f"{settled_intent.token} (original={settled_intent.provider_payment_id})"
+                ),
+                payload=payload,
+            )
+            await session.commit()
+            await _send_admin_alert(
+                bot,
+                f"🚨 <b>Сверка платежей: повторная оплата уже оплаченного заказа</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                f"• Intent token: <code>{settled_intent.token}</code>\n"
+                f"• Новая транзакция Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Сумма: <b>{amount:.2f} RUB</b>\n\n"
+                f"Заказ уже оплачен ранее (<code>{html.escape(str(settled_intent.provider_payment_id or '-'))}</code>). "
+                f"Платёж зафиксирован в сверку для проверки/возврата.",
+            )
+
+        async def _record_late_after_refund(target_intent: PaymentIntent):
+            rec_ev, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="late_success_after_refund_review",
+                event_dedup_key=f"prodamus:late_after_refund:{prodamus_order_id or payment_key}",
+                user_id=target_intent.user_id,
+                plan_id=target_intent.plan_id,
+                intent_token=target_intent.token,
+                provider_payment_id=prodamus_order_id or payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{target_intent.token}",
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=raw_sum,
+                currency=currency or "RUB",
+                details=(
+                    f"Запоздалый success-вебхук ({event_code}) по ранее возвращённому платежу "
+                    f"{prodamus_order_id or payment_key}. Повторная активация заблокирована."
+                ),
+                payload=payload,
+            )
+            await session.commit()
+            await _send_admin_alert(
+                bot,
+                f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+                f"• User ID: <code>{target_intent.user_id}</code>\n"
+                f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+                f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+            )
+
         # Wrong provider enforcement
         if intent.provider != "prodamus":
             log.critical(
@@ -1185,11 +1276,51 @@ async def _process_successful_payment(
             return
 
         # Valid initial PaymentIntent settlement:
-        # Lock User FIRST before inserting child ProdamusPayment (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
+        # Lock User FIRST before re-reading intent/refund tombstones or inserting child rows!
+        # Serializes concurrent distinct order_id webhooks & concurrent success/refund cleanly.
         bind_init = session.get_bind()
-        if bind_init and bind_init.dialect.name != "sqlite":
+        if bind_init and bind_init.dialect.name == "sqlite":
+            await session.execute(
+                update(User).where(User.id == intent.user_id).values(subscription_end=User.subscription_end)
+            )
+        elif bind_init:
             await session.execute(select(User.id).where(User.id == intent.user_id).with_for_update())
 
+        intent = await session.scalar(
+            select(PaymentIntent)
+            .where(PaymentIntent.id == intent.id)
+            .execution_options(populate_existing=True)
+        )
+        if intent is None:
+            return
+
+        # Re-check refund tombstone & intent status UNDER the User lock!
+        if intent.status == "refunded" or await is_payment_refunded(
+            session,
+            provider="prodamus",
+            payment_key=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            intent_token=intent.token,
+            is_initial_intent=True,
+        ):
+            await _record_late_after_refund(intent)
+            return
+
+        if intent.status == "paid" or intent.paid_at is not None:
+            same_as_initial = bool(
+                (intent.provider_payment_id and payment_key == intent.provider_payment_id)
+                or (prodamus_order_id and intent.provider_payment_id and str(prodamus_order_id) == str(intent.provider_payment_id))
+                or (merchant_order_num and payment_key == merchant_order_num and not prodamus_order_id)
+            )
+            if same_as_initial:
+                return
+            if is_recurring_renewal or (subscription_id and (payment_num or 0) > 1):
+                should_use_intent_path = False
+            else:
+                await _record_duplicate_order_paid(intent)
+                return
+
+    if should_use_intent_path and intent is not None:
         # Claim/update ProdamusPayment atomically inside savepoint, then settle intent atomically.
         redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
         existing_pmt = await _find_existing_prodamus_payment(
@@ -1224,6 +1355,28 @@ async def _process_successful_payment(
                 )
             )
             if cas_res.rowcount == 0:
+                await session.rollback()
+                fresh_pmt = await session.scalar(
+                    select(ProdamusPayment)
+                    .where(ProdamusPayment.id == existing_pmt.id)
+                    .execution_options(populate_existing=True)
+                )
+                fresh_intent = await session.scalar(
+                    select(PaymentIntent)
+                    .where(PaymentIntent.id == intent.id)
+                    .execution_options(populate_existing=True)
+                )
+                if fresh_pmt and fresh_pmt.status == "refunded":
+                    await _record_late_after_refund(fresh_intent or intent)
+                    return
+                if fresh_intent and (fresh_intent.status == "paid" or fresh_intent.paid_at is not None):
+                    same_as_initial = bool(
+                        (fresh_intent.provider_payment_id and payment_key == fresh_intent.provider_payment_id)
+                        or (prodamus_order_id and fresh_intent.provider_payment_id and str(prodamus_order_id) == str(fresh_intent.provider_payment_id))
+                        or (merchant_order_num and payment_key == merchant_order_num and not prodamus_order_id)
+                    )
+                    if not same_as_initial:
+                        await _record_duplicate_order_paid(fresh_intent)
                 return
         else:
             try:
@@ -1269,7 +1422,24 @@ async def _process_successful_payment(
             provider_next_payment_at=next_payment_at,
         )
         if not (settle_res and settle_res.get("settled")):
+            reason = (settle_res or {}).get("reason")
             await session.rollback()
+            fresh_intent = await session.scalar(
+                select(PaymentIntent)
+                .where(PaymentIntent.id == intent.id)
+                .execution_options(populate_existing=True)
+            )
+            if reason == "refunded" or (fresh_intent is not None and fresh_intent.status == "refunded"):
+                await _record_late_after_refund(fresh_intent or intent)
+                return
+            if fresh_intent is not None and (fresh_intent.status == "paid" or fresh_intent.paid_at is not None):
+                same_as_initial = bool(
+                    (fresh_intent.provider_payment_id and payment_key == fresh_intent.provider_payment_id)
+                    or (prodamus_order_id and fresh_intent.provider_payment_id and str(prodamus_order_id) == str(fresh_intent.provider_payment_id))
+                    or (merchant_order_num and payment_key == merchant_order_num and not prodamus_order_id)
+                )
+                if not same_as_initial:
+                    await _record_duplicate_order_paid(fresh_intent)
         return
 
     # 8. Recurring renewal / legacy direct Prodamus payment path
@@ -1353,6 +1523,48 @@ async def _process_successful_payment(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+
+    # Re-check refund tombstone UNDER the User lock (consistent with concurrent refund webhook!)
+    if await is_payment_refunded(
+        session,
+        provider="prodamus",
+        payment_key=payment_key,
+        prodamus_order_id=prodamus_order_id,
+        intent_token=None,
+        is_initial_intent=False,
+    ):
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="late_success_after_refund_review",
+            event_dedup_key=f"prodamus:late_after_refund:{prodamus_order_id or payment_key}",
+            user_id=user_id,
+            plan_id=plan.id,
+            intent_token=None,
+            provider_payment_id=prodamus_order_id or payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details=(
+                f"Запоздалый success-вебхук ({event_code}) по ранее возвращённому платежу "
+                f"{prodamus_order_id or payment_key}. Повторная активация заблокирована."
+            ),
+            payload=payload,
+        )
+        await session.commit()
+        await _send_admin_alert(
+            bot,
+            f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+            f"• User ID: <code>{user_id}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+            f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+        )
+        return
 
     # Legacy + unified Transaction replay check BEFORE any mutation (now serialized under User lock)
     tx_dedup_conds = [Transaction.payment_key == canon_key]
