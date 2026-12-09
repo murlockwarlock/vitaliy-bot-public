@@ -6296,7 +6296,8 @@ async def confirm_del_cont_media(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.edit_content, ~F.text.startswith('/'))
 async def save_content(message: Message, state: FSMContext, bot: Bot):
-    if await state.get_state() != AdminStates.edit_content.state:
+    current_state = await state.get_state()
+    if isinstance(current_state, str) and current_state != AdminStates.edit_content.state:
         return
     await clean_chat_after_input(message, state)
     if not await is_admin_actor(message.from_user.id):
