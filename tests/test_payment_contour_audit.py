@@ -43,7 +43,7 @@ import referral_service
 from admin_roles import AdminPermission, AdminRole
 from database import (
     BotConfig,
-    DBMessage,
+    Message as DBMessage,
     FunnelLanding,
     PaymentConfig,
     PaymentIntent,
