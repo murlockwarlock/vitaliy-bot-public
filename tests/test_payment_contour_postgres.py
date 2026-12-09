@@ -35,6 +35,7 @@ import payment_integrity
 import prodamus_webhooks
 import referral_service
 import subscription_notifications
+from admin_roles import AdminRole
 from database import (
     Base,
     PaymentConfig,
@@ -868,8 +869,11 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(m2["prodamus_backfilled"], 0)
             after = await payment_integrity.compute_payment_revenue_stats(session)
             self.assertAlmostEqual(after["prodamus_rub"] - before["prodamus_rub"], 2000.0, places=2)
+            self.assertAlmostEqual(after["telegram_sub_rub"] - before["telegram_sub_rub"], 500.0, places=2)
+            self.assertAlmostEqual(after["telegram_token_rub"] - before["telegram_token_rub"], 100.0, places=2)
             self.assertAlmostEqual(after["telegram_rub"] - before["telegram_rub"], 600.0, places=2)
-            self.assertAlmostEqual(after["subscription_rub"] - before["subscription_rub"], 2600.0, places=2)
+            self.assertAlmostEqual(after["subscription_rub"] - before["subscription_rub"], 2500.0, places=2)
+            self.assertAlmostEqual(after["total_rub"] - before["total_rub"], 2600.0, places=2)
             self.assertEqual(after["unclassified_legacy_count"] - before["unclassified_legacy_count"], 1)
             self.assertIsNone((await session.get(Transaction, ambig_id)).amount_unit)
 
@@ -1413,3 +1417,254 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tx_a.amount, 85000)
             self.assertAlmostEqual(gr_a.amount, 850.0, places=2)
             self.assertEqual((await session.get(User, referrer_id)).referral_balance, 425)
+
+    async def test_pg_m1_concurrent_recover_vs_admin_refund_and_10x_duplicate_refund_webhooks(self):
+        bot = MockBot()
+        user_id = self._uid()
+        admin_id = self._uid()
+        ref_buyer = self._uid()
+        referrer_id = self._uid()
+        plan_id = self._uid() % 100000 + 58000
+
+        async with self.session_maker() as session:
+            session.add_all([
+                User(id=user_id, first_name="PgRaceUser"),
+                User(id=admin_id, first_name="PgAdmin", is_admin=True, admin_role=AdminRole.FULL_ADMIN.value),
+                User(id=referrer_id, first_name="PgRefOwner", referral_balance=0),
+                User(id=ref_buyer, first_name="PgRefBuyer", referrer_id=referrer_id),
+                SubscriptionPlan(
+                    id=plan_id, name="PG Race Plan", price=1000.0, duration_value=30, duration_unit="days",
+                    allow_auto_renewal=False, is_active=True,
+                ),
+            ])
+            await session.commit()
+
+            # Create cancelled intent + late success reconciliation event (eligible for BOTH recover & refund!)
+            it = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            it.status = "cancelled"
+            await session.commit()
+            tok = it.token
+
+        oid = f"pg_race_{secrets.token_hex(5)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid, "order_num": f"pi_{tok}",
+            "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+
+        async with self.session_maker() as session:
+            ev = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.intent_token == tok,
+                    PaymentReconciliationEvent.issue_type == "late_success_review",
+                )
+            )
+            self.assertIsNotNone(ev)
+            ev_id = ev.id
+
+        # 1. M1: Race recover_reconciliation_event vs confirmed_admin_preconcile_refund concurrently!
+        async def _run_recover():
+            async with self.session_maker() as s:
+                return await payment_integrity.recover_reconciliation_event(s, bot, event_id=ev_id, admin_id=admin_id)
+
+        async def _run_admin_refund():
+            cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=admin_id),
+                data=f"confirmed_admin_preconcile_refund_{ev_id}_0",
+                bot=bot,
+                message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=admin_id), message_id=91),
+                answer=AsyncMock(),
+            )
+            await handlers.confirmed_admin_reconciliation_action(cb)
+            return cb
+
+        rec_res, ref_cb = await asyncio.gather(_run_recover(), _run_admin_refund())
+        rec_ok, _ = rec_res
+
+        async with self.session_maker() as session:
+            ev_final = await session.get(PaymentReconciliationEvent, ev_id)
+            it_final = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok))
+            grants = (await session.scalars(select(SubscriptionGrant).where(SubscriptionGrant.user_id == user_id))).all()
+            self.assertIn(ev_final.status, ("resolved_recovered", "resolved_refunded"))
+            if ev_final.status == "resolved_recovered":
+                self.assertTrue(rec_ok)
+                self.assertEqual(it_final.status, "paid")
+                self.assertEqual(len([g for g in grants if g.status == "active"]), 1)
+            else:
+                self.assertFalse(rec_ok)
+                self.assertEqual(it_final.status, "refunded")
+                self.assertEqual(len([g for g in grants if g.status == "active"]), 0)
+
+        # 2. 10x concurrent duplicate Prodamus refund webhooks -> single revocation & single referral reversal!
+        async with self.session_maker() as session:
+            it_r = await handlers.create_payment_intent(session, user_id=ref_buyer, plan_id=plan_id, provider="prodamus")
+            tok_r = it_r.token
+        oid_r = f"pg_ref10_{secrets.token_hex(5)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_r, "order_num": f"pi_{tok_r}",
+            "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        async with self.session_maker() as session:
+            self.assertEqual((await session.get(User, referrer_id)).referral_balance, 500)
+
+        refund_payload = {
+            "order_id": oid_r, "order_num": f"pi_{tok_r}",
+            "sum": "1000.00", "currency": "rub", "payment_status": "refund",
+        }
+        await asyncio.gather(*[
+            prodamus_webhooks.process_prodamus_payment(dict(refund_payload), bot=bot)
+            for _ in range(10)
+        ])
+        async with self.session_maker() as session:
+            self.assertEqual((await session.get(User, referrer_id)).referral_balance, 0)
+            ref_logs = (await session.scalars(
+                select(ReferralPaymentLog).where(ReferralPaymentLog.paying_user_id == ref_buyer)
+            )).all()
+            self.assertEqual(len(ref_logs), 1)
+            self.assertIsNotNone(ref_logs[0].reversed_at)
+            sub_r = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == ref_buyer))
+            self.assertLessEqual(sub_r.end_date, msk_now() + timedelta(seconds=5))
+
+    async def test_pg_m5_h3_h4_concurrent_trial_100pct_promo_and_points_double_spend(self):
+        bot = MockBot()
+        u_trial = self._uid()
+        u_promo = self._uid()
+        u_pts = self._uid()
+        trial_plan_id = self._uid() % 100000 + 58200
+        paid_plan_id = trial_plan_id + 1
+        code100 = f"PG100_{secrets.token_hex(4).upper()}"
+        now = msk_now()
+
+        async with self.session_maker() as session:
+            session.add_all([
+                User(id=u_trial, first_name="PgTrialRace"),
+                User(id=u_promo, first_name="PgPromo100"),
+                User(id=u_pts, first_name="PgPtsAuth", referral_balance=500),
+                SubscriptionPlan(
+                    id=trial_plan_id, name="PG Free Trial", price=0.0, duration_value=7, duration_unit="days",
+                    is_trial=True, allow_auto_renewal=False, is_active=True,
+                ),
+                SubscriptionPlan(
+                    id=paid_plan_id, name="PG Paid Plan", price=1000.0, duration_value=30, duration_unit="days",
+                    allow_auto_renewal=False, is_active=True,
+                ),
+                PromoCode(
+                    code=code100, discount_percent=100, free_days=0, max_uses=5,
+                    is_active=True, applies_to_all_plans=True,
+                ),
+            ])
+            await session.commit()
+
+        # 1. M5: 5 concurrent free trial checkouts -> strictly ONE TrialUsageHistory and ONE grant!
+        def _mk_cb(uid, pid):
+            return SimpleNamespace(
+                from_user=SimpleNamespace(id=uid), data=f"select_plan_{pid}", bot=bot,
+                message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=uid), message_id=1),
+                answer=AsyncMock(),
+            )
+
+        await asyncio.gather(*[
+            handlers.process_plan_selection(_mk_cb(u_trial, trial_plan_id))
+            for _ in range(5)
+        ])
+        async with self.session_maker() as session:
+            self.assertEqual(len((await session.scalars(select(TrialUsageHistory).where(TrialUsageHistory.user_id == u_trial))).all()), 1)
+            self.assertEqual(len((await session.scalars(select(SubscriptionGrant).where(SubscriptionGrant.user_id == u_trial))).all()), 1)
+
+        # 2. H3: 5 concurrent 100%-promo checkouts -> strictly ONE free period!
+        msg_p = SimpleNamespace(
+            from_user=SimpleNamespace(id=u_promo, first_name="PgPromo100", username=None),
+            chat=SimpleNamespace(id=u_promo), text=code100, answer=AsyncMock(),
+        )
+        await handlers.process_user_promo_code(msg_p, AsyncMock(), bot)
+        await asyncio.gather(*[
+            handlers.process_plan_selection(_mk_cb(u_promo, paid_plan_id))
+            for _ in range(5)
+        ])
+        async with self.session_maker() as session:
+            self.assertEqual(len((await session.scalars(select(SubscriptionGrant).where(SubscriptionGrant.user_id == u_promo))).all()), 1)
+
+        # 3. H4: Expired 'authorized' TG intent keeps 500 pts reserved under PG MVCC -> second intent reserves 0!
+        async with self.session_maker() as session:
+            it_a = await handlers.create_payment_intent(session, user_id=u_pts, plan_id=paid_plan_id, provider="telegram_pay")
+            it_a.status = "authorized"
+            it_a.pre_checkout_approved_at = now - timedelta(hours=2)
+            it_a.expires_at = now - timedelta(hours=1)
+            await session.commit()
+            self.assertEqual(await handlers.get_active_reserved_points(session, u_pts), 500)
+            it_b = await handlers.create_payment_intent(session, user_id=u_pts, plan_id=paid_plan_id, provider="prodamus")
+            self.assertEqual(it_b.points_reserved, 0)
+            self.assertAlmostEqual(it_b.final_amount, 1000.0, places=2)
+
+    async def test_pg_b3_b4_compat_schema_legacy_tokens_and_never_granted_refund(self):
+        bot = MockBot()
+        user_id = self._uid()
+        plan_id = self._uid() % 100000 + 58500
+        now = msk_now()
+        trial_end = now + timedelta(days=7)
+
+        # 1. Verify _ensure_postgresql_compat_schema idempotently provides discount_promo_code_id & claimed_at
+        async with self.engine.begin() as conn:
+            await _ensure_postgresql_compat_schema(conn)
+            cols_sub = (await conn.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'user_subscriptions'"
+            ))).scalars().all()
+            cols_rec = (await conn.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'payment_reconciliation_events'"
+            ))).scalars().all()
+            self.assertIn("discount_promo_code_id", cols_sub)
+            self.assertIn("claimed_at", cols_rec)
+
+        async with self.session_maker() as session:
+            await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+            before = await payment_integrity.compute_payment_revenue_stats(session)
+
+            session.add(User(id=user_id, first_name="PgB3B4", subscription_end=trial_end))
+            session.add(SubscriptionPlan(
+                id=plan_id, name="PG B3 Plan", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=False, is_active=True,
+            ))
+            session.add(UserSubscription(
+                user_id=user_id, plan_id=None, start_date=now, end_date=trial_end,
+                auto_renewal=False, payment_provider="Trial Welcome", discount_percent=0,
+            ))
+            # 2. B4: Legacy Telegram token Transaction without PaymentIntent
+            tok_tx = Transaction(
+                user_id=user_id, amount=25000, currency="RUB", provider=f"pg_tok_{secrets.token_hex(5)}",
+                payment_source=None, amount_unit=None, payment_key=None, status="success",
+            )
+            session.add(tok_tx)
+            await session.commit()
+            tok_tx_id = tok_tx.id
+            it_mm = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            tok_mm = it_mm.token
+
+        async with self.session_maker() as session:
+            await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+            after = await payment_integrity.compute_payment_revenue_stats(session)
+            refreshed = await session.get(Transaction, tok_tx_id)
+            self.assertEqual(refreshed.payment_source, "telegram_token")
+            self.assertEqual(refreshed.amount_unit, "minor")
+            self.assertAlmostEqual(after["telegram_token_rub"] - before["telegram_token_rub"], 250.0, places=2)
+            self.assertAlmostEqual(after["subscription_rub"] - before["subscription_rub"], 0.0, places=2)
+            self.assertIsNone(await session.scalar(
+                select(PaymentReconciliationEvent).where(PaymentReconciliationEvent.event_dedup_key == f"legacy:tx:{tok_tx_id}")
+            ))
+
+        # 3. B3: Refund on never-granted amount_mismatch_review preserves Trial Welcome in PostgreSQL!
+        oid_mm = f"pg_mm_{secrets.token_hex(4)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_mm, "order_num": f"pi_{tok_mm}",
+            "sum": "700.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_mm, "order_num": f"pi_{tok_mm}",
+            "sum": "700.00", "currency": "rub", "payment_status": "refund",
+        }, bot=bot)
+        async with self.session_maker() as session:
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            usr = await session.get(User, user_id)
+            self.assertAlmostEqual((sub.end_date - trial_end).total_seconds(), 0.0, delta=2.0)
+            self.assertAlmostEqual((usr.subscription_end - trial_end).total_seconds(), 0.0, delta=2.0)
+            self.assertEqual((await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_mm))).status, "refunded")

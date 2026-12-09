@@ -595,6 +595,36 @@ def normalize_llm_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
     return normalized
 
 
+class AIErrorResponse(str):
+    """Typed string returned by AI functions on terminal failure or config error.
+
+    Subclasses `str` for full compatibility with callers expecting text, while
+    explicitly marking failures so payment handlers refund debited tokens, skip
+    persisting error messages to dialogue history, and show clients a clean message.
+    """
+
+    is_ai_error: bool = True
+
+    def __new__(
+        cls,
+        internal_text: str,
+        *,
+        user_message: str | None = None,
+        error_code: str | None = None,
+    ):
+        obj = super().__new__(cls, internal_text)
+        obj.user_message = user_message or (
+            "⚠️ Сейчас сервис временно не смог сформировать ответ. "
+            "Попробуй отправить сообщение ещё раз через минуту."
+        )
+        obj.error_code = error_code
+        return obj
+
+
+def is_ai_error_response(value: Any) -> bool:
+    return isinstance(value, AIErrorResponse) or bool(getattr(value, "is_ai_error", False))
+
+
 async def get_ai_response_for_topic(
         user_id: int,
         user_prompt: str,
@@ -633,7 +663,14 @@ async def get_ai_response_for_topic(
             ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
             if error_text:
                 logger.warning("AI config error for user_id=%s topic=%s: %s", user_id, topic_slug or "current", error_text)
-                return error_text
+                return AIErrorResponse(
+                    error_text,
+                    user_message=(
+                        "⚠️ ИИ-помощник временно недоступен из-за настроек сервиса. "
+                        "Администратор уже в курсе, попробуй немного позже."
+                    ),
+                    error_code="ai_config_error",
+                )
 
             effective_name = (user.name or user_name or user.first_name or "пользователь").strip()
 
@@ -973,7 +1010,14 @@ async def get_ai_response_for_topic(
                         except Exception as alert_exc:
                             logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
 
-                        return f"Произошла ошибка при генерации ответа ({primary_prov} -> {fallback_provider}).\nКод: {fb_err}"
+                        return AIErrorResponse(
+                            f"Произошла ошибка при генерации ответа ({primary_prov} -> {fallback_provider}).\nКод: {fb_err}",
+                            user_message=(
+                                "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
+                                "Попробуй отправить сообщение ещё раз через минуту."
+                            ),
+                            error_code=str(fb_cls or "ai_terminal_error"),
+                        )
 
                 # Terminal error without fallback
                 ai_log_ids = [log_id_1] if log_id_1 is not None else []
@@ -996,7 +1040,14 @@ async def get_ai_response_for_topic(
                 except Exception as alert_exc:
                     logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
 
-                return f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {e}"
+                return AIErrorResponse(
+                    f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {e}",
+                    user_message=(
+                        "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
+                        "Попробуй отправить сообщение ещё раз через минуту."
+                    ),
+                    error_code=str(primary_cls or "ai_terminal_error"),
+                )
 
 
 async def get_ai_response(

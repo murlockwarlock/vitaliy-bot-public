@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, BigInteger, Table, text, Float, Date, select, MetaData, update, delete, UniqueConstraint, event, Index, func
@@ -405,6 +406,7 @@ class UserSubscription(Base):
     user = relationship("User", back_populates="subscription")
     plan = relationship("SubscriptionPlan")
     discount_percent = Column(Integer, default=0, nullable=False)
+    discount_promo_code_id = Column(Integer, ForeignKey('promo_codes.id', ondelete='SET NULL'), nullable=True)
 
 
 class PromoCode(Base):
@@ -561,7 +563,7 @@ class PaymentReconciliationEvent(Base):
     event_dedup_key = Column(String(255), unique=True, nullable=False, index=True)
     provider = Column(String(32), nullable=False, index=True)  # 'prodamus', 'telegram_pay', 'landing'
     issue_type = Column(String(64), nullable=False, index=True)
-    status = Column(String(32), default='open', nullable=False, index=True)  # open, recovering, resolved_recovered, resolved_refunded, resolved_ignored, resolved_duplicate
+    status = Column(String(32), default='open', nullable=False, index=True)  # open, recovering, refunding, resolved_recovered, resolved_refunded, resolved_ignored, resolved_duplicate
     user_id = Column(BigInteger, nullable=True, index=True)
     plan_id = Column(Integer, nullable=True, index=True)
     intent_token = Column(String(64), nullable=True, index=True)
@@ -575,6 +577,7 @@ class PaymentReconciliationEvent(Base):
     details = Column(Text, nullable=True)
     redacted_payload = Column(Text, nullable=True)
     created_at = Column(DateTime, default=msk_now, nullable=False, index=True)
+    claimed_at = Column(DateTime, nullable=True)
     resolved_at = Column(DateTime, nullable=True)
     resolved_by_admin_id = Column(BigInteger, nullable=True)
     resolution_note = Column(Text, nullable=True)
@@ -1383,8 +1386,13 @@ async def _ensure_sqlite_compat_schema(conn):
         for index in table.indexes:
             try:
                 await conn.run_sync(lambda sync_conn, idx=index: idx.create(sync_conn, checkfirst=True))
-            except Exception:
-                pass
+            except Exception as idx_exc:
+                logging.getLogger("database").warning(
+                    "SQLite index %s creation skipped/failed on %s: %s",
+                    index.name,
+                    table.name,
+                    idx_exc,
+                )
 
     if existing_user_cols:
         await conn.execute(text(
@@ -1635,6 +1643,12 @@ async def _ensure_postgresql_compat_schema(conn):
     await conn.execute(text(
         'CREATE UNIQUE INDEX IF NOT EXISTS "uq_payment_intents_tg_charge_id" '
         'ON "payment_intents" ("telegram_payment_charge_id") WHERE "telegram_payment_charge_id" IS NOT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "user_subscriptions" ADD COLUMN IF NOT EXISTS "discount_promo_code_id" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_reconciliation_events" ADD COLUMN IF NOT EXISTS "claimed_at" TIMESTAMP NULL'
     ))
     await conn.execute(text(
         'UPDATE "funnel_config" '

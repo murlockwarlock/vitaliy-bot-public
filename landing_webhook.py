@@ -57,7 +57,7 @@ def _resolve_next_landing_status(current_status: str | None, incoming_status: st
     cur = (current_status or "").strip().lower()
     if cur == "paid" and incoming_status in {"opened", "form_submitted", "failed", "partial"}:
         return "paid"
-    if cur == "refunded" and incoming_status in {"opened", "form_submitted", "failed", "partial"}:
+    if cur == "refunded" and incoming_status in {"opened", "form_submitted", "failed", "partial", "paid"}:
         return "refunded"
     if cur == "form_submitted" and incoming_status == "opened":
         return "form_submitted"
@@ -259,7 +259,31 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
         user = await session.get(User, landing.user_id) if landing.user_id else None
 
         claim_event = None
-        if status == "paid":
+        late_paid_after_refund = False
+        if status == "paid" and prev_status == "refunded":
+            late_paid_after_refund = True
+            await record_reconciliation_event(
+                session,
+                provider="landing",
+                issue_type="late_success_after_refund_review",
+                event_dedup_key=f"landing:late_paid_after_refund:{landing.token}:{ext_payment_id or landing.id}",
+                user_id=landing.user_id or None,
+                provider_payment_id=ext_payment_id or None,
+                merchant_order_num=landing.token,
+                amount=float(landing.amount or 0),
+                currency=landing.currency or "RUB",
+                details="Получено повторное уведомление об оплате с лендинга по уже возвращённой сделке. Статус «возврат» сохранён.",
+                payload=payload,
+            )
+            await register_event(
+                session,
+                landing.user_id,
+                "landing_payment",
+                "landing_late_paid_after_refund",
+                meditation_id=landing.meditation_id,
+                payload=analytics_payload,
+            )
+        elif status == "paid":
             if not landing.paid_at:
                 landing.paid_at = msk_now()
             if landing.user_id and user:
@@ -446,6 +470,21 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
     safe_ext_id = html.escape(str(landing_ext_payment_id or "не указан"))
     safe_currency = html.escape(str(landing_currency or "RUB"))
 
+    if late_paid_after_refund:
+        for aid in admin_ids:
+            try:
+                await bot.send_message(
+                    aid,
+                    "⚠️ <b>Повторное уведомление об оплате с лендинга после возврата</b>\n\n"
+                    f"Сделка: <code>{safe_token}</code>\n"
+                    f"Клиент: {safe_name} (ID: <code>{safe_tg_id}</code>)\n"
+                    f"Сумма: {landing_amount or 0} {safe_currency}\n\n"
+                    "Статус сделки оставлен «возврат», повторный учёт в выручке заблокирован.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                logger.exception("Failed to notify admin %s about late paid after refund on landing", aid)
+
     if claim_event == "paid":
         recipients = []
         if landing_user_id:
@@ -556,48 +595,99 @@ async def _should_start_webhook_server() -> tuple[bool, str, int]:
     return (landing_active or prodamus_active), secret, port
 
 
+async def _alert_admins_webhook_server_failure(bot, port: int, exc: Exception) -> None:
+    if bot is None:
+        return
+    try:
+        admin_ids = await get_all_admin_ids()
+    except Exception:
+        admin_ids = list(OWNER_IDS)
+    err_text = html.escape(str(exc)[:250])
+    msg = (
+        "🚨 <b>Сбой запуска сервера приёма платежей (Prodamus / лендинг)</b>\n\n"
+        f"Порт: <code>{port}</code>\n"
+        f"Ошибка: <code>{err_text}</code>\n\n"
+        "Бот автоматически повторит попытку запуска. Пока сервер не запущен, уведомления об оплатах "
+        "Prodamus и с лендинга не могут приниматься."
+    )
+    for aid in set(admin_ids):
+        try:
+            await bot.send_message(aid, msg, parse_mode="HTML")
+        except Exception:
+            pass
+
+
 async def run_landing_webhook_server(bot):
     global _current_secret
 
-    should_start, secret, port = await _should_start_webhook_server()
-    while not should_start:
-        logger.info(
-            "Webhook HTTP server waiting for configuration "
-            "(включите Webhook лендинга или настройте Prodamus в админке)"
-        )
-        await asyncio.sleep(60)
-        try:
-            should_start, secret, port = await _should_start_webhook_server()
-        except Exception:
-            logger.exception("Error checking webhook server config")
-
-    _current_secret = secret
-
-    app = web.Application()
-    app["bot"] = bot
-    app.router.add_post("/webhook/landing-payment/{secret}", _handle_payment_update)
-    setup_prodamus_webhooks(app, bot)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-    logger.info(
-        "Webhook HTTP server listening on http://0.0.0.0:%s "
-        "(landing=/webhook/landing-payment/{secret}, prodamus=/webhooks/prodamus)",
-        port,
-    )
+    backoff_seconds = 5
+    last_alert_at = None
 
     while True:
-        # Периодически обновляем секрет из БД (на случай смены через админку)
-        await asyncio.sleep(60)
+        runner = None
         try:
-            async with async_session_maker() as session:
-                conf = await session.get(BotConfig, 1)
-                if conf and conf.webhook_enabled and conf.webhook_secret:
-                    _current_secret = conf.webhook_secret
-                else:
-                    _current_secret = ""
-        except Exception:
-            pass
+            should_start, secret, port = await _should_start_webhook_server()
+            while not should_start:
+                logger.info(
+                    "Webhook HTTP server waiting for configuration "
+                    "(включите Webhook лендинга или настройте Prodamus в админке)"
+                )
+                await asyncio.sleep(60)
+                should_start, secret, port = await _should_start_webhook_server()
+
+            _current_secret = secret
+
+            app = web.Application()
+            app["bot"] = bot
+            app.router.add_post("/webhook/landing-payment/{secret}", _handle_payment_update)
+            setup_prodamus_webhooks(app, bot)
+
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", port)
+            await site.start()
+
+            backoff_seconds = 5
+            last_alert_at = None
+            logger.info(
+                "Webhook HTTP server listening on http://0.0.0.0:%s "
+                "(landing=/webhook/landing-payment/{secret}, prodamus=/webhooks/prodamus)",
+                port,
+            )
+
+            while True:
+                # Периодически обновляем секрет из БД (на случай смены через админку)
+                await asyncio.sleep(60)
+                try:
+                    async with async_session_maker() as session:
+                        conf = await session.get(BotConfig, 1)
+                        if conf and conf.webhook_enabled and conf.webhook_secret:
+                            _current_secret = conf.webhook_secret
+                        else:
+                            _current_secret = ""
+                except Exception:
+                    logger.exception("Error refreshing webhook secret from DB")
+        except asyncio.CancelledError:
+            if runner is not None:
+                try:
+                    await runner.cleanup()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            logger.exception("Webhook HTTP server error; retrying in %ss", backoff_seconds)
+            if runner is not None:
+                try:
+                    await runner.cleanup()
+                except Exception:
+                    pass
+            now = msk_now()
+            if last_alert_at is None or (now - last_alert_at).total_seconds() >= 600:
+                last_alert_at = now
+                try:
+                    failed_port = locals().get("port", 8081)
+                    await _alert_admins_webhook_server_failure(bot, failed_port, exc)
+                except Exception:
+                    pass
+            await asyncio.sleep(backoff_seconds)
+            backoff_seconds = min(backoff_seconds * 2, 60)

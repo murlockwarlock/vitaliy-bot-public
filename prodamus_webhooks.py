@@ -10,6 +10,7 @@ import html
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
@@ -38,6 +39,7 @@ from payment_integrity import (
     classify_prodamus_event,
     create_prodamus_signature as _create_prodamus_signature,
     extract_prodamus_identities,
+    format_payment_intent_status,
     is_payment_refunded,
     parse_prodamus_bracket_form,
     parse_prodamus_datetime_msk_naive,
@@ -157,6 +159,16 @@ async def _send_admin_alert(bot, text: str) -> None:
             await bot.send_message(admin_id, text, parse_mode="HTML")
         except Exception:
             pass
+
+
+async def _notify_client_payment_hold(bot, user_id: int | None, text: str) -> None:
+    """Best-effort customer notification after DB commit so the client is never left without a response."""
+    if bot is None or not user_id:
+        return
+    try:
+        await bot.send_message(user_id, text, parse_mode="HTML")
+    except Exception:
+        pass
 
 
 async def _resolve_context(
@@ -491,7 +503,11 @@ async def _handle_auto_payment_failed(
     merchant_order_num = identities.get("merchant_order_num")
 
     if user_sub is not None:
-        user_sub.payment_attempt_count = max((user_sub.payment_attempt_count or 0) + 1, attempt or 1)
+        charge_attempt = identities.get("charge_attempt")
+        if charge_attempt is not None:
+            user_sub.payment_attempt_count = max(user_sub.payment_attempt_count or 0, charge_attempt)
+        else:
+            user_sub.payment_attempt_count = (user_sub.payment_attempt_count or 0) + 1
         user_sub.last_payment_attempt = now
         if profile_id and not user_sub.prodamus_profile_id:
             user_sub.prodamus_profile_id = profile_id
@@ -562,7 +578,21 @@ async def _handle_auto_payment_failed(
                 [InlineKeyboardButton(text="💳 Продлить доступ к программе", callback_data="show_subscription_info_from_chat")]
             ]
         )
-        dedup_key = f"prodamus_fail:{subscription_id or 0}:{attempt or now.strftime('%Y%m%d%H')}:{error_code}:{int(last_attempt)}"
+        cycle_marker = (
+            str(prodamus_order_id).strip()
+            if prodamus_order_id
+            else (
+                str(
+                    subscription_data.get("payment_date")
+                    or subscription_data.get("date_last_payment")
+                    or payload.get("date")
+                    or ""
+                ).strip()
+                or now.strftime("%Y%m%d")
+            )
+        )
+        charge_attempt_num = identities.get("charge_attempt") or 0
+        dedup_key = f"prodamus_fail:{subscription_id or 0}:{profile_id or 0}:{cycle_marker}:{charge_attempt_num}:{error_code}:{int(last_attempt)}"
         await send_deduplicated_notification(
             bot,
             user_id,
@@ -663,12 +693,12 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🧪 <b>Демо-платёж Prodamus проигнорирован</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
-            f"• Order num: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
+            f"🧪 <b>Тестовый (демо) платёж Prodamus проигнорирован</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Номер платежа Prodamus: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
+            f"• Заказ: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
             f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
-            f"Передан флаг <code>demo_mode=1</code>, доступ не выдавался.",
+            f"Передан признак тестового режима (<code>demo_mode=1</code>) — реальные деньги не списывались, доступ не выдавался.",
         )
         return
 
@@ -696,7 +726,7 @@ async def _process_successful_payment(
             prodamus_profile_id=profile_id,
             amount=raw_sum,
             currency=currency or "RUB",
-            details="Prodamus webhook lacks stable payment identity (order_id, payment_id, date, cycle)",
+            details="Провайдер Prodamus не передал номер платежа — автоматическая выдача доступа остановлена.",
             payload=payload,
         )
         await session.commit()
@@ -707,11 +737,16 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🚨 <b>Security Alert: Prodamus Missing Payment Identity</b>\n\n"
-            f"Вебхук не содержит стабильного идентификатора платежа (order_id, payment_id, date, cycle). "
-            f"Платёж не может быть надёжно дедуплицирован и отклонён от автоматической обработки.\n"
-            f"Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"Payload (redacted): <code>{html.escape(json.dumps(redacted, ensure_ascii=False)[:300])}</code>",
+            f"⚠️ <b>Сверка Prodamus: не получен номер платежа</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+            f"Платёж сохранён в раздел «Подписки и оплата → Сверка платежей», доступ автоматически не выдавался.",
+        )
+        await _notify_client_payment_hold(
+            bot,
+            user_id,
+            "⚠️ Мы получили уведомление о твоей оплате, но не смогли завершить активацию автоматически. "
+            "Информация уже передана администратору — доступ проверят и подключат вручную.",
         )
         return
 
@@ -776,12 +811,18 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
-            f"• User ID: <code>{user_id or 'не определён'}</code>\n"
+            f"🚫 <b>Сверка Prodamus: повторное уведомление по возвращённому платежу</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Номер платежа Prodamus: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+            f"• Клиент ID: <code>{user_id or 'не определён'}</code>\n"
             f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
-            f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+            f"По этому платежу ранее был зафиксирован возврат, поэтому доступ повторно не выдавался.",
+        )
+        await _notify_client_payment_hold(
+            bot,
+            user_id or (intent.user_id if intent else None),
+            "ℹ️ По этому платежу ранее был оформлен возврат, поэтому автоматическая активация доступа не выполнена. "
+            "Если ты оплачивал(а) подписку заново, напиши администратору — мы всё проверим.",
         )
         return
 
@@ -801,7 +842,7 @@ async def _process_successful_payment(
             prodamus_profile_id=profile_id,
             amount=raw_sum,
             currency=currency or "RUB",
-            details=f"Multiple subscribers share prodamus_subscription_id={subscription_id} and profile_id/user_id did not uniquely resolve subscriber",
+            details=f"Найдено несколько клиентов с общим кодом подписки Prodamus #{subscription_id} без уникального профиля.",
             payload=payload,
         )
         await session.commit()
@@ -814,13 +855,12 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🚨 <b>Сверка платежей: неоднозначный подписчик Prodamus</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Subscription ID: <code>{subscription_id}</code>\n"
-            f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
+            f"⚠️ <b>Сверка Prodamus: не удалось однозначно определить клиента</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Код подписки Prodamus: <code>{subscription_id}</code>\n"
+            f"• Номер платежа: <code>{html.escape(payment_key)}</code>\n"
             f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
-            f"Найдено несколько подписчиков с одинаковым кодом подписки Prodamus без однозначного profile_id. "
-            f"Платёж сохранён в сверку.",
+            f"У нескольких клиентов один и тот же код подписки Prodamus. Проверьте оплату в кабинете Prodamus и откройте «Подписки и оплата → Сверка платежей».",
         )
         return
 
@@ -841,7 +881,7 @@ async def _process_successful_payment(
             prodamus_profile_id=profile_id,
             amount=raw_sum,
             currency=currency or "RUB",
-            details=f"Could not resolve user_id={user_id} or plan_id={plan.id if plan else None}",
+            details=f"Не удалось автоматически определить клиента (ID={user_id or '—'}) или тариф (ID={plan.id if plan else '—'}).",
             payload=payload,
         )
         await session.commit()
@@ -855,14 +895,20 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🚨 <b>Сверка платежей: несопоставленная оплата Prodamus</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
-            f"• Order num: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
+            f"⚠️ <b>Сверка Prodamus: оплата без найденного клиента или тарифа</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Номер платежа Prodamus: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
+            f"• Заказ: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
             f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n"
-            f"• User ID: <code>{user_id or 'не определён'}</code>\n"
-            f"• Plan ID: <code>{plan.id if plan else 'не определён'}</code>\n\n"
-            f"Платёж сохранён в очередь сверки, доступ не выдан автоматически.",
+            f"• Клиент ID: <code>{user_id or 'не определён'}</code>\n"
+            f"• Тариф ID: <code>{plan.id if plan else 'не определён'}</code>\n\n"
+            f"Платёж сохранён в раздел «Подписки и оплата → Сверка платежей», доступ автоматически не выдавался.",
+        )
+        await _notify_client_payment_hold(
+            bot,
+            user_id,
+            "⚠️ Мы получили твою оплату, но не смогли автоматически определить тариф. "
+            "Информация уже передана администратору — доступ проверят и подключат вручную.",
         )
         return
 
@@ -887,7 +933,7 @@ async def _process_successful_payment(
             error_code=None,
             event_code=event_code,
             status="currency_mismatch_review",
-            review_reason=f"Expected RUB, received {currency}",
+            review_reason=f"Ожидалась валюта RUB, получена {currency}",
             payload=payload,
             now=now,
         )
@@ -906,7 +952,7 @@ async def _process_successful_payment(
             prodamus_profile_id=profile_id,
             amount=amount,
             currency=currency,
-            details=f"Expected RUB, received {currency}",
+            details=f"Ожидалась валюта RUB, получена {currency}",
             payload=payload,
         )
         await session.commit()
@@ -918,12 +964,18 @@ async def _process_successful_payment(
         )
         await _send_admin_alert(
             bot,
-            f"🚨 <b>Security Alert: Prodamus Currency Mismatch</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
-            f"• User ID: <code>{user_id}</code>\n"
-            f"• Expected: <b>RUB</b>, Received: <b>{html.escape(currency)}</b> ({amount:.2f})\n\n"
-            f"Платёж сохранён в сверку без выдачи доступа.",
+            f"⚠️ <b>Сверка Prodamus: оплата пришла в другой валюте</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Номер платежа: <code>{html.escape(payment_key)}</code>\n"
+            f"• Клиент ID: <code>{user_id}</code>\n"
+            f"• Ожидалось: <b>RUB</b>, получено: <b>{amount:.2f} {html.escape(currency)}</b>\n\n"
+            f"Доступ автоматически не выдавался. Проверьте платёж в разделе «Подписки и оплата → Сверка платежей».",
+        )
+        await _notify_client_payment_hold(
+            bot,
+            user_id,
+            "⚠️ Мы получили твою оплату, но валюта платежа отличается от валюты тарифа. "
+            "Информация уже передана администратору — мы проверим оплату и поможем подключить доступ.",
         )
         return
 
@@ -970,13 +1022,19 @@ async def _process_successful_payment(
             await session.commit()
             await _send_admin_alert(
                 bot,
-                f"🚨 <b>Сверка платежей: повторная оплата уже оплаченного заказа</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-                f"• Intent token: <code>{intent.token}</code>\n"
-                f"• Новая транзакция Prodamus: <code>{html.escape(payment_key)}</code>\n"
-                f"• Сумма: <b>{amount:.2f} RUB</b>\n\n"
-                f"Заказ уже оплачен ранее (<code>{html.escape(str(intent.provider_payment_id or '-'))}</code>). "
-                f"Платёж зафиксирован в сверку для проверки/возврата.",
+                f"⚠️ <b>Сверка Prodamus: повторная оплата уже оплаченного заказа</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Заказ: <code>{intent.token}</code>\n"
+                f"• Новый платёж Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Сумма: <b>{amount:.2f} руб.</b>\n\n"
+                f"Этот заказ уже был оплачен ранее (<code>{html.escape(str(intent.provider_payment_id or '-'))}</code>). "
+                f"Откройте «Подписки и оплата → Сверка платежей», чтобы проверить оплату и при необходимости оформить возврат.",
+            )
+            await _notify_client_payment_hold(
+                bot,
+                intent.user_id,
+                "⚠️ Похоже, прошла повторная оплата по уже оплаченному заказу. "
+                "Мы уже передали данные администратору — всё проверим и поможем с возвратом лишнего списания.",
             )
             return
 
@@ -1002,8 +1060,8 @@ async def _process_successful_payment(
                 event_code=event_code,
                 status="duplicate_order_paid_review",
                 review_reason=(
-                    f"Distinct Prodamus transaction {payment_key} arrived for already-paid intent "
-                    f"{settled_intent.token} (original={settled_intent.provider_payment_id})"
+                    f"Поступил повторный платёж Prodamus {payment_key} для уже оплаченного заказа "
+                    f"{settled_intent.token} (исходный платёж: {settled_intent.provider_payment_id})"
                 ),
                 payload=payload,
                 now=now,
@@ -1024,21 +1082,27 @@ async def _process_successful_payment(
                 amount=amount,
                 currency=currency or "RUB",
                 details=(
-                    f"New Prodamus transaction {payment_key} arrived for already-paid non-recurring intent "
-                    f"{settled_intent.token} (original={settled_intent.provider_payment_id})"
+                    f"Поступил повторный платёж Prodamus {payment_key} для уже оплаченного заказа "
+                    f"{settled_intent.token} (исходный платёж: {settled_intent.provider_payment_id})"
                 ),
                 payload=payload,
             )
             await session.commit()
             await _send_admin_alert(
                 bot,
-                f"🚨 <b>Сверка платежей: повторная оплата уже оплаченного заказа</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                f"• Intent token: <code>{settled_intent.token}</code>\n"
-                f"• Новая транзакция Prodamus: <code>{html.escape(payment_key)}</code>\n"
-                f"• Сумма: <b>{amount:.2f} RUB</b>\n\n"
-                f"Заказ уже оплачен ранее (<code>{html.escape(str(settled_intent.provider_payment_id or '-'))}</code>). "
-                f"Платёж зафиксирован в сверку для проверки/возврата.",
+                f"⚠️ <b>Сверка Prodamus: повторная оплата уже оплаченного заказа</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                f"• Заказ: <code>{settled_intent.token}</code>\n"
+                f"• Новый платёж Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Сумма: <b>{amount:.2f} руб.</b>\n\n"
+                f"Этот заказ уже был оплачен ранее (<code>{html.escape(str(settled_intent.provider_payment_id or '-'))}</code>). "
+                f"Откройте «Подписки и оплата → Сверка платежей», чтобы проверить оплату и при необходимости оформить возврат.",
+            )
+            await _notify_client_payment_hold(
+                bot,
+                settled_intent.user_id,
+                "⚠️ Похоже, прошла повторная оплата по уже оплаченному заказу. "
+                "Мы уже передали данные администратору — всё проверим и поможем с возвратом лишнего списания.",
             )
 
         async def _record_late_after_refund(target_intent: PaymentIntent):
@@ -1066,12 +1130,18 @@ async def _process_successful_payment(
             await session.commit()
             await _send_admin_alert(
                 bot,
-                f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
-                f"• User ID: <code>{target_intent.user_id}</code>\n"
+                f"🚫 <b>Сверка Prodamus: повторное уведомление по возвращённому платежу</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                f"• Номер платежа Prodamus: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+                f"• Клиент ID: <code>{target_intent.user_id}</code>\n"
                 f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
-                f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+                f"По этому платежу ранее был зафиксирован возврат, поэтому доступ повторно не выдавался.",
+            )
+            await _notify_client_payment_hold(
+                bot,
+                target_intent.user_id,
+                "ℹ️ По этому платежу ранее был оформлен возврат, поэтому автоматическая активация доступа не выполнена. "
+                "Если ты оплачивал(а) подписку заново, напиши администратору — мы всё проверим.",
             )
 
         # Wrong provider enforcement
@@ -1125,16 +1195,20 @@ async def _process_successful_payment(
 
             await _send_admin_alert(
                 bot,
-                f"🚨 <b>Внимание: Оплата через Prodamus для заказа другого провайдера!</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-                f"• Intent token: <code>{intent.token}</code>\n"
-                f"• Intent provider: <code>{intent.provider}</code>\n"
-                f"• Provider order id: <code>{html.escape(payment_key)}</code>\n"
-                f"• User id: <code>{intent.user_id}</code>\n"
-                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n\n"
-                f"Платёж зафиксирован со статусом <code>wrong_provider_review</code>. "
-                f"Заказ назначен на <code>{intent.provider}</code>, поэтому автоматическое списание "
-                f"и продление доступа не производились. Требуется ручная проверка администратором.",
+                f"⚠️ <b>Сверка: Оплата через Prodamus для заказа другого провайдера</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Заказ: <code>{intent.token}</code> (ожидался способ: <b>{html.escape(str(intent.provider))}</b>)\n"
+                f"• Платёж Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Клиент ID: <code>{intent.user_id}</code>\n"
+                f"• Ожидаемая сумма: <b>{intent.final_amount:.2f} руб.</b>\n\n"
+                f"Автоматическая выдача доступа остановлена, чтобы не исказить учёт платежей. "
+                f"Откройте «Подписки и оплата → Сверка платежей» для проверки.",
+            )
+            await _notify_client_payment_hold(
+                bot,
+                intent.user_id,
+                "⚠️ Мы получили твою оплату, но заказ был оформлен через другой способ оплаты. "
+                "Данные уже переданы администратору — мы проверим платёж и подключим доступ вручную.",
             )
             return
 
@@ -1163,7 +1237,7 @@ async def _process_successful_payment(
                 error_code=None,
                 event_code=event_code,
                 status="amount_mismatch_review",
-                review_reason=f"Expected {intent.final_amount:.2f} RUB, received {raw_sum}",
+                review_reason=f"Ожидалось {intent.final_amount:.2f} руб., получено {raw_sum} руб.",
                 payload=payload,
                 now=now,
             )
@@ -1182,26 +1256,32 @@ async def _process_successful_payment(
                 prodamus_profile_id=profile_id,
                 amount=raw_sum,
                 currency=currency or "RUB",
-                details=f"Expected {intent.final_amount:.2f} RUB, received {raw_sum}",
+                details=f"Ожидалось {intent.final_amount:.2f} руб., получено {raw_sum} руб.",
                 payload=payload,
             )
             await session.commit()
             await _send_admin_alert(
                 bot,
-                f"🚨 <b>Security Alert: Prodamus Amount Mismatch</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-                f"• Intent token: <code>{intent.token}</code>\n"
-                f"• User ID: <code>{intent.user_id}</code>\n"
-                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
-                f"• Webhook amount: <b>{raw_sum} RUB</b>\n\n"
-                f"Платёж отклонён без финансовых изменений и сохранён в сверку. "
-                f"Провайдеру возвращён HTTP 200 для предотвращения повторов.",
+                f"⚠️ <b>Сверка Prodamus: не совпадает сумма оплаты</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Заказ: <code>{intent.token}</code>\n"
+                f"• Клиент ID: <code>{intent.user_id}</code>\n"
+                f"• Ожидалось по заказу: <b>{intent.final_amount:.2f} руб.</b>\n"
+                f"• Получено от Prodamus: <b>{raw_sum} руб.</b>\n\n"
+                f"Доступ автоматически не выдавался. Проверьте платёж в кабинете Prodamus и откройте «Подписки и оплата → Сверка платежей».",
+            )
+            await _notify_client_payment_hold(
+                bot,
+                intent.user_id,
+                "⚠️ Мы получили твою оплату, но сумма отличается от суммы заказа. "
+                "Информация уже передана администратору — мы всё проверим и поможем активировать доступ.",
             )
             return
 
         # Late success after cancelled / expired / failed
         if intent.status in ("cancelled", "expired", "failed"):
             received_status = payload.get("payment_status") or event_code
+            intent_status_ru = format_payment_intent_status(intent.status)
             log.critical(
                 "LATE_SUCCESS_ALERT: token=%s provider_order_id=%s user_id=%s expected_amount=%s received_status=%s",
                 intent.token,
@@ -1227,7 +1307,7 @@ async def _process_successful_payment(
                 error_code=None,
                 event_code=event_code,
                 status="late_success_review",
-                review_reason=f"Intent status was {intent.status} when {received_status} arrived",
+                review_reason=f"Заказ находился в статусе «{intent_status_ru}» при поступлении оплаты ({received_status})",
                 payload=payload,
                 now=now,
             )
@@ -1246,33 +1326,29 @@ async def _process_successful_payment(
                 prodamus_profile_id=profile_id,
                 amount=amount or intent.final_amount,
                 currency=currency or "RUB",
-                details=f"Late success ({received_status}) for {intent.status} intent {intent.token}",
+                details=f"Поздняя оплата ({received_status}) по заказу {intent.token} в статусе «{intent_status_ru}».",
                 payload=payload,
             )
             await session.commit()
 
             await _send_admin_alert(
                 bot,
-                f"🚨 <b>Внимание: Поздняя успешная оплата отменённого/истёкшего заказа!</b>\n\n"
-                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-                f"• Intent token: <code>{intent.token}</code>\n"
-                f"• Provider order id: <code>{html.escape(payment_key)}</code>\n"
-                f"• User id: <code>{intent.user_id}</code>\n"
-                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
-                f"• Received status: <b>{html.escape(str(received_status))}</b>\n\n"
-                f"Платёж зафиксирован со статусом <code>late_success_review</code>. "
-                f"Заказ находился в статусе <code>{intent.status}</code>, поэтому автоматическое списание "
-                f"и продление доступа не производились. Требуется ручная проверка администратором.",
+                f"⚠️ <b>Внимание: Поздняя успешная оплата отменённого/истёкшего заказа!</b>\n\n"
+                f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Номер заказа: <code>{intent.token}</code>\n"
+                f"• Платёж в Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Клиент ID: <code>{intent.user_id}</code>\n"
+                f"• Ожидаемая сумма: <b>{intent.final_amount:.2f} руб.</b>\n"
+                f"• Полученный статус: <b>{html.escape(str(received_status))}</b>\n\n"
+                f"Заказ ранее был закрыт («{html.escape(intent_status_ru)}»), поэтому доступ автоматически не выдавался. "
+                f"Откройте «Подписки и оплата → Сверка платежей», чтобы восстановить доступ или зафиксировать возврат.",
             )
-            if bot is not None:
-                try:
-                    await bot.send_message(
-                        intent.user_id,
-                        f"⚠️ Мы получили оплату по твоему заказу, но его действие ранее было завершено ({intent.status}).\n"
-                        f"Мы уже передали информацию администраторам для ручной проверки и активации доступа.",
-                    )
-                except Exception:
-                    pass
+            await _notify_client_payment_hold(
+                bot,
+                intent.user_id,
+                f"⚠️ Мы получили оплату по твоему заказу, но заказ ранее был закрыт ({intent_status_ru}).\n"
+                f"Мы уже передали данные администратору — доступ проверят и активируют вручную.",
+            )
             return
 
         # Valid initial PaymentIntent settlement:
@@ -1403,7 +1479,15 @@ async def _process_successful_payment(
                     )
                     await session.flush()
             except IntegrityError:
-                return
+                await session.rollback()
+                dup_pmt = await _find_existing_prodamus_payment(
+                    session,
+                    prodamus_order_id=prodamus_order_id,
+                    payment_key=payment_key,
+                )
+                if dup_pmt is not None:
+                    return
+                raise
 
         provider_payment_id = str(
             prodamus_order_id or payload.get("payment_id") or payload.get("id") or payment_key
@@ -1431,6 +1515,71 @@ async def _process_successful_payment(
             )
             if reason == "refunded" or (fresh_intent is not None and fresh_intent.status == "refunded"):
                 await _record_late_after_refund(fresh_intent or intent)
+                return
+            if reason in ("insufficient_points", "trial_ineligible"):
+                target_it = fresh_intent or intent
+                issue_code = "points_shortfall_review" if reason == "insufficient_points" else "trial_ineligible_review"
+                reason_ru = (
+                    "баланс реферальных баллов изменился до завершения оплаты"
+                    if reason == "insufficient_points"
+                    else "пробный тариф уже был использован клиентом ранее"
+                )
+                await _upsert_prodamus_payment_review(
+                    session,
+                    user_id=target_it.user_id,
+                    plan_id=target_it.plan_id,
+                    amount=amount or target_it.final_amount,
+                    payment_key=payment_key,
+                    prodamus_order_id=prodamus_order_id,
+                    merchant_order_num=merchant_order_num or f"pi_{target_it.token}",
+                    subscription_id=subscription_id,
+                    profile_id=profile_id,
+                    currency=currency or "RUB",
+                    is_demo=False,
+                    attempt=attempt,
+                    payment_num=payment_num,
+                    error_code=None,
+                    event_code=event_code,
+                    status=issue_code,
+                    review_reason=f"Оплата получена, но {reason_ru}.",
+                    payload=payload,
+                    now=now,
+                )
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="prodamus",
+                    issue_type=issue_code,
+                    event_dedup_key=f"prodamus:{reason}:{payment_key}",
+                    user_id=target_it.user_id,
+                    plan_id=target_it.plan_id,
+                    intent_token=target_it.token,
+                    provider_payment_id=payment_key,
+                    prodamus_order_id=prodamus_order_id,
+                    merchant_order_num=merchant_order_num or f"pi_{target_it.token}",
+                    prodamus_subscription_id=subscription_id,
+                    prodamus_profile_id=profile_id,
+                    amount=amount or target_it.final_amount,
+                    currency=currency or "RUB",
+                    details=f"Оплата получена по заказу {target_it.token}, но {reason_ru}.",
+                    payload=payload,
+                )
+                await session.commit()
+                await _send_admin_alert(
+                    bot,
+                    f"⚠️ <b>Сверка Prodamus: требуется решение администратора</b>\n\n"
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Заказ: <code>{target_it.token}</code>\n"
+                    f"• Клиент ID: <code>{target_it.user_id}</code>\n"
+                    f"• Сумма: <b>{amount or target_it.final_amount:.2f} руб.</b>\n"
+                    f"• Причина: {reason_ru}.\n\n"
+                    f"Откройте «Подписки и оплата → Сверка платежей», чтобы выдать доступ или зафиксировать возврат.",
+                )
+                await _notify_client_payment_hold(
+                    bot,
+                    target_it.user_id,
+                    f"⚠️ Мы получили твою оплату, но не смогли активировать доступ автоматически ({reason_ru}).\n"
+                    f"Данные уже переданы администратору — мы проверим и поможем в ближайшее время.",
+                )
                 return
             if fresh_intent is not None and (fresh_intent.status == "paid" or fresh_intent.paid_at is not None):
                 same_as_initial = bool(
@@ -1557,12 +1706,18 @@ async def _process_successful_payment(
         await session.commit()
         await _send_admin_alert(
             bot,
-            f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
-            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
-            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
-            f"• User ID: <code>{user_id}</code>\n"
+            f"🚫 <b>Сверка Prodamus: повторное уведомление по возвращённому платежу</b>\n\n"
+            f"• Запись в сверке: #<code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Номер платежа Prodamus: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+            f"• Клиент ID: <code>{user_id}</code>\n"
             f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
-            f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+            f"По этому платежу ранее был зафиксирован возврат, поэтому доступ повторно не выдавался.",
+        )
+        await _notify_client_payment_hold(
+            bot,
+            user_id,
+            "ℹ️ По этому платежу ранее был оформлен возврат, поэтому автоматическая активация доступа не выполнена. "
+            "Если ты оплачивал(а) подписку заново, напиши администратору — мы всё проверим.",
         )
         return
 
@@ -1635,7 +1790,14 @@ async def _process_successful_payment(
                 await session.flush()
         except IntegrityError:
             await session.rollback()
-            return
+            dup_pmt = await _find_existing_prodamus_payment(
+                session,
+                prodamus_order_id=prodamus_order_id,
+                payment_key=payment_key,
+            )
+            if dup_pmt is not None:
+                return
+            raise
 
     # Atomically claim canonical Transaction BEFORE mutating subscription/referrals!
     try:
@@ -1656,7 +1818,10 @@ async def _process_successful_payment(
             await session.flush()
     except IntegrityError:
         await session.rollback()
-        return
+        dup_tx = await session.scalar(select(Transaction.id).where(Transaction.payment_key == canon_key))
+        if dup_tx is not None:
+            return
+        raise
 
     # Preserve immutable target plan duration snapshot from the original order when present
     eff_duration_value = plan.duration_value
@@ -1817,22 +1982,40 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
             user_sub.auto_renewal = False
             if profile_id and not user_sub.prodamus_profile_id:
                 user_sub.prodamus_profile_id = profile_id
+            end_str = format_msk(user_sub.end_date, "%d.%m.%Y %H:%M") if user_sub.end_date else "окончания оплаченного периода"
+            target_uid = user_sub.user_id
             await session.commit()
             initiator = identities.get("initiator") or "system"
+            initiator_ru = {"user": "клиентом", "manager": "менеджером", "system": "системой"}.get(initiator, initiator)
             log.info(
                 "PRODAMUS_DEACTIVATION | user_id=%s | sub_id=%s | initiator=%s",
-                user_sub.user_id,
+                target_uid,
                 subscription_id,
                 initiator,
             )
-            if bot is not None and config and config.notifications_enabled:
-                user = await session.get(User, user_sub.user_id)
-                await _send_admin_alert(
+            if bot is not None:
+                cycle_marker = str(subscription_data.get("date") or data.get("date") or now.strftime("%Y%m%d%H")).strip()
+                await send_deduplicated_notification(
                     bot,
-                    f"🔕 Автопродление Prodamus отключено ({html.escape(initiator)})\n"
-                    f"Пользователь: {_format_user_ref(user, user_sub.user_id)}\n"
-                    f"Доступ сохраняется до: {format_msk(user_sub.end_date)} МСК",
+                    target_uid,
+                    f"🔕 <b>Автопродление отключено</b>\n\n"
+                    f"Оплаченный доступ к образовательной программе сохраняется до <b>{end_str} МСК</b>.",
+                    f"prodamus_deact:{subscription_id or 0}:{profile_id or 0}:{cycle_marker}",
+                    now,
+                    window=None,
+                    source="prodamus_subscription_deactivation",
+                    check_allowed=False,
+                    session_maker=async_session_maker,
+                    logger_obj=log,
                 )
+                if config and config.notifications_enabled:
+                    user = await session.get(User, target_uid)
+                    await _send_admin_alert(
+                        bot,
+                        f"🔕 <b>Автопродление Prodamus отключено ({html.escape(initiator_ru)})</b>\n"
+                        f"Клиент: {_format_user_ref(user, target_uid)}\n"
+                        f"Доступ сохраняется до: {end_str} МСК",
+                    )
         return web.Response(status=200, text="OK")
 
     if event_kind == "subscription_activation":
@@ -1844,37 +2027,88 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
                 user_sub.prodamus_profile_id = profile_id
             if subscription_id and not user_sub.prodamus_subscription_id:
                 user_sub.prodamus_subscription_id = subscription_id
+            target_uid = user_sub.user_id
+            end_str = format_msk(user_sub.end_date, "%d.%m.%Y %H:%M") if user_sub.end_date else ""
             await session.commit()
             initiator = identities.get("initiator") or "system"
+            initiator_ru = {"user": "клиентом", "manager": "менеджером", "system": "системой"}.get(initiator, initiator)
             log.info(
                 "PRODAMUS_ACTIVATION | user_id=%s | sub_id=%s | initiator=%s",
-                user_sub.user_id,
+                target_uid,
                 subscription_id,
                 initiator,
             )
-            if bot is not None and config and config.notifications_enabled:
-                user = await session.get(User, user_sub.user_id)
-                await _send_admin_alert(
+            if bot is not None:
+                cycle_marker = str(subscription_data.get("date") or data.get("date") or now.strftime("%Y%m%d%H")).strip()
+                client_msg = "🔔 <b>Автопродление подписки снова включено</b>\n\nДоступ к образовательной программе будет продлеваться автоматически."
+                if end_str:
+                    client_msg += f"\nТекущий период действует до: <b>{end_str} МСК</b>."
+                await send_deduplicated_notification(
                     bot,
-                    f"🔔 Автопродление Prodamus возобновлено ({html.escape(initiator)})\n"
-                    f"Пользователь: {_format_user_ref(user, user_sub.user_id)}",
+                    target_uid,
+                    client_msg,
+                    f"prodamus_act:{subscription_id or 0}:{profile_id or 0}:{cycle_marker}",
+                    now,
+                    window=None,
+                    source="prodamus_subscription_activation",
+                    check_allowed=False,
+                    session_maker=async_session_maker,
+                    logger_obj=log,
                 )
+                if config and config.notifications_enabled:
+                    user = await session.get(User, target_uid)
+                    await _send_admin_alert(
+                        bot,
+                        f"🔔 <b>Автопродление Prodamus возобновлено ({html.escape(initiator_ru)})</b>\n"
+                        f"Клиент: {_format_user_ref(user, target_uid)}",
+                    )
         return web.Response(status=200, text="OK")
 
     if event_kind == "subscription_finish":
         if user_sub is not None:
             user_sub.auto_renewal = False
-            user = await session.get(User, user_sub.user_id)
+            target_uid = user_sub.user_id
+            user = await session.get(User, target_uid)
             if user is not None and user_sub.end_date:
                 user.subscription_end = user_sub.end_date
+            end_str = format_msk(user_sub.end_date, "%d.%m.%Y %H:%M") if user_sub.end_date else "окончания текущего периода"
             await session.commit()
             reason = identities.get("action_reason") or "completed"
             log.info(
                 "PRODAMUS_FINISH | user_id=%s | sub_id=%s | reason=%s",
-                user_sub.user_id,
+                target_uid,
                 subscription_id,
                 reason,
             )
+            if bot is not None:
+                cycle_marker = str(subscription_data.get("date") or data.get("date") or now.strftime("%Y%m%d%H")).strip()
+                kb_markup = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="💳 Продлить доступ к программе", callback_data="show_subscription_info_from_chat")]
+                    ]
+                )
+                await send_deduplicated_notification(
+                    bot,
+                    target_uid,
+                    f"ℹ️ <b>Автопродление подписки завершено</b>\n\n"
+                    f"Текущий оплаченный доступ сохраняется до <b>{end_str} МСК</b>.\n"
+                    f"Чтобы продолжить пользоваться программой после этой даты, продли доступ вручную в меню подписки.",
+                    f"prodamus_finish:{subscription_id or 0}:{profile_id or 0}:{cycle_marker}",
+                    now,
+                    reply_markup=kb_markup,
+                    window=None,
+                    source="prodamus_subscription_finish",
+                    check_allowed=False,
+                    session_maker=async_session_maker,
+                    logger_obj=log,
+                )
+                if config and config.notifications_enabled:
+                    await _send_admin_alert(
+                        bot,
+                        f"ℹ️ <b>Подписка Prodamus завершена</b>\n"
+                        f"Клиент: {_format_user_ref(user, target_uid)}\n"
+                        f"Доступ сохраняется до: {end_str} МСК",
+                    )
         return web.Response(status=200, text="OK")
 
     if event_kind == "auto_payment_failed":
@@ -1918,9 +2152,14 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
         )
         await session.commit()
         if not refund_result.get("already_processed"):
+            ref_uid = refund_result.get("user_id")
             if refund_result.get("manual_review"):
                 outcome_line = (
                     "⚠️ Направлено на ручную сверку (действующая подписка сохранена без автоматического отзыва)."
+                )
+            elif refund_result.get("never_granted"):
+                outcome_line = (
+                    "• Доступ по этому платежу ранее не выдавался — действующая подписка клиента не изменена."
                 )
             elif refund_result.get("other_paid_preserved"):
                 outcome_line = (
@@ -1935,22 +2174,88 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
             await _send_admin_alert(
                 bot,
                 f"↩️ <b>Возврат платежа Prodamus</b>\n\n"
-                f"• Reconciliation ID: <code>{refund_result.get('reconciliation_id') or '-'}</code>\n"
-                f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
-                f"• User ID: <code>{refund_result.get('user_id') or 'не определён'}</code>\n"
+                f"• Запись в сверке: #<code>{refund_result.get('reconciliation_id') or '-'}</code>\n"
+                f"• Номер платежа: <code>{html.escape(payment_key)}</code>\n"
+                f"• Клиент ID: <code>{ref_uid or 'не определён'}</code>\n"
                 f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(identities.get('currency') or 'RUB')}</b>\n"
                 f"{outcome_line}",
             )
+            if ref_uid and not refund_result.get("manual_review"):
+                new_end = refund_result.get("new_end_date")
+                if refund_result.get("never_granted"):
+                    client_ref_msg = (
+                        "↩️ Зафиксирован возврат по твоему платежу. "
+                        "Если у тебя был другой активный доступ к программе, он сохранён без изменений."
+                    )
+                elif refund_result.get("access_revoked") and refund_result.get("other_paid_preserved") and new_end:
+                    client_ref_msg = (
+                        f"↩️ Зафиксирован возврат по одному из твоих платежей. "
+                        f"Период этой оплаты пересчитан, остальные оплаченные периоды доступа сохранены до "
+                        f"<b>{format_msk(new_end, '%d.%m.%Y %H:%M')} МСК</b>."
+                    )
+                elif refund_result.get("access_revoked"):
+                    client_ref_msg = (
+                        "↩️ Зафиксирован возврат по твоему платежу. "
+                        "Доступ к образовательной программе по этой оплате завершён."
+                    )
+                else:
+                    client_ref_msg = "↩️ Зафиксирован возврат по твоему платежу."
+                await _notify_client_payment_hold(bot, ref_uid, client_ref_msg)
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "installment_declined":
+        # Per Prodamus docs, order_canceled / order_denied are installment application outcomes;
+        # the order link remains payable by card/SBP — DO NOT cancel the pending PaymentIntent!
+        user = await session.get(User, user_id) if user_id else None
+        log.info(
+            "PRODAMUS_INSTALLMENT_DECLINED | status=%s | order_id=%s | order_num=%s | user_id=%s",
+            event_code,
+            prodamus_order_id,
+            merchant_order_num,
+            user_id,
+        )
+        if bot is not None and user_id:
+            plan_disp = html.escape(plan.name) if (plan and plan.name) else "выбранному тарифу"
+            await _notify_client_payment_hold(
+                bot,
+                user_id,
+                f"ℹ️ Заявка на рассрочку по тарифу «{plan_disp}» не была завершена.\n\n"
+                f"Твой заказ остаётся открытым — ты можешь оплатить его картой или через СБП по той же ссылке "
+                f"или выбрать другой способ оплаты в меню подписки.",
+            )
+        if config and config.notifications_enabled and user_id:
+            await _send_admin_alert(
+                bot,
+                f"ℹ️ <b>Заявка на рассрочку не завершена (Prodamus)</b>\n"
+                f"Клиент: {_format_user_ref(user, user_id)}\n"
+                f"Тариф: {html.escape(plan.name) if plan else 'не определён'}\n"
+                f"Статус: <code>{html.escape(str(event_code))}</code>\n"
+                f"Заказ оставлен открытым — клиент может оплатить его картой по той же ссылке.",
+            )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "unknown_event":
+        log.warning(
+            "PRODAMUS_UNKNOWN_EVENT | code=%s | order_id=%s | order_num=%s | user_id=%s | payload=%s",
+            event_code,
+            prodamus_order_id,
+            merchant_order_num,
+            user_id,
+            redact_payment_payload(data),
+        )
         return web.Response(status=200, text="OK")
 
     if event_kind == "payment_failed":
+        released_pts = 0
         if intent is not None and intent.status == "pending":
-            await session.execute(
+            cas_cancel = await session.execute(
                 update(PaymentIntent)
                 .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
                 .values(status="cancelled")
             )
-            intent.status = "cancelled"
+            if cas_cancel.rowcount:
+                intent.status = "cancelled"
+                released_pts = int(intent.points_reserved or 0)
 
         payment_key = build_prodamus_payment_key(
             identities,
@@ -1987,14 +2292,21 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
             identities.get("error_text") or "-",
         )
 
+        if bot is not None and user_id and (released_pts > 0 or (intent is not None and intent.status == "cancelled")):
+            fail_client_msg = "⏹ Оплата не была завершена, заказ отменён."
+            if released_pts > 0:
+                fail_client_msg += f"\n⭐ Зарезервированные реферальные баллы ({released_pts}) возвращены на твой баланс."
+            fail_client_msg += "\n\nТы можешь оформить оплату заново в меню подписки."
+            await _notify_client_payment_hold(bot, user_id, fail_client_msg)
+
         if config and config.notifications_enabled and user_id:
             desc_line = f"\nПричина: {html.escape(identities['error_text'][:200])}" if identities.get("error_text") else ""
             await _send_admin_alert(
                 bot,
-                f"⏹ Платёж прерван (Prodamus)\n"
-                f"Пользователь: {_format_user_ref(user, user_id)}\n"
+                f"⏹ <b>Платёж прерван (Prodamus)</b>\n"
+                f"Клиент: {_format_user_ref(user, user_id)}\n"
                 f"Тариф программы: {html.escape(plan.name) if plan else 'не определён'}\n"
-                f"OrderId: {html.escape(str(payment_key or merchant_order_num or '-'))}{desc_line}",
+                f"Заказ: <code>{html.escape(str(payment_key or merchant_order_num or '-'))}</code>{desc_line}",
             )
         return web.Response(status=200, text="OK")
 
@@ -2016,6 +2328,17 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
     return web.Response(status=200, text="OK")
 
 
+def _extract_form_field_str(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    if hasattr(value, "file") and hasattr(value.file, "read"):
+        raw = value.file.read()
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return str(value)
+
+
 async def handle_prodamus_webhook(request: web.Request):
     bot = request.app["bot"]
 
@@ -2024,16 +2347,25 @@ async def handle_prodamus_webhook(request: web.Request):
         if "json" in content_type:
             raw_json = await request.json()
             data = raw_json if isinstance(raw_json, dict) else {}
+        elif "multipart" in content_type or "x-www-form-urlencoded" in content_type:
+            # Per official Prodamus docs, webhooks arrive as multipart/form-data (or form-urlencoded).
+            # NEVER call request.json() before request.post() on multipart: json() drains request._payload!
+            post_data = await request.post()
+            flat_pairs = [(str(k), _extract_form_field_str(v)) for k, v in post_data.items()]
+            data = parse_prodamus_bracket_form(flat_pairs)
         else:
-            try:
-                raw_json = await request.json()
+            raw_bytes = await request.read()
+            raw_text = raw_bytes.decode(request.charset or "utf-8", errors="replace").strip()
+            if not raw_text:
+                data = {}
+            elif raw_text.startswith("{"):
+                raw_json = json.loads(raw_text)
                 data = raw_json if isinstance(raw_json, dict) else {}
-            except Exception:
-                post_data = await request.post()
-                flat_pairs = [(k, v if isinstance(v, str) else str(v)) for k, v in post_data.items()]
+            else:
+                flat_pairs = parse_qsl(raw_text, keep_blank_values=True)
                 data = parse_prodamus_bracket_form(flat_pairs)
     except Exception:
-        log.error("Prodamus webhook: не удалось прочитать тело запроса")
+        log.exception("Prodamus webhook: не удалось прочитать тело запроса (content_type=%s)", content_type)
         return web.Response(status=400, text="Bad request")
 
     if not data:

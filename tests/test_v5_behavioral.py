@@ -4046,9 +4046,9 @@ class BehavioralV5Tests(unittest.IsolatedAsyncioTestCase):
             )).scalars().all()
             self.assertEqual(len(completed_pmts), 0)
 
-        # 4. Admin alert sent
+        # 4. Admin alert sent (human-friendly Russian)
         alert_msg = next(
-            (m for m in bot.sent_messages if getattr(m, "chat", None) and m.chat.id == admin_id and "Security Alert: Prodamus Missing Payment Identity" in m.text),
+            (m for m in bot.sent_messages if getattr(m, "chat", None) and m.chat.id == admin_id and "не получен номер платежа" in m.text),
             None
         )
         self.assertIsNotNone(alert_msg)

@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from time_utils import msk_now, normalize_msk_naive
@@ -18,6 +18,26 @@ from time_utils import msk_now, normalize_msk_naive
 log = logging.getLogger("payments")
 MSK = timezone(timedelta(hours=3))
 TOKEN_EPSILON = 1e-6
+# Per official Telegram Bot API currencies.json (RUB exp=2, min_amount=8773 -> 87.73 RUB)
+TELEGRAM_RUB_MIN_KOPS = 8773
+TELEGRAM_RUB_MIN_INT = 88
+TELEGRAM_INBOX_MAX_ATTEMPTS = 5
+
+PAYMENT_INTENT_STATUS_LABELS: dict[str, str] = {
+    "pending": "ожидает оплаты",
+    "authorized": "подтверждён к оплате",
+    "settling": "обрабатывается",
+    "paid": "уже оплачен",
+    "cancelled": "отменён",
+    "expired": "истёк по времени",
+    "refunded": "возвращён",
+}
+
+
+def format_payment_intent_status(status: str | None) -> str:
+    if not status:
+        return "неизвестно"
+    return PAYMENT_INTENT_STATUS_LABELS.get(str(status).strip().lower(), str(status))
 
 _KEY_PATTERN = re.compile(r"^([^\[]+)((?:\[[^\]]*\])+)$")
 _SEGMENT_PATTERN = re.compile(r"\[([^\]]*)\]")
@@ -25,10 +45,17 @@ _SEGMENT_PATTERN = re.compile(r"\[([^\]]*)\]")
 _SENSITIVE_LOG_KEYS = frozenset({
     "customer_phone",
     "customer_email",
+    "customer_name",
     "phone",
     "email",
     "user_phone",
     "user_email",
+    "user_name",
+    "first_name",
+    "last_name",
+    "full_name",
+    "client_name",
+    "fio",
     "signature",
     "sign",
     "secret",
@@ -179,21 +206,26 @@ def mask_secret(value: str | None) -> str:
     return f"{clean[:3]}...{clean[-3:]}"
 
 
-def redact_payment_payload(data: Any) -> Any:
+def redact_payment_payload(data: Any, *, _parent_key: str | None = None) -> Any:
     """Return a log-safe copy of a payment payload with PII and secrets masked."""
     if isinstance(data, dict):
         redacted: dict[str, Any] = {}
         for key, value in data.items():
             key_low = str(key).lower()
-            if key_low in _SENSITIVE_LOG_KEYS or any(
-                frag in key_low for frag in ("secret", "token", "password", "phone", "email")
+            is_person_name = (
+                key_low == "name" and (_parent_key or "").lower() not in {"products", "subscription", "product", "plan"}
+            )
+            if (
+                key_low in _SENSITIVE_LOG_KEYS
+                or is_person_name
+                or any(frag in key_low for frag in ("secret", "token", "password", "phone", "email"))
             ):
                 redacted[key] = "[REDACTED]" if value not in (None, "") else ""
             else:
-                redacted[key] = redact_payment_payload(value)
+                redacted[key] = redact_payment_payload(value, _parent_key=key_low)
         return redacted
     if isinstance(data, list):
-        return [redact_payment_payload(item) for item in data]
+        return [redact_payment_payload(item, _parent_key=_parent_key) for item in data]
     if isinstance(data, str) and len(data) > 500:
         return data[:500] + "…"
     return data
@@ -268,6 +300,10 @@ def extract_prodamus_identities(
 ) -> dict[str, Any]:
     """Separate Prodamus transaction ID (order_id) from merchant order number (order_num)."""
     raw_order_id = str(payload.get("order_id") or "").strip() or None
+    # Per official Prodamus docs, non-payment lifecycle events (deactivation, reactivation, finish)
+    # send order_id="0" — treat "0" strictly as absent transaction ID so distinct events never collide!
+    if raw_order_id == "0":
+        raw_order_id = None
     raw_order_num = str(payload.get("order_num") or "").strip() or None
 
     # Per Prodamus docs:
@@ -307,7 +343,12 @@ def extract_prodamus_identities(
 
     payment_num = to_int(subscription_data.get("payment_num"))
     autopayments_num = to_int(subscription_data.get("autopayments_num"))
-    attempt = to_int(payload.get("attempt") or subscription_data.get("current_attempt"))
+    # Per official Prodamus docs:
+    # - subscription[current_attempt] = bank charge attempt number.
+    # - top-level payload[attempt] = HTTP webhook delivery retry counter.
+    charge_attempt = to_int(subscription_data.get("current_attempt") or subscription_data.get("attempt"))
+    delivery_attempt = to_int(payload.get("attempt"))
+    attempt = charge_attempt if charge_attempt is not None else delivery_attempt
     autopayment_flag = str(subscription_data.get("autopayment", "")).strip().lower() in {"1", "true", "yes"}
     payment_init = str(payload.get("payment_init", "")).strip().lower()
     action_type = str(subscription_data.get("type", "")).strip().lower()
@@ -335,6 +376,8 @@ def extract_prodamus_identities(
         "payment_num": payment_num,
         "autopayments_num": autopayments_num,
         "attempt": attempt,
+        "charge_attempt": charge_attempt,
+        "delivery_attempt": delivery_attempt,
         "is_recurring_renewal": is_recurring_renewal,
         "is_demo_mode": is_demo_mode,
         "currency": currency,
@@ -364,8 +407,8 @@ def classify_prodamus_event(identities: Mapping[str, Any]) -> str:
         action_type == "notification" and notification_code == "deactivation"
     ):
         return "subscription_deactivation"
-    if (action_type == "notification" and notification_code == "activation") or (
-        action_type == "action" and action_code == "activation"
+    if (action_type == "notification" and notification_code in {"activation", "reactivation"}) or (
+        action_type == "action" and action_code in {"activation", "reactivation"}
     ):
         return "subscription_activation"
     if action_type == "action" and action_code == "finish":
@@ -379,7 +422,13 @@ def classify_prodamus_event(identities: Mapping[str, Any]) -> str:
         action_type in {"", "action"} and action_code == "auto_payment"
     ):
         return "payment_success"
-    return "payment_failed"
+    # Per official Prodamus docs, order_canceled & order_denied are installment application outcomes;
+    # the order link remains payable by card/SBP and MUST NOT be cancelled!
+    if payment_status in {"order_canceled", "order_cancelled", "order_denied"}:
+        return "installment_declined"
+    if payment_status in {"failed", "canceled", "cancelled", "declined", "error", "rejected"}:
+        return "payment_failed"
+    return "unknown_event"
 
 
 def build_prodamus_payment_key(
@@ -505,6 +554,128 @@ async def check_plan_eligibility(
     return True, None
 
 
+async def get_spent_full_discount_promo_ids(session, user_id: int) -> set[int]:
+    """Return IDs of 100%-discount promo codes already redeemed by ``user_id`` in a paid order."""
+    from database import PaymentIntent, PromoCode
+
+    rows = (
+        await session.scalars(
+            select(PaymentIntent.promo_code_id)
+            .join(PromoCode, PromoCode.id == PaymentIntent.promo_code_id)
+            .where(
+                PaymentIntent.user_id == user_id,
+                PaymentIntent.status == "paid",
+                PaymentIntent.promo_code_id.is_not(None),
+                PromoCode.discount_percent >= 100,
+            )
+            .distinct()
+        )
+    ).all()
+    return {int(pid) for pid in rows if pid is not None}
+
+
+def get_effective_promo_discount(
+    user_sub: Any,
+    user_promos: list[Any] | None,
+    plan_id: int | None,
+    *,
+    spent_one_time_promo_ids: set[int] | None = None,
+) -> tuple[int, int | None]:
+    """Single source of truth for effective promo discount across checkout, keyboards, and scheduler.
+
+    - Strictly respects ``PromoCode.is_active`` (including for banked ``user_sub.discount_percent``
+      when tied to ``discount_promo_code_id``).
+    - Prevents 100%-discount promo codes from being stacked infinitely once redeemed.
+    """
+    spent_ids = spent_one_time_promo_ids or set()
+    all_user_promos = list(user_promos or [])
+    promos_by_id = {getattr(p, "id", None): p for p in all_user_promos if getattr(p, "id", None) is not None}
+
+    active_promos = [
+        p
+        for p in all_user_promos
+        if getattr(p, "is_active", True)
+        and not (int(getattr(p, "discount_percent", 0) or 0) >= 100 and getattr(p, "id", None) in spent_ids)
+    ]
+
+    discount_percent = 0
+    selected_promo_id: int | None = None
+
+    if user_sub is not None and (getattr(user_sub, "discount_percent", 0) or 0) > 0:
+        is_expired_trial_promo = (
+            getattr(user_sub, "plan_id", None) is None
+            and getattr(user_sub, "end_date", None) is not None
+            and normalize_msk_naive(user_sub.end_date) <= msk_now()
+        )
+        if not is_expired_trial_promo:
+            banked_promo_id = getattr(user_sub, "discount_promo_code_id", None)
+            banked_val = int(getattr(user_sub, "discount_percent", 0) or 0)
+            if banked_promo_id is not None:
+                linked = promos_by_id.get(banked_promo_id)
+                if linked is not None:
+                    linked_active = bool(getattr(linked, "is_active", True))
+                    linked_spent = int(getattr(linked, "discount_percent", 0) or 0) >= 100 and banked_promo_id in spent_ids
+                    if linked_active and not linked_spent:
+                        discount_percent = int(getattr(linked, "discount_percent", banked_val) or 0)
+                        selected_promo_id = banked_promo_id
+                # If linked promo was deleted or not active for this user, do not apply stale banked discount
+            else:
+                # Legacy banked discount without discount_promo_code_id:
+                # if user has ONLY inactive/spent matching all-plans promos and no active one, do not apply stale discount
+                matching_all_promos = [
+                    p
+                    for p in all_user_promos
+                    if getattr(p, "applies_to_all_plans", False)
+                    and int(getattr(p, "discount_percent", 0) or 0) == banked_val
+                ]
+                if not matching_all_promos:
+                    # Pure manual/trial-welcome banked discount (not backed by a PromoCode row)
+                    discount_percent = banked_val
+                else:
+                    usable = [
+                        p
+                        for p in matching_all_promos
+                        if getattr(p, "is_active", True)
+                        and not (banked_val >= 100 and getattr(p, "id", None) in spent_ids)
+                    ]
+                    if usable:
+                        discount_percent = banked_val
+                        selected_promo_id = getattr(usable[0], "id", None)
+
+    if not plan_id:
+        all_plans_candidates = [p for p in active_promos if getattr(p, "applies_to_all_plans", False)]
+        if all_plans_candidates:
+            best_all = max(all_plans_candidates, key=lambda p: int(getattr(p, "discount_percent", 0) or 0))
+            best_pct = int(getattr(best_all, "discount_percent", 0) or 0)
+            if best_pct > discount_percent:
+                discount_percent = best_pct
+                selected_promo_id = best_all.id
+        return discount_percent, selected_promo_id
+
+    plan_specific_candidates = [
+        p
+        for p in active_promos
+        if not getattr(p, "applies_to_all_plans", False)
+        and any(getattr(ap, "id", None) == plan_id for ap in (getattr(p, "applicable_plans", None) or []))
+    ]
+    if plan_specific_candidates:
+        best_specific = max(plan_specific_candidates, key=lambda p: int(getattr(p, "discount_percent", 0) or 0))
+        best_pct = int(getattr(best_specific, "discount_percent", 0) or 0)
+        if best_pct > discount_percent:
+            discount_percent = best_pct
+            selected_promo_id = best_specific.id
+
+    all_plans_candidates = [p for p in active_promos if getattr(p, "applies_to_all_plans", False)]
+    if all_plans_candidates:
+        best_all = max(all_plans_candidates, key=lambda p: int(getattr(p, "discount_percent", 0) or 0))
+        best_pct = int(getattr(best_all, "discount_percent", 0) or 0)
+        if best_pct > discount_percent:
+            discount_percent = best_pct
+            selected_promo_id = best_all.id
+
+    return discount_percent, selected_promo_id
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation Persistence, Idempotent Recovery & Refund Handling
 # ---------------------------------------------------------------------------
@@ -594,7 +765,8 @@ async def count_open_reconciliation_events(session) -> int:
 
 RECONCILIATION_STATUS_LABELS: dict[str, str] = {
     "open": "🔴 Требует решения",
-    "recovering": "⏳ В обработке",
+    "recovering": "⏳ Восстановление в процессе",
+    "refunding": "⏳ Возврат в процессе",
     "resolved_recovered": "✅ Восстановлено (доступ выдан)",
     "resolved_refunded": "↩️ Возврат зафиксирован в боте",
     "resolved_ignored": "⚪️ Закрыто без начисления",
@@ -604,27 +776,30 @@ RECONCILIATION_STATUS_LABELS: dict[str, str] = {
 RECONCILIATION_ISSUE_LABELS: dict[str, str] = {
     "late_success_review": "Поздняя оплата отменённого/истёкшего заказа",
     "amount_mismatch_review": "Расхождение суммы оплаты и заказа",
-    "currency_mismatch_review": "Неверная валюта оплаты",
-    "wrong_provider_review": "Оплата пришла через другого провайдера",
-    "wrong_user_review": "Оплата поступила от другого пользователя",
+    "currency_mismatch_review": "Оплата в другой валюте",
+    "wrong_provider_review": "Оплата пришла через другой платёжный сервис",
+    "wrong_user_review": "Оплата поступила от другого клиента",
     "unmatched_review": "Несопоставленный платёж (не найден клиент или тариф)",
-    "ambiguous_subscriber_review": "Неоднозначный подписчик (общий ID подписки Prodamus)",
-    "demo_payment_ignored": "Тестовый демо-платёж (demo_mode=1)",
-    "missing_identity_review": "Нет идентификатора транзакции от провайдера",
+    "ambiguous_subscriber_review": "Не удалось однозначно определить клиента по подписке Prodamus",
+    "demo_payment_ignored": "Тестовый демо-платёж (деньги не списывались)",
+    "missing_identity_review": "Провайдер не передал номер платежа",
     "duplicate_order_paid_review": "Повторная оплата уже оплаченного заказа",
-    "unauthorized_payment_review": "Оплата Telegram без pre-checkout подтверждения",
+    "unauthorized_payment_review": "Оплата Telegram без предварительного подтверждения",
+    "points_shortfall_review": "Изменился баланс бонусных баллов до завершения оплаты",
+    "trial_ineligible_review": "Повторная оплата уже использованного пробного тарифа",
+    "telegram_inbox_failed_review": "Оплата Telegram не обработалась после нескольких попыток",
     "refund_review": "Возврат платежа",
-    "refund_partial_review": "Частичный возврат (требует ручной проверки)",
+    "refund_partial_review": "Частичный возврат (нужна ручная проверка)",
     "refund_unmatched_review": "Возврат несопоставленного платежа",
-    "refund_ambiguous_review": "Возврат неоднозначной исторической оплаты",
-    "late_success_after_refund_review": "Поздний success-вебхук после возврата",
+    "refund_ambiguous_review": "Возврат исторической оплаты (нужна ручная проверка)",
+    "late_success_after_refund_review": "Позднее уведомление об оплате после возврата",
     "telegram_unmatched_review": "Несопоставленный платёж Telegram Pay",
-    "telegram_unknown_payload_review": "Неизвестный payload платежа Telegram Pay",
-    "telegram_invalid_token_payment": "Некорректный платёж пополнения токенов",
-    "telegram_invalid_sub_payment": "Некорректный legacy-платёж подписки Telegram",
-    "landing_unmatched_user": "Событие с лендинга без найденного пользователя",
+    "telegram_unknown_payload_review": "Неизвестный тип платежа Telegram Pay",
+    "telegram_invalid_token_payment": "Некорректное пополнение токенов",
+    "telegram_invalid_sub_payment": "Некорректный платёж подписки Telegram",
+    "landing_unmatched_user": "Событие с лендинга: клиент не найден в базе",
     "landing_refund_notice": "Уведомление о возврате с лендинга",
-    "legacy_transaction_review": "Историческая транзакция с неоднозначной суммой/источником",
+    "legacy_transaction_review": "Исторический платёж без данных об источнике и валютных единицах",
 }
 
 BLOCKED_MISMATCH_ISSUES: frozenset[str] = frozenset({
@@ -654,6 +829,20 @@ NON_RECOVERABLE_ISSUES: frozenset[str] = frozenset({
 
 MISMATCH_ISSUES: frozenset[str] = frozenset({
     "amount_mismatch_review",
+    "points_shortfall_review",
+    "trial_ineligible_review",
+})
+
+NON_REFUND_ACTION_ISSUES: frozenset[str] = frozenset({
+    "demo_payment_ignored",
+    "legacy_transaction_review",
+    "refund_review",
+    "refund_partial_review",
+    "refund_unmatched_review",
+    "refund_ambiguous_review",
+    "late_success_after_refund_review",
+    "landing_refund_notice",
+    "landing_unmatched_user",
 })
 
 GENERIC_LEGACY_PROVIDERS: frozenset[str] = frozenset({
@@ -1299,6 +1488,59 @@ async def process_payment_refund(
             "issue_type": "refund_unmatched_review",
         }
 
+    # 3b. Payment exists ONLY as a review/pending/failed row that NEVER granted access!
+    # Mark payment records as refunded (tombstone blocks late replay), and NEVER touch unrelated
+    # trial/bonus/admin/paid access!
+    payment_actually_granted = bool(
+        (grant is not None and grant.status in ("active", "partially_refunded"))
+        or (pmt is not None and pmt.status == "completed")
+        or (tx is not None and tx.status == "success")
+        or (matched_initial_intent is not None and matched_initial_intent.status == "paid")
+    )
+    if not payment_actually_granted:
+        if pmt is not None:
+            pmt.status = "refunded"
+            pmt.review_reason = reason
+            pmt.processed_at = now
+        if matched_initial_intent is not None:
+            if matched_initial_intent.status in ("pending", "authorized", "cancelled", "expired", "failed"):
+                matched_initial_intent.status = "refunded"
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider=provider,
+            issue_type="refund_review",
+            event_dedup_key=refund_dedup_key,
+            user_id=user_id,
+            plan_id=plan_id,
+            intent_token=matched_initial_intent.token if matched_initial_intent else None,
+            provider_payment_id=prodamus_order_id or raw_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            amount=amount,
+            currency=currency,
+            details=(
+                f"Зафиксирован возврат платежа, по которому доступ ранее не выдавался ({reason}). "
+                "Действующий доступ клиента (пробный, бонусный или оплаченный другим платежом) сохранён без изменений."
+            ),
+            payload=payload,
+        )
+        if rec_event is not None:
+            rec_event.status = "resolved_refunded"
+            rec_event.resolved_at = now
+            rec_event.resolution_note = "Возврат учтён: доступ по этому платежу не выдавался, подписка не изменялась"
+        await session.flush()
+        return {
+            "already_processed": False,
+            "reconciliation_id": rec_event.id if rec_event else None,
+            "user_id": user_id,
+            "access_revoked": False,
+            "never_granted": True,
+            "other_paid_preserved": False,
+            "referral_reversed": False,
+            "manual_review": False,
+            "new_end_date": user_sub.end_date if user_sub else None,
+        }
+
     # 4. Determine original paid amount & detect partial refund
     paid_amount: float | None = None
     if grant is not None:
@@ -1567,10 +1809,138 @@ async def process_payment_refund(
         "reconciliation_id": rec_event.id if rec_event else None,
         "user_id": user_id,
         "access_revoked": revoked_sub,
+        "never_granted": False,
         "other_paid_preserved": preserved_other_paid,
         "referral_reversed": referral_reversed,
         "manual_review": False,
+        "new_end_date": user_sub.end_date if user_sub else None,
     }
+
+
+async def claim_reconciliation_refund(session, *, event_id: int) -> bool:
+    """Atomically claim an open reconciliation event for refund processing (prevents concurrent recover/refund races)."""
+    from database import PaymentReconciliationEvent
+
+    res = await session.execute(
+        update(PaymentReconciliationEvent)
+        .where(
+            PaymentReconciliationEvent.id == event_id,
+            PaymentReconciliationEvent.status == "open",
+        )
+        .values(status="refunding", claimed_at=msk_now())
+    )
+    return bool(res.rowcount)
+
+
+async def classify_legacy_transaction_event(
+    session,
+    *,
+    event_id: int,
+    admin_id: int,
+    unit: str,
+) -> tuple[bool, str]:
+    """Allow an admin to deterministically classify a truly ambiguous legacy transaction (rub vs minor)."""
+    from database import PaymentReconciliationEvent, Transaction
+
+    if unit not in ("rub", "minor"):
+        return False, "Неверная единица измерения."
+
+    ev = await session.get(PaymentReconciliationEvent, event_id)
+    if not ev or ev.status != "open" or ev.issue_type != "legacy_transaction_review":
+        return False, "Запись уже обработана или не относится к историческим транзакциям."
+
+    tx_id = None
+    if ev.event_dedup_key and ev.event_dedup_key.startswith("legacy:tx:"):
+        tx_id = to_int(ev.event_dedup_key[len("legacy:tx:"):])
+    if not tx_id:
+        return False, "Не удалось определить номер исторической транзакции."
+
+    tx = await session.get(Transaction, tx_id)
+    if not tx:
+        return False, "Историческая транзакция не найдена в базе."
+
+    tx.amount_unit = unit
+    if not tx.payment_source:
+        tx.payment_source = "telegram_pay"
+
+    rub_val = (float(tx.amount or 0) / 100.0) if unit == "minor" else float(tx.amount or 0)
+    unit_label = "копейки" if unit == "minor" else "рубли"
+    now = msk_now()
+    res = await session.execute(
+        update(PaymentReconciliationEvent)
+        .where(PaymentReconciliationEvent.id == event_id, PaymentReconciliationEvent.status == "open")
+        .values(
+            status="resolved_recovered",
+            resolved_at=now,
+            resolved_by_admin_id=admin_id,
+            resolution_note=f"Исторический платёж #{tx.id} классифицирован как {unit_label} ({rub_val:.2f} руб.)",
+        )
+    )
+    if not res.rowcount:
+        await session.rollback()
+        return False, "Запись уже обработана другим администратором."
+    await session.commit()
+    return True, f"Платёж #{tx.id} учтён в статистике как {rub_val:.2f} руб. ({unit_label})."
+
+
+async def recover_stale_reconciliation_claims(session, *, stale_seconds: int = 120) -> int:
+    """Autonomously heal reconciliation events stuck in 'recovering' or 'refunding' after a crash/restart."""
+    from database import PaymentIntent, PaymentReconciliationEvent
+
+    now = msk_now()
+    cutoff = now - timedelta(seconds=max(0, int(stale_seconds)))
+    stuck = (
+        await session.scalars(
+            select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.status.in_(["recovering", "refunding"]),
+                or_(
+                    PaymentReconciliationEvent.claimed_at.is_(None),
+                    PaymentReconciliationEvent.claimed_at <= cutoff,
+                ),
+            )
+        )
+    ).all()
+    if not stuck:
+        return 0
+
+    healed = 0
+    for ev in stuck:
+        raw_ext_id = strip_prodamus_prefix(ev.prodamus_order_id or ev.provider_payment_id)
+        if await is_payment_refunded(
+            session,
+            provider=ev.provider,
+            payment_key=raw_ext_id,
+            prodamus_order_id=ev.prodamus_order_id,
+            telegram_charge_id=ev.provider_payment_id if ev.provider == "telegram_pay" else None,
+            provider_charge_id=ev.provider_payment_id,
+            intent_token=ev.intent_token,
+            is_initial_intent=bool(ev.intent_token),
+        ):
+            ev.status = "resolved_refunded"
+            ev.resolved_at = now
+            ev.claimed_at = None
+            ev.resolution_note = "Автоматически завершено после перезапуска: возврат уже зафиксирован"
+            healed += 1
+            continue
+
+        already_settled = False
+        if ev.intent_token:
+            intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == ev.intent_token))
+            if intent is not None and (intent.status == "paid" or intent.paid_at is not None):
+                already_settled = True
+
+        if already_settled and ev.status == "recovering":
+            ev.status = "resolved_recovered"
+            ev.resolved_at = now
+            ev.claimed_at = None
+            ev.resolution_note = "Автоматически завершено после перезапуска: доступ уже был выдан"
+        else:
+            ev.status = "open"
+            ev.claimed_at = None
+        healed += 1
+
+    await session.flush()
+    return healed
 
 
 async def resolve_reconciliation_event(
@@ -1580,6 +1950,7 @@ async def resolve_reconciliation_event(
     admin_id: int,
     new_status: str,
     note: str = "",
+    allowed_from_statuses: tuple[str, ...] = ("open",),
 ) -> bool:
     from database import PaymentReconciliationEvent
 
@@ -1587,10 +1958,11 @@ async def resolve_reconciliation_event(
         update(PaymentReconciliationEvent)
         .where(
             PaymentReconciliationEvent.id == event_id,
-            PaymentReconciliationEvent.status == "open",
+            PaymentReconciliationEvent.status.in_(list(allowed_from_statuses)),
         )
         .values(
             status=new_status,
+            claimed_at=None,
             resolved_at=msk_now(),
             resolved_by_admin_id=admin_id,
             resolution_note=note or new_status,
@@ -1626,26 +1998,26 @@ async def recover_reconciliation_event(
     )
 
     # Atomic CAS lock on the reconciliation event to guarantee single concurrent recovery
+    now = msk_now()
     claim = await session.execute(
         update(PaymentReconciliationEvent)
         .where(
             PaymentReconciliationEvent.id == event_id,
             PaymentReconciliationEvent.status == "open",
         )
-        .values(status="recovering")
+        .values(status="recovering", claimed_at=now)
     )
     if not claim.rowcount:
-        return False, "Запись уже обработана или не найдена."
+        return False, "Запись уже обработана или находится в обработке."
 
     event = await session.get(PaymentReconciliationEvent, event_id)
     if not event:
         return False, "Запись не найдена."
 
-    now = msk_now()
-
     # 1. Block non-recoverable events (demo, refunds, currency/provider/user mismatches, unconfirmed payloads)
     if event.issue_type in NON_RECOVERABLE_ISSUES:
         event.status = "open"
+        event.claimed_at = None
         await session.commit()
         if event.issue_type in BLOCKED_MISMATCH_ISSUES:
             return (
@@ -1659,18 +2031,20 @@ async def recover_reconciliation_event(
             return False, "Возвращённый платёж нельзя восстановить."
         return False, "Это событие не содержит подтверждённого платежа и не может быть восстановлено автоматически."
 
-    # 2. Same-currency amount mismatch requires explicit admin confirmation and positive received amount
+    # 2. Same-currency amount / points / trial mismatch requires explicit admin confirmation
     if event.issue_type in MISMATCH_ISSUES:
         if not allow_mismatch_override:
             event.status = "open"
+            event.claimed_at = None
             await session.commit()
             return (
                 False,
-                "Обнаружено расхождение суммы. Требуется явное подтверждение администратора "
+                "Обнаружено расхождение условий заказа. Требуется явное подтверждение администратора "
                 "после проверки фактического поступления в кабинете провайдера.",
             )
-        if event.amount is None or float(event.amount) <= 0:
+        if event.issue_type == "amount_mismatch_review" and (event.amount is None or float(event.amount) <= 0):
             event.status = "open"
+            event.claimed_at = None
             await session.commit()
             return False, "Нельзя провести расхождение суммы без корректной фактически полученной суммы."
 
@@ -1741,6 +2115,7 @@ async def recover_reconciliation_event(
             intent_currency = (getattr(intent, "currency", None) or "RUB").strip().upper()
             if ev_currency and ev_currency != intent_currency:
                 event.status = "open"
+                event.claimed_at = None
                 await session.commit()
                 return (
                     False,
@@ -1749,6 +2124,7 @@ async def recover_reconciliation_event(
                 )
             if event.provider and intent.provider and event.provider != intent.provider:
                 event.status = "open"
+                event.claimed_at = None
                 await session.commit()
                 return (
                     False,
@@ -1759,6 +2135,7 @@ async def recover_reconciliation_event(
                 override_user_id and override_user_id != intent.user_id
             ):
                 event.status = "open"
+                event.claimed_at = None
                 await session.commit()
                 return (
                     False,
@@ -1910,6 +2287,7 @@ async def recover_reconciliation_event(
                         fresh_ev.resolution_note = "Платёж уже был проведён ранее"
                     else:
                         fresh_ev.status = "open"
+                    fresh_ev.claimed_at = None
                     fresh_ev.resolved_at = now if fresh_ev.status != "open" else None
                     fresh_ev.resolved_by_admin_id = admin_id if fresh_ev.status != "open" else None
                     await session.commit()
@@ -1918,11 +2296,14 @@ async def recover_reconciliation_event(
             fresh_ev = await session.get(PaymentReconciliationEvent, event_id)
             if fresh_ev:
                 fresh_ev.status = "resolved_recovered"
+                fresh_ev.claimed_at = None
                 fresh_ev.resolved_at = now
                 fresh_ev.resolved_by_admin_id = admin_id
                 note = f"Восстановлен заказ {intent.token}"
                 if override_amt is not None:
                     note += f" (с подтверждением расхождения суммы: {override_amt:.2f} {event.currency or 'RUB'})"
+                elif allow_mismatch_override and event.issue_type in ("points_shortfall_review", "trial_ineligible_review"):
+                    note += " (подтверждено администратором вручную)"
                 fresh_ev.resolution_note = note
                 await session.commit()
             return True, f"Заказ {intent.token} успешно восстановлен и доступ выдан."
@@ -1930,6 +2311,7 @@ async def recover_reconciliation_event(
     # 5. Path 2: Non-intent / recurring / unmatched payment using EXACT canonical key shared with webhooks
     if event.currency and event.currency.strip().upper() != "RUB":
         event.status = "open"
+        event.claimed_at = None
         await session.commit()
         return (
             False,
@@ -1939,8 +2321,9 @@ async def recover_reconciliation_event(
 
     if not target_user_id or not target_plan_id:
         event.status = "open"
+        event.claimed_at = None
         await session.commit()
-        return False, "Для восстановления нужны user_id и plan_id."
+        return False, "Не хватает данных о клиенте или тарифе для автоматического восстановления."
 
     canon_key = canonical_payment_key(
         event.provider,
@@ -1950,6 +2333,7 @@ async def recover_reconciliation_event(
     )
     if not canon_key:
         event.status = "open"
+        event.claimed_at = None
         await session.commit()
         return False, "Отсутствует уникальный идентификатор фактического платежа для безопасного восстановления."
 
@@ -1957,8 +2341,9 @@ async def recover_reconciliation_event(
     plan = await session.get(SubscriptionPlan, target_plan_id)
     if not user or not plan:
         event.status = "open"
+        event.claimed_at = None
         await session.commit()
-        return False, "Пользователь или тариф не найден в БД."
+        return False, "Клиент или тариф не найден в базе."
 
     # If recovering a recurring payment pointing to a trial plan with upgrades_to_plan_id, use the paid target plan
     if plan.is_trial and plan.upgrades_to_plan_id and event.prodamus_subscription_id:
@@ -1966,7 +2351,23 @@ async def recover_reconciliation_event(
         if upgraded is not None:
             plan = upgraded
 
-    amount_rub = round(float(event.amount if event.amount is not None else plan.price), 2)
+    if event.amount is None or float(event.amount) <= 0:
+        event.status = "open"
+        event.claimed_at = None
+        await session.commit()
+        return False, "В событии отсутствует подтверждённая сумма оплаты — восстановление невозможно."
+
+    amount_rub = round(float(event.amount), 2)
+    plan_price_rub = round(float(plan.price or 0.0), 2)
+    if abs(amount_rub - plan_price_rub) > 0.01 and not allow_mismatch_override:
+        event.status = "open"
+        event.claimed_at = None
+        await session.commit()
+        return (
+            False,
+            f"Полученная сумма ({amount_rub:.2f} руб.) отличается от стоимости тарифа ({plan_price_rub:.2f} руб.). "
+            "Требуется явное подтверждение расхождения суммы.",
+        )
     amount_minor = int(round(amount_rub * 100))
 
     # Lock User -> UserSubscription FIRST before inserting child FK rows (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
@@ -2170,9 +2571,10 @@ async def recover_reconciliation_event(
     event.user_id = user.id
     event.plan_id = plan.id
     event.status = "resolved_recovered"
+    event.claimed_at = None
     event.resolved_at = now
     event.resolved_by_admin_id = admin_id
-    event.resolution_note = f"Восстановлен платёж {canon_key} для user={user.id}, plan={plan.id}"
+    event.resolution_note = f"Восстановлен платёж {canon_key} для клиента {user.id}, тариф «{plan.name}»"
     await session.commit()
 
     if bot is not None:
@@ -2369,16 +2771,25 @@ async def migrate_legacy_payment_records(session) -> dict[str, int]:
                 continue
 
         # 2f. Legacy Telegram charge ID without PaymentIntent/ProdamusPayment:
-        # Preserve provider_payment_charge_id for replay protection, do NOT blindly guess amount_unit if ambiguous!
+        # In pre-PR production code, the ONLY writer without a PaymentIntent was
+        # process_successful_payment (token top-ups / legacy sub_), which ALWAYS stored
+        # payment.total_amount (Telegram minor units / kopecks) and provider=provider_payment_charge_id.
         if prov_raw and prov_low not in GENERIC_LEGACY_PROVIDERS:
+            if not tx.payment_source:
+                tx.payment_source = "telegram_token"
+            if tx.amount_unit is None:
+                tx.amount_unit = "minor"
             if not tx.provider_payment_charge_id:
                 tx.provider_payment_charge_id = prov_raw
             if not tx.payment_key:
                 candidate_key = f"tg_prov:{prov_raw}"
                 if not await session.scalar(select(Transaction.id).where(Transaction.payment_key == candidate_key)):
                     tx.payment_key = candidate_key
+            stats["transactions_backfilled"] += 1
+            continue
 
-        # Ambiguous historical row (amount_unit still NULL): leave untouched and route to reconciliation!
+        # Truly ambiguous historical row (provider is NULL/generic and no matching order):
+        # leave untouched and route to reconciliation so admin can classify explicitly.
         if tx.amount_unit is None and tx.status == "success":
             await record_reconciliation_event(
                 session,
@@ -2390,9 +2801,8 @@ async def migrate_legacy_payment_records(session) -> dict[str, int]:
                 amount=float(tx_amt) if tx_amt is not None else None,
                 currency=(tx.currency or "RUB").upper(),
                 details=(
-                    f"Историческая транзакция #{tx.id} (provider={prov_raw or '—'}, raw amount={tx_amt}) "
-                    "не удалось однозначно сопоставить с заказом/единицей измерения (рубли или копейки). "
-                    "Оставлена без автоматического пересчёта для ручной сверки."
+                    f"Исторический платёж #{tx.id} (источник={prov_raw or 'не указан'}, сумма в базе={tx_amt}) "
+                    "не удалось автоматически сопоставить с заказом. Укажите в сверке, это рубли или копейки."
                 ),
             )
             stats["transactions_flagged_review"] += 1
@@ -2403,7 +2813,7 @@ async def migrate_legacy_payment_records(session) -> dict[str, int]:
 
 async def compute_payment_revenue_stats(session) -> dict[str, Any]:
     """Compute accurate revenue across mixed legacy & new rows without 100x errors or double-counting."""
-    from database import FunnelLanding, ProdamusPayment, Transaction
+    from database import FunnelLanding, PaymentReconciliationEvent, ProdamusPayment, Transaction
 
     prodamus_rub = float(
         await session.scalar(
@@ -2412,12 +2822,20 @@ async def compute_payment_revenue_stats(session) -> dict[str, Any]:
         or 0.0
     )
 
-    landing_rub = float(
-        await session.scalar(
-            select(func.sum(FunnelLanding.amount)).where(FunnelLanding.status == "paid")
+    paid_landings = (
+        await session.scalars(
+            select(FunnelLanding).where(FunnelLanding.status == "paid")
         )
-        or 0.0
-    )
+    ).all()
+    landing_rub = 0.0
+    landing_other_currencies: dict[str, float] = {}
+    for land in paid_landings:
+        amt = float(land.amount or 0.0)
+        cur = (land.currency or "RUB").strip().upper() or "RUB"
+        if cur == "RUB":
+            landing_rub += amt
+        else:
+            landing_other_currencies[cur] = round(landing_other_currencies.get(cur, 0.0) + amt, 2)
 
     tx_rows = (
         await session.scalars(
@@ -2425,7 +2843,8 @@ async def compute_payment_revenue_stats(session) -> dict[str, Any]:
         )
     ).all()
 
-    telegram_rub = 0.0
+    telegram_sub_rub = 0.0
+    telegram_token_rub = 0.0
     unclassified_legacy_count = 0
     for tx in tx_rows:
         src = (tx.payment_source or "").strip().lower()
@@ -2436,26 +2855,49 @@ async def compute_payment_revenue_stats(session) -> dict[str, Any]:
         amt = int(tx.amount or 0)
         unit = (tx.amount_unit or "").strip().lower()
         if unit == "minor":
-            telegram_rub += amt / 100.0
+            rub_val = amt / 100.0
         elif unit == "rub":
-            telegram_rub += float(amt)
+            rub_val = float(amt)
         else:
             # Ambiguous legacy row (unit unknown): do NOT guess /100 or *1! Report separately for audit.
             unclassified_legacy_count += 1
+            continue
+        if src == "telegram_token":
+            telegram_token_rub += rub_val
+        else:
+            telegram_sub_rub += rub_val
 
-    telegram_rub = round(telegram_rub, 2)
+    partial_refund_rows = (
+        await session.scalars(
+            select(PaymentReconciliationEvent.amount).where(
+                PaymentReconciliationEvent.issue_type == "refund_partial_review",
+                PaymentReconciliationEvent.status == "open",
+            )
+        )
+    ).all()
+    partial_refunds_count = len(partial_refund_rows)
+    partial_refunds_rub = round(sum(float(a or 0.0) for a in partial_refund_rows), 2)
+
+    telegram_sub_rub = round(telegram_sub_rub, 2)
+    telegram_token_rub = round(telegram_token_rub, 2)
+    telegram_rub = round(telegram_sub_rub + telegram_token_rub, 2)
     prodamus_rub = round(prodamus_rub, 2)
     landing_rub = round(landing_rub, 2)
-    subscription_rub = round(prodamus_rub + telegram_rub, 2)
-    total_rub = round(subscription_rub + landing_rub, 2)
+    subscription_rub = round(prodamus_rub + telegram_sub_rub, 2)
+    total_rub = round(prodamus_rub + telegram_rub + landing_rub, 2)
 
     return {
         "prodamus_rub": prodamus_rub,
+        "telegram_sub_rub": telegram_sub_rub,
+        "telegram_token_rub": telegram_token_rub,
         "telegram_rub": telegram_rub,
         "landing_rub": landing_rub,
+        "landing_other_currencies": landing_other_currencies,
         "subscription_rub": subscription_rub,
         "total_rub": total_rub,
         "unclassified_legacy_count": unclassified_legacy_count,
+        "partial_refunds_count": partial_refunds_count,
+        "partial_refunds_rub": partial_refunds_rub,
     }
 
 
@@ -2580,17 +3022,27 @@ async def recover_pending_telegram_payments(bot, *, session_maker=None, stale_se
             if await process_telegram_payment_inbox_item(inbox_id, bot, session_maker=maker):
                 processed += 1
         except Exception:
-            pass
+            log.exception("Failed recovering TelegramPaymentInbox item #%s", inbox_id)
     return processed
 
 
 async def telegram_payment_inbox_worker(bot, *, interval_seconds: int = 30):
-    """Background worker recovering interrupted Telegram payments on startup and periodically."""
+    """Background worker recovering interrupted Telegram payments and stale reconciliation claims."""
+    from database import async_session_maker as default_maker
+
     while True:
         try:
             await recover_pending_telegram_payments(bot)
         except Exception:
-            pass
+            log.exception("telegram_payment_inbox_worker: failed recovering pending Telegram payments")
+        try:
+            async with default_maker() as session:
+                healed = await recover_stale_reconciliation_claims(session, stale_seconds=120)
+                if healed:
+                    await session.commit()
+                    log.info("Recovered %s stale reconciliation claim(s)", healed)
+        except Exception:
+            log.exception("telegram_payment_inbox_worker: failed healing stale reconciliation claims")
         await asyncio.sleep(interval_seconds)
 
 

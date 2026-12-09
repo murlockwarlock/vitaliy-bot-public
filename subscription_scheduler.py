@@ -165,7 +165,14 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
 
                 if should_send:
                     if is_trial_promo:
-                        discount = sub.discount_percent
+                        from payment_integrity import get_effective_promo_discount, get_spent_full_discount_promo_ids
+                        spent_ids = await get_spent_full_discount_promo_ids(session, sub.user_id)
+                        discount, _ = get_effective_promo_discount(
+                            sub,
+                            list(user.promo_codes or []),
+                            None,
+                            spent_one_time_promo_ids=spent_ids,
+                        )
                         remaining_seconds = time_left.total_seconds()
                         if remaining_seconds > 86400:
                             d_val = int(remaining_seconds // 86400)
@@ -202,22 +209,14 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                             plan_to_charge = sub.plan.upgrades_to_plan if (
                                     sub.plan.is_trial and sub.plan.upgrades_to_plan) else sub.plan
                             if should_send_upcoming_charge_notification(sub.auto_renewal, sub.plan):
-                                active_promos = [p for p in (user.promo_codes or []) if getattr(p, "is_active", True)]
-                                current_discount = sub.discount_percent
-
-                                plan_promos = [
-                                    p for p in active_promos
-                                    if not p.applies_to_all_plans
-                                    and any(ap.id == plan_to_charge.id for ap in p.applicable_plans)
-                                ]
-                                best_plan_promo = max(plan_promos, key=lambda p: p.discount_percent, default=None)
-                                if best_plan_promo and best_plan_promo.discount_percent > current_discount:
-                                    current_discount = best_plan_promo.discount_percent
-
-                                global_promos = [p for p in active_promos if p.applies_to_all_plans]
-                                best_global_promo = max(global_promos, key=lambda p: p.discount_percent, default=None)
-                                if best_global_promo and best_global_promo.discount_percent > current_discount:
-                                    current_discount = best_global_promo.discount_percent
+                                from payment_integrity import get_effective_promo_discount, get_spent_full_discount_promo_ids
+                                spent_ids = await get_spent_full_discount_promo_ids(session, sub.user_id)
+                                current_discount, _ = get_effective_promo_discount(
+                                    sub,
+                                    list(user.promo_codes or []),
+                                    plan_to_charge.id,
+                                    spent_one_time_promo_ids=spent_ids,
+                                )
 
                                 price = plan_to_charge.price * (1 - current_discount / 100)
                                 message_text = await get_notification_text(
