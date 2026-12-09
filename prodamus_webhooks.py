@@ -4,6 +4,7 @@ Works with payment notifications and recurring subscription events.
 """
 import hashlib
 import hmac
+import html
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from dateutil.relativedelta import relativedelta
 from sqlalchemy import func, select
 
 from database import (
+    DEFAULT_NOTIF_SUB_RENEWAL,
     PaymentIntent,
     ProdamusPayment,
     ReferralPaymentLog,
@@ -24,6 +26,7 @@ from database import (
     async_session_maker,
     get_all_admin_ids,
 )
+from subscription_notifications import get_notification_text, send_html_with_fallback
 from time_utils import format_msk, msk_now
 
 log = logging.getLogger("payments")
@@ -298,12 +301,16 @@ async def _handle_reminder(bot, session, plan: SubscriptionPlan | None, user_id:
     else:
         date_str = "в ближайшее время"
 
+    reminder_text = await get_notification_text(
+        session,
+        "notif_sub_renewal",
+        DEFAULT_NOTIF_SUB_RENEWAL,
+        date=date_str,
+        plan_name=html.escape(plan.name or ""),
+        price=f"{amount:.2f}",
+    )
     try:
-        await bot.send_message(
-            user_id,
-            f"Напоминаем: {date_str} продление доступа к образовательной программе "
-            f"по тарифу «{plan.name}» на сумму {amount:.2f} руб."
-        )
+        await send_html_with_fallback(bot, user_id, reminder_text)
     except Exception:
         pass
 

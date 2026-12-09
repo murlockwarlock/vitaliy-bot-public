@@ -24,13 +24,23 @@ from database import (
     JournalSettings,
     DEFAULT_HABIT_REMINDER_TEXT,
     DEFAULT_JOURNAL_REMINDER_TEXT,
+    DEFAULT_NOTIF_SUB_EXPIRING,
+    DEFAULT_NOTIF_SUB_EXPIRED,
+    DEFAULT_NOTIF_LOW_BALANCE,
 )
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 from aiogram.types import LinkPreviewOptions
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from logging_config import get_logger
-from time_utils import as_utc, calculate_next_habit_reminder, habit_local_now, msk_now, next_allowed_reminder_at, resolve_habit_timezone, utc_naive
+from time_utils import as_utc, calculate_next_habit_reminder, format_msk, habit_local_now, msk_now, next_allowed_reminder_at, resolve_habit_timezone, utc_naive
 from crisis_safety import automatic_send_allowed
+from subscription_notifications import (
+    get_notification_text,
+    normalize_msk_naive,
+    send_deduplicated_notification,
+    send_html_with_fallback,
+    was_notification_sent,
+)
 from vector_store import get_collection, get_active_path
 from mailing_service import (
     claim_mailing_recipient,
@@ -420,105 +430,153 @@ async def habits_worker(bot):
         await asyncio.sleep(60)
 
 
-async def payment_monitor_worker(bot):
-    def payment_alert_keyboard():
-        builder = InlineKeyboardBuilder()
-        builder.button(text="💳 Продлить доступ к программе", callback_data="open_payment_menu")
-        return builder.as_markup()
+async def process_payment_monitor(bot, now: datetime | None = None):
+    now = normalize_msk_naive(now)
+    kb_markup = payment_alert_keyboard()
 
-    while True:
-        try:
-            async with async_session_maker() as session:
-                conf = await session.get(PaymentConfig, 1)
+    async with async_session_maker() as session:
+        conf = await session.get(PaymentConfig, 1)
+        if not conf:
+            return
 
-                if conf.mode == 'subscription':
-                    users_expiring = await session.execute(
-                        select(User).where(User.subscription_end != None)
+        if conf.mode == 'subscription':
+            users_expiring = await session.execute(
+                select(User).where(User.subscription_end != None)
+            )
+            users = users_expiring.scalars().all()
+
+            for user in users:
+                if user.is_admin:
+                    continue
+                if not await automatic_send_allowed(session, user.id, "subscription_reminder"):
+                    continue
+                sub_end = normalize_msk_naive(user.subscription_end)
+                end_marker = sub_end.strftime("%Y%m%d%H%M")
+                date_str = format_msk(sub_end)
+
+                if sub_end < now:
+                    expired_text = await get_notification_text(
+                        session,
+                        "notif_sub_expired",
+                        DEFAULT_NOTIF_SUB_EXPIRED,
+                        plan_name="",
+                        date=date_str,
                     )
-                    users = users_expiring.scalars().all()
-                    now = msk_now()
-
-                    for user in users:
-                        if not await automatic_send_allowed(session, user.id, "subscription_reminder"):
-                            continue
-                        if user.subscription_end < now:
-                            if user.is_admin: continue
-                            payments_logger.info(f"Subscription expired for user {user.id}")
-                            try:
-                                await bot.send_message(user.id, "❌ Твой доступ к образовательной программе истёк.",
-                                                       reply_markup=payment_alert_keyboard())
-                            except TelegramRetryAfter as e:
-                                await asyncio.sleep(e.retry_after)
-                                if not await automatic_send_allowed(session, user.id, "subscription_reminder"):
-                                    continue
-                                try:
-                                    await bot.send_message(user.id, "❌ Твой доступ к образовательной программе истёк.",
-                                                           reply_markup=payment_alert_keyboard())
-                                except Exception:
-                                    pass
-                            except Exception:
-                                payments_logger.warning(f"Failed to notify user {user.id} about expired subscription")
-                            user.subscription_end = None
-                        else:
-                            diff = user.subscription_end - now
-                            hours_left = diff.total_seconds() / 3600
-
-                            notify_type = None
-                            if 47 < hours_left <= 48:
-                                notify_type = "48 часов"
-                            elif 23 < hours_left <= 24:
-                                notify_type = "24 часа"
-                            elif 1 < hours_left <= 2:
-                                notify_type = "2 часа"
-
-                            if notify_type:
-                                payments_logger.info(f"Subscription expiry reminder for user {user.id}: {notify_type}")
-                                try:
-                                    await bot.send_message(user.id, f"⚠️ Твой доступ к образовательной программе истекает через {notify_type}!",
-                                                           reply_markup=payment_alert_keyboard())
-                                except TelegramRetryAfter as e:
-                                    await asyncio.sleep(e.retry_after)
-                                    if not await automatic_send_allowed(session, user.id, "subscription_reminder"):
-                                        continue
-                                    try:
-                                        await bot.send_message(user.id, f"⚠️ Твой доступ к образовательной программе истекает через {notify_type}!",
-                                                               reply_markup=payment_alert_keyboard())
-                                    except Exception:
-                                        pass
-                                except Exception:
-                                    payments_logger.warning(f"Failed to send expiry reminder to user {user.id}")
-
-                elif conf.mode == 'token':
-                    users_low = await session.execute(
-                        select(User).where(User.balance <= conf.low_balance_threshold,
-                                           User.low_balance_notified == False)
+                    expired_key = f"sub_expired:{end_marker}"
+                    sent = await send_deduplicated_notification(
+                        bot,
+                        user.id,
+                        expired_text,
+                        expired_key,
+                        now,
+                        reply_markup=kb_markup,
+                        window=None,
+                        source="subscription_reminder",
+                        session_maker=async_session_maker,
+                        logger_obj=payments_logger,
                     )
-                    users = users_low.scalars().all()
+                    if sent:
+                        payments_logger.info(f"Subscription expired for user {user.id}")
+                    if sent or await was_notification_sent(
+                        user.id,
+                        expired_key,
+                        now,
+                        window=None,
+                        session_maker=async_session_maker,
+                    ):
+                        user.subscription_end = None
+                        await session.commit()
+                else:
+                    diff = sub_end - now
+                    hours_left = diff.total_seconds() / 3600
 
-                    for user in users:
+                    notify_type = None
+                    bucket = None
+                    if 47 < hours_left <= 48:
+                        notify_type = "48 часов"
+                        bucket = "2d"
+                    elif 23 < hours_left <= 24:
+                        notify_type = "24 часа"
+                        bucket = "1d"
+                    elif 1 < hours_left <= 2:
+                        notify_type = "2 часа"
+                        bucket = "2h"
+
+                    if notify_type and bucket:
+                        warn_text = await get_notification_text(
+                            session,
+                            "notif_sub_expiring",
+                            DEFAULT_NOTIF_SUB_EXPIRING,
+                            time_left=notify_type,
+                            date=date_str,
+                        )
+                        sent = await send_deduplicated_notification(
+                            bot,
+                            user.id,
+                            warn_text,
+                            f"sub_expiry_warn:{end_marker}:{bucket}",
+                            now,
+                            reply_markup=kb_markup,
+                            window=None,
+                            source="subscription_reminder",
+                            session_maker=async_session_maker,
+                            logger_obj=payments_logger,
+                        )
+                        if sent:
+                            payments_logger.info(f"Subscription expiry reminder for user {user.id}: {notify_type}")
+
+        elif conf.mode == 'token':
+            users_low = await session.execute(
+                select(User).where(User.balance <= conf.low_balance_threshold,
+                                   User.low_balance_notified == False)
+            )
+            users = users_low.scalars().all()
+
+            for user in users:
+                if not await automatic_send_allowed(session, user.id, "low_balance_reminder"):
+                    continue
+                if user.is_admin:
+                    continue
+                low_text = await get_notification_text(
+                    session,
+                    "notif_low_balance",
+                    DEFAULT_NOTIF_LOW_BALANCE,
+                    threshold=conf.low_balance_threshold,
+                )
+                payments_logger.info(f"Low token balance reminder for user {user.id}")
+                delivered_or_blocked = False
+                try:
+                    await send_html_with_fallback(bot, user.id, low_text, reply_markup=kb_markup)
+                    delivered_or_blocked = True
+                except TelegramRetryAfter as e:
+                    if e.retry_after <= 30:
+                        await asyncio.sleep(e.retry_after)
                         if not await automatic_send_allowed(session, user.id, "low_balance_reminder"):
                             continue
-                        if user.is_admin: continue
-                        payments_logger.info(f"Low token balance reminder for user {user.id}")
                         try:
-                            await bot.send_message(user.id,
-                                                   f"⚠️ Твой баланс ниже {conf.low_balance_threshold}. Пополни для продолжения образовательной программы!",
-                                                   reply_markup=payment_alert_keyboard())
-                        except TelegramRetryAfter as e:
-                            await asyncio.sleep(e.retry_after)
-                            if not await automatic_send_allowed(session, user.id, "low_balance_reminder"):
-                                continue
-                            try:
-                                await bot.send_message(user.id,
-                                                       f"⚠️ Твой баланс ниже {conf.low_balance_threshold}. Пополни для продолжения образовательной программы!",
-                                                       reply_markup=payment_alert_keyboard())
-                            except Exception:
-                                pass
+                            await send_html_with_fallback(bot, user.id, low_text, reply_markup=kb_markup)
+                            delivered_or_blocked = True
+                        except TelegramForbiddenError:
+                            user.is_blocked = True
+                            delivered_or_blocked = True
                         except Exception:
-                            payments_logger.warning(f"Failed to send low balance reminder to user {user.id}")
-                        user.low_balance_notified = True
+                            payments_logger.warning(f"Retry failed for low balance reminder to user {user.id}")
+                except TelegramForbiddenError:
+                    user.is_blocked = True
+                    delivered_or_blocked = True
+                except Exception:
+                    payments_logger.warning(f"Failed to send low balance reminder to user {user.id}")
+                if delivered_or_blocked:
+                    user.low_balance_notified = True
+                    await session.commit()
 
-                await session.commit()
+        await session.commit()
+
+
+async def payment_monitor_worker(bot):
+    while True:
+        try:
+            await process_payment_monitor(bot)
         except Exception as e:
             payments_logger.error(f"Payment monitor error: {e}")
 
