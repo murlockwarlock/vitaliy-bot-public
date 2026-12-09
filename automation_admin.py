@@ -122,7 +122,6 @@ def _automation_menu_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="⚡ Обработчики событий", callback_data="automation_handlers")
     builder.button(text="🛡 Кризисные маркеры", callback_data="automation_crisis_markers")
-    builder.button(text="💬 Догоняющие сообщения", callback_data="admin_fu_list")
     builder.button(text="📊 Статистика этапов", callback_data="admin_automation_stage_stats")
     builder.button(text="📋 Справка по данным сценария", callback_data="automation_data_help")
     builder.button(text="⬅️ В раздел автоматизаций", callback_data="admin_section_automation")
@@ -352,12 +351,12 @@ async def automation_menu(callback: CallbackQuery, state: FSMContext | None = No
         await state.clear()
     if callback.message:
         await callback.message.edit_text(
-            "⚙️ <b>Автоматизации</b>\n\n"
-            "Здесь можно настроить действия, которые бот выполняет сам:\n\n"
-            "<b>Обработчики событий</b> — например, отправить администратору заявку, "
-            "когда пользователь оставил контакт или перешел на целевой шаг.\n\n"
-            "<b>Догоняющие сообщения</b> — напомнить пользователю о диалоге после паузы.\n\n"
-            "<b>Статистика этапов</b> — посмотреть, до какого места доходят пользователи.\n\n"
+            "⚙️ <b>Основные автоматизации</b>\n\n"
+            "Сценарии, реакции на события и защита диалогов:\n\n"
+            "<b>Обработчики событий</b> — автоматические действия и заявки администраторам, "
+            "когда пользователь оставил контакт или перешёл на целевой шаг.\n\n"
+            "<b>Кризисные маркеры</b> — фразы, при которых бот включает режим бережной помощи.\n\n"
+            "<b>Статистика этапов</b> — до какого шага сценариев доходят пользователи.\n\n"
             "<b>Справка по данным сценария</b> — подсказка для расширенной настройки.",
             reply_markup=_automation_menu_keyboard(),
             parse_mode="HTML",

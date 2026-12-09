@@ -306,8 +306,12 @@ def journal_admin_menu_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="📝 Управление вопросами", callback_data="j_adm_q_list")
     builder.button(text="⭐️ Настройка баллов за рефлексию", callback_data="j_adm_pts_edit")
+    builder.button(
+        text="🔔 Текст напоминания о дневнике",
+        callback_data="edit_cont_journal:journal_reminder_text:admin_journal_menu",
+    )
     builder.button(text="⬅️ В контент и программы", callback_data="admin_section_content")
-    builder.adjust(1, 1, 1)
+    builder.adjust(1)
     return builder.as_markup()
 
 

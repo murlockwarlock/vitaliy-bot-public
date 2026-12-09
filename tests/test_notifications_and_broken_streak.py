@@ -837,18 +837,34 @@ class NotificationsAndBrokenStreakTests(IsolatedAsyncioTestCase):
         self.assertIn("admin_sub_notifs", prodamus_cbs)
         self.assertEqual(prodamus_cbs[-1], "admin_payment_settings")
 
-        # Entry from admin_reminders_settings -> admin_sub_notifs_rem -> back to admin_reminders_settings
+        # Inactivity reminders no longer hide subscription/habit/journal notifications;
+        # Automations exposes admin_sub_notifs_auto directly and legacy admin_sub_notifs_rem remains compatible.
         rem_state = self._fsm(owner_id)
         rem_cb = self._callback(owner_id, "admin_reminders_settings")
         with patch("handlers.send_smart_content", new_callable=AsyncMock) as rem_render:
             await handlers.admin_reminders_settings(rem_cb, rem_state)
-        self.assertIn("admin_sub_notifs_rem", _extract_callbacks(rem_render.call_args.args[3]))
+        rem_cbs = _extract_callbacks(rem_render.call_args.args[3])
+        self.assertNotIn("admin_sub_notifs_rem", rem_cbs)
+        self.assertNotIn("edit_cont_habits:habit_reminder_text", rem_cbs)
+        self.assertNotIn("edit_cont_journal:journal_reminder_text", rem_cbs)
 
+        auto_cbs = _extract_callbacks(kb.admin_automation_section_keyboard(AdminRole.OWNER))
+        self.assertIn("admin_sub_notifs_auto", auto_cbs)
+
+        sub_auto_cb = self._callback(owner_id, "admin_sub_notifs_auto")
+        with patch("handlers.send_smart_content", new_callable=AsyncMock) as sub_auto_render:
+            await handlers.admin_sub_notifs(sub_auto_cb, rem_state)
+        sub_auto_cbs = _extract_callbacks(sub_auto_render.call_args.args[3])
+        self.assertEqual(sub_auto_cbs[-1], "admin_section_automation")
+        for cdata in sub_auto_cbs:
+            self.assertLessEqual(len(cdata.encode("utf-8")), 64, f"Callback too long: {cdata}")
+
+        # Legacy admin_sub_notifs_rem remains functional and returns cleanly to Automations
         sub_rem_cb = self._callback(owner_id, "admin_sub_notifs_rem")
         with patch("handlers.send_smart_content", new_callable=AsyncMock) as sub_rem_render:
             await handlers.admin_sub_notifs(sub_rem_cb, rem_state)
         sub_rem_cbs = _extract_callbacks(sub_rem_render.call_args.args[3])
-        self.assertEqual(sub_rem_cbs[-1], "admin_reminders_settings")
+        self.assertEqual(sub_rem_cbs[-1], "admin_section_automation")
         for cdata in sub_rem_cbs:
             self.assertLessEqual(len(cdata.encode("utf-8")), 64, f"Callback too long: {cdata}")
 

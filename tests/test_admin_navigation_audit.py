@@ -72,7 +72,7 @@ class AdminNavigationAuditTests(IsolatedAsyncioTestCase):
             for button in row
             if button.callback_data
         ]
-        contextual = "edit_cont_main:main_reminder_first"
+        contextual = "edit_cont_main:main_reminder_first:admin_reminders_settings"
         self.assertIn(contextual, callbacks)
 
         editor_callback = self.callback(contextual)
@@ -90,7 +90,7 @@ class AdminNavigationAuditTests(IsolatedAsyncioTestCase):
             ],
         )
 
-        await state.clear()
+        # Even without clearing FSM manually, a bare legacy callback does NOT inherit stale return_callback.
         legacy_callback = self.callback("edit_cont_main:main_reminder_first")
         await handlers.edit_content_start(legacy_callback, state)
         legacy_data = await state.get_data()

@@ -59,7 +59,10 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     UserSubscription, PromoCode, ProdamusPayment, TrialUsageHistory, get_all_admin_ids, \
     PaymentIntent, ReferralPaymentLog, AiDisclaimerClaim, TopicDialogueConfig, PendingAiFlow, SessionSummary, SummaryClaim, \
     UserTopicSession, PreTestClaim, TopicPrerecordedDelivery, TestSession, TestAttempt, MenuSection, MenuButton, \
-    AdminNavigationContext, JournalEntry, QuickNote, sync_book_menu_buttons, DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
+    AdminNavigationContext, JournalEntry, JournalSettings, QuickNote, sync_book_menu_buttons, \
+    DEFAULT_HABIT_BROKEN_STREAK_MESSAGE, DEFAULT_HABIT_REMINDER_TEXT, DEFAULT_JOURNAL_REMINDER_TEXT, \
+    DEFAULT_NOTIF_TRIAL_EXPIRING, DEFAULT_NOTIF_TRIAL_DISCOUNT, DEFAULT_NOTIF_TRIAL_FINISHED, \
+    DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE
 import keyboards as kb
 from menu_service import classify_menu_action, is_menu_section_enabled, validate_menu_url
 from ai_dialogue_service import (
@@ -90,7 +93,8 @@ from ai_integration import (
     transcribe_audio,
 )
 from kie_client import KIE_CHAT_MODELS, KIE_IMAGE_EDIT_MODELS, KIE_IMAGE_MODELS, KIE_TRANSCRIPTION_MODELS, KIE_VISION_MODELS, remaining_credits
-from background_worker import update_vector_index
+from background_worker import build_habit_reminder_text, update_vector_index
+from subscription_notifications import render_notification_template
 from test_system_handlers import (
     extract_test_start_directive,
     get_test_set_readiness,
@@ -4662,7 +4666,9 @@ async def admin_section_menu(callback: CallbackQuery, state: FSMContext | None =
             AdminPermission.CONTENT,
         ),
         "automation": (
-            "⚙️ <b>Автоматизации</b>\n\nСценарии, напоминания и рассылки, которые бот выполняет сам.",
+            "⚙️ <b>Автоматизации</b>\n\n"
+            "Все автоматические напоминания, уведомления, цепочки и рассылки бота.\n"
+            "Выберите нужную категорию:",
             kb.admin_automation_section_keyboard,
             AdminPermission.SYSTEM,
         ),
@@ -4850,8 +4856,8 @@ async def cmd_help(message: Message):
             "━━━━━━━━━━━━━━━━━━━━\n\n"
             "Если пользователь давно не писал, бот пришлёт напоминание. "
             "Настраивается интервал первого и последующих (в часах).\n"
-            "Тексты можно изменить так: «Контент» → «Главное меню / Старт» →\n"
-            "«Первое напоминание неактивным» или «Повторное напоминание неактивным».\n\n"
+            "Настройки и тексты доступны в «Автоматизации» → «Напоминания неактивным», "
+            "а также в «Контент» → «Главное меню / Старт».\n\n"
 
             "━━━━━━━━━━━━━━━━━━━━\n"
             "🌐 <b>WEBHOOK ЛЕНДИНГА</b>\n"
@@ -5693,6 +5699,76 @@ async def admin_manage_buttons(event, state: FSMContext | None = None):
         await event.answer("Откройте раздел «Контент», чтобы управлять кнопками.")
     return
 
+DEFAULT_MAIN_REMINDER_FIRST_TEXT = (
+    "Привет! Ты давно не заходил(а). Загляни — у нас есть практики, ИИ-диалоги и много полезного."
+)
+DEFAULT_MAIN_REMINDER_COMMON_TEXT = (
+    "Напоминаю, что в боте доступны медитативные практики, персональные ИИ-сессии и библиотека книг. Возвращайся!"
+)
+
+NOTIFICATION_DEFAULT_TEXTS = {
+    "main_reminder_first": DEFAULT_MAIN_REMINDER_FIRST_TEXT,
+    "main_reminder_common": DEFAULT_MAIN_REMINDER_COMMON_TEXT,
+    "habit_reminder_text": DEFAULT_HABIT_REMINDER_TEXT,
+    "journal_reminder_text": DEFAULT_JOURNAL_REMINDER_TEXT,
+    "notif_trial_expiring": DEFAULT_NOTIF_TRIAL_EXPIRING,
+    "notif_trial_discount": DEFAULT_NOTIF_TRIAL_DISCOUNT,
+    "notif_trial_finished": DEFAULT_NOTIF_TRIAL_FINISHED,
+    "notif_sub_renewal": DEFAULT_NOTIF_SUB_RENEWAL,
+    "notif_sub_expiring": DEFAULT_NOTIF_SUB_EXPIRING,
+    "notif_sub_expired": DEFAULT_NOTIF_SUB_EXPIRED,
+    "notif_low_balance": DEFAULT_NOTIF_LOW_BALANCE,
+}
+
+NOTIFICATION_DESCRIPTIONS = {
+    "main_reminder_first": "Отправляется первый раз, когда пользователь давно не заходил в бот.",
+    "main_reminder_common": "Отправляется повторно с заданным интервалом, если пользователь не вернулся.",
+    "habit_reminder_text": "Отправляется каждый день в выбранное пользователем время напоминания о привычке.",
+    "journal_reminder_text": "Отправляется вечером в выбранное пользователем время, если рефлексия за сегодня ещё не пройдена.",
+    "notif_trial_expiring": "Отправляется пользователю перед окончанием пробного периода (без скидки).",
+    "notif_trial_discount": "Отправляется перед окончанием пробного периода, если пользователю доступна скидка.",
+    "notif_trial_finished": "Отправляется, когда пробный период закончился и нужен переход на тариф.",
+    "notif_sub_renewal": "Отправляется перед запланированным автопродлением подписки.",
+    "notif_sub_expiring": "Отправляется перед окончанием оплаченной подписки (за 48 ч., 24 ч. и 2 ч.).",
+    "notif_sub_expired": "Отправляется, когда оплаченный доступ к программе истёк.",
+    "notif_low_balance": "Отправляется в режиме оплаты токенами, когда баланс опустился ниже порога.",
+}
+
+NOTIFICATION_SAMPLE_VALUES = {
+    "notif_trial_expiring": {"date": "25.11.2026 19:00", "time_left": "2 дн."},
+    "notif_trial_discount": {"date": "25.11.2026 19:00", "time_left": "2 дн.", "discount": "20"},
+    "notif_trial_finished": {"date": "25.11.2026 19:00"},
+    "notif_sub_renewal": {"date": "25.11.2026 19:00", "plan_name": "Премиум", "price": "1990.00"},
+    "notif_sub_expiring": {"date": "25.11.2026 19:00", "time_left": "24 часа"},
+    "notif_sub_expired": {"date": "25.11.2026 19:00", "plan_name": "Премиум"},
+    "notif_low_balance": {"threshold": "15"},
+}
+
+NOTIFICATION_AUTO_BUTTON_NOTES = {
+    "main_reminder_first": "К сообщению автоматически добавится кнопка «Главное меню».",
+    "main_reminder_common": "К сообщению автоматически добавится кнопка «Главное меню».",
+    "habit_reminder_text": "К сообщению автоматически добавятся кнопки «✅ Сделано!» и «⚙️ Мои привычки».",
+    "journal_reminder_text": "К сообщению автоматически добавятся кнопки «▶️ Начать рефлексию» и «⏰ Напомнить позже».",
+}
+
+ADMIN_TEXT_FORMATTING_HINT = (
+    "🎨 <b>Оформление:</b> используйте обычное форматирование Telegram "
+    "(жирный, курсив, подчёркивание, ссылки, списки) — бот сохранит его автоматически."
+)
+
+
+def _render_notification_preview_example(key: str, template_text: str | None) -> str | None:
+    if key not in NOTIFICATION_DEFAULT_TEXTS:
+        return None
+    effective = (template_text or "").strip() or NOTIFICATION_DEFAULT_TEXTS[key]
+    if key == "habit_reminder_text":
+        return build_habit_reminder_text("Утренняя медитация", effective)
+    sample_values = NOTIFICATION_SAMPLE_VALUES.get(key)
+    if sample_values:
+        return render_notification_template(effective, NOTIFICATION_DEFAULT_TEXTS[key], **sample_values)
+    return effective
+
+
 SUBSCRIPTION_NOTIFICATION_ITEMS = (
     ("notif_trial_expiring", "🔔 Окончание пробного периода"),
     ("notif_trial_discount", "🔔 Пробный период (со скидкой)"),
@@ -5870,8 +5946,13 @@ _CONTENT_EDITOR_ALLOWED_BACK = {
     "admin_payment_settings",
     "admin_prodamus_settings",
     "admin_sub_notifs",
+    "admin_sub_notifs_auto",
     "admin_sub_notifs_rem",
     "admin_reminders_settings",
+    "admin_habit_reminders",
+    "admin_journal_reminders",
+    "admin_habit_settings",
+    "admin_journal_menu",
     "admin_cat_books",
 }
 
@@ -5897,29 +5978,60 @@ async def _return_from_content_editor(
     callback_data = _content_editor_return_callback(
         {"category": category, "return_callback": return_callback}
     )
+    role = await get_admin_role(getattr(event.from_user, "id", None))
     if callback_data == "admin_reminders_settings":
-        await admin_reminders_settings(event, state=state)
+        if role_has_permission(role, AdminPermission.SYSTEM):
+            await admin_reminders_settings(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
+        return
+    if callback_data == "admin_habit_reminders":
+        if role_has_permission(role, AdminPermission.SYSTEM):
+            await admin_habit_reminders(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
+        return
+    if callback_data == "admin_journal_reminders":
+        if role_has_permission(role, AdminPermission.SYSTEM):
+            await admin_journal_reminders(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
+        return
+    if callback_data == "admin_habit_settings":
+        if role_has_permission(role, AdminPermission.CONTENT):
+            await admin_habit_settings(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
+        return
+    if callback_data == "admin_journal_menu":
+        if role_has_permission(role, AdminPermission.CONTENT):
+            from journal_admin_handlers import admin_journal_menu_handler
+
+            await admin_journal_menu_handler(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
         return
     if callback_data == "admin_payment_settings":
-        role = await get_admin_role(getattr(event.from_user, "id", None))
         if role_has_permission(role, AdminPermission.PAYMENTS):
             await admin_payment_settings(event, state=state)
         else:
             await admin_content_list(event, state=state)
         return
     if callback_data == "admin_prodamus_settings":
-        role = await get_admin_role(getattr(event.from_user, "id", None))
         if role_has_permission(role, AdminPermission.PAYMENTS):
             await admin_prodamus_settings(event, state=state)
         else:
             await admin_content_list(event, state=state)
         return
-    if callback_data in {"admin_sub_notifs", "admin_sub_notifs_rem"}:
-        from_reminders = callback_data == "admin_sub_notifs_rem"
-        needed = AdminPermission.SYSTEM if from_reminders else AdminPermission.PAYMENTS
-        role = await get_admin_role(getattr(event.from_user, "id", None))
+    if callback_data in {"admin_sub_notifs", "admin_sub_notifs_auto", "admin_sub_notifs_rem"}:
+        source_map = {
+            "admin_sub_notifs": ("payments", AdminPermission.PAYMENTS),
+            "admin_sub_notifs_auto": ("automation", AdminPermission.SYSTEM),
+            "admin_sub_notifs_rem": ("legacy_reminders", AdminPermission.SYSTEM),
+        }
+        source, needed = source_map[callback_data]
         if role_has_permission(role, needed):
-            await admin_sub_notifs(event, state=state, from_reminders=from_reminders)
+            await admin_sub_notifs(event, state=state, source=source)
         else:
             await admin_content_list(event, state=state)
         return
@@ -5997,18 +6109,19 @@ async def admin_content_category(callback: CallbackQuery, state: FSMContext | No
         None,
         builder.as_markup(),
     )
+    if isinstance(callback, CallbackQuery):
+        await callback.answer()
 
 
 @router.callback_query(F.data.startswith("edit_cont_"))
 async def edit_content_start(callback: CallbackQuery, state: FSMContext):
-    if not await is_admin_actor(callback.from_user.id):
-        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+    required_perm = permission_for_callback(callback.data) or AdminPermission.CONTENT
+    if not await require_permission(callback, required_perm, state=state):
         return
     data_str = callback.data.split("edit_cont_")[1]
     source_callback = None
     if "__" in data_str:
         data_str, source_callback = data_str.rsplit("__", 1)
-    state_data = await state.get_data()
 
     if ":" in data_str:
         category, key, *return_parts = data_str.split(":", 2)
@@ -6016,9 +6129,8 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
     else:
         category, key = "main", data_str
         return_callback = source_callback
-    if not return_callback:
-        return_callback = state_data.get("return_callback")
 
+    await state.clear()
     await state.set_state(AdminStates.edit_content)
     await state.update_data(key=key, category=category, return_callback=return_callback)
 
@@ -6028,22 +6140,49 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
         content_obj = await session.get(Content, key, options=[selectinload(Content.media)])
         has_media = bool(content_obj and content_obj.media)
 
-    info_parts = [f"📝 <b>Редактирование: {readable_name}</b>\n"]
+    info_parts = [f"📝 <b>Редактирование: {html.escape(readable_name)}</b>"]
+    description = NOTIFICATION_DESCRIPTIONS.get(key)
+    if description:
+        info_parts.append(f"<i>{description}</i>")
+
+    saved_text = (content_obj.text_content or "").strip() if content_obj else ""
+    default_text = NOTIFICATION_DEFAULT_TEXTS.get(key)
+    if saved_text:
+        preview_text = truncate_html_preview(saved_text, max_length=900)
+        info_parts.append(f"\n<b>Текущий текст:</b>\n{preview_text}")
+    elif default_text:
+        preview_text = truncate_html_preview(default_text, max_length=900)
+        info_parts.append(f"\n<b>Текущий текст (стандартный):</b>\n{preview_text}")
+
     if content_obj:
-        if content_obj.text_content:
-            preview_text = truncate_html_preview(content_obj.text_content, max_length=1200)
-            info_parts.append(f"<b>Текущий текст:</b>\n{preview_text}\n")
         if content_obj.button_text:
-            info_parts.append(f"<b>Текст кнопки:</b> <code>{content_obj.button_text}</code>")
+            info_parts.append(f"<b>Текст кнопки:</b> <code>{html.escape(content_obj.button_text)}</code>")
         if content_obj.link_url:
-            info_parts.append(f"<b>Ссылка:</b> <code>{content_obj.link_url}</code>")
+            info_parts.append(f"<b>Ссылка:</b> <code>{html.escape(content_obj.link_url)}</code>")
         if content_obj.media:
             media_types = ", ".join(m.file_type for m in content_obj.media)
-            info_parts.append(f"<b>Текущее медиа:</b> {media_types}")
+            info_parts.append(f"<b>Текущее медиа:</b> {html.escape(media_types)}")
+
+    info_parts.append(f"\n{ADMIN_TEXT_FORMATTING_HINT}")
+
     placeholder_hint = NOTIFICATION_PLACEHOLDER_HINTS.get(key)
     if placeholder_hint:
-        info_parts.append(f"\n💡 <i>{placeholder_hint}</i>")
-    info_parts.append("\nОтправьте новое значение (текст, фото или видео) или нажмите «Назад»:")
+        info_parts.append(f"💡 <b>Переменные:</b> <i>{placeholder_hint}</i>")
+
+    example_text = _render_notification_preview_example(key, saved_text or default_text)
+    if example_text:
+        info_parts.append(
+            f"\n👁 <b>Пример того, как увидит пользователь:</b>\n"
+            f"{truncate_html_preview(example_text, max_length=600)}"
+        )
+        auto_note = NOTIFICATION_AUTO_BUTTON_NOTES.get(key)
+        if auto_note:
+            info_parts.append(f"<i>{auto_note}</i>")
+
+    info_parts.append(
+        "\nОтправьте новый текст (или фото/видео с подписью), чтобы сохранить изменения, "
+        "или нажмите «❌ Отмена», чтобы вернуться без сохранения."
+    )
     text = "\n".join(info_parts)
 
     back_callback = _content_editor_return_callback(
@@ -6054,7 +6193,7 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
     if has_media:
         media_callback = f"confirm_del_cont_media_{category}:{key}"
         back_kb.button(text="🗑 Удалить медиа", callback_data=media_callback)
-    back_kb.button(text="⬅️ Назад", callback_data=back_callback)
+    back_kb.button(text="❌ Отмена", callback_data=back_callback)
     back_kb.adjust(1)
 
     if content_obj and content_obj.media:
@@ -6157,6 +6296,8 @@ async def confirm_del_cont_media(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.edit_content, ~F.text.startswith('/'))
 async def save_content(message: Message, state: FSMContext, bot: Bot):
+    if await state.get_state() != AdminStates.edit_content.state:
+        return
     await clean_chat_after_input(message, state)
     if not await is_admin_actor(message.from_user.id):
         await message.answer("⛔️ Доступ запрещён.")
@@ -6164,7 +6305,10 @@ async def save_content(message: Message, state: FSMContext, bot: Bot):
         return
 
     data = await state.get_data()
-    key = data['key']
+    key = data.get('key')
+    if not key:
+        await state.clear()
+        return
     category = data.get('category', 'main')
     return_callback = data.get('return_callback')
 
@@ -6678,9 +6822,9 @@ async def toggle_kb(callback: CallbackQuery):
 
 @router.callback_query(F.data == "admin_mailing")
 async def mailing_start(callback: CallbackQuery, state: FSMContext):
-    if not await is_admin_actor(callback.from_user.id):
-        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+    if not await require_permission(callback, AdminPermission.MAILING, state=state):
         return
+    await state.clear()
     await state.set_state(AdminStates.mailing_content)
     # Сбрасываем данные рассылки при новом старте
     await state.update_data(mail_text="", mail_media_id=None, mail_media_type=None, mail_btn_text=None,
@@ -6694,6 +6838,7 @@ async def mailing_start(callback: CallbackQuery, state: FSMContext):
         await callback.message.delete()
     except:
         pass
+    await callback.answer()
 
 
 @router.message(AdminStates.mailing_content, ~F.text.startswith('/'))
@@ -8302,22 +8447,25 @@ async def show_books(callback: CallbackQuery, bot: Bot):
 # --- ADMIN: Habit Settings ---
 
 @router.callback_query(F.data == "admin_habit_settings")
-async def admin_habit_settings(event, state: FSMContext | None = None):
+async def admin_habit_settings(event, state: FSMContext | None = None, answer_callback: bool = True):
     await _clear_admin_navigation_state(state)
     await send_smart_content(
         event,
         "🧘 <b>Настройки раздела «Привычки»</b>\n\n"
-        "Выберите режим для пользователей, шаблоны и правила наград.\n"
+        "Выберите режим для пользователей, шаблоны, правила наград или текст ежедневного напоминания.\n"
         "Текущие значения показываются внутри каждого раздела.",
         None,
-                             await kb.admin_habit_keyboard())
+        await kb.admin_habit_keyboard(),
+    )
+    if answer_callback and isinstance(event, CallbackQuery):
+        await event.answer()
 
 
 @router.callback_query(F.data == "admin_toggle_habits_paid")
 async def admin_toggle_habits_paid(callback: CallbackQuery, state: FSMContext | None = None):
     await _clear_admin_navigation_state(state)
     await callback.answer("Раздел «Привычки» всегда бесплатный для всех пользователей.", show_alert=True)
-    await admin_habit_settings(callback, state=state)
+    await admin_habit_settings(callback, state=state, answer_callback=False)
 
 
 @router.callback_query(F.data == "admin_habit_modes")
@@ -8501,6 +8649,10 @@ async def admin_habit_game(event, state: FSMContext | None = None):
     await _clear_admin_navigation_state(state)
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
+        if not conf:
+            conf = HabitConfig(id=1)
+            session.add(conf)
+            await session.commit()
 
     final_msg = conf.final_message or ""
     broken_msg = conf.broken_streak_message or DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
@@ -8523,6 +8675,8 @@ async def admin_habit_game(event, state: FSMContext | None = None):
     builder.adjust(1)
 
     await send_smart_content(event, text, None, builder.as_markup())
+    if isinstance(event, CallbackQuery):
+        await event.answer()
 
 
 # Хендлеры настроек геймификации
@@ -8579,33 +8733,90 @@ async def set_game_rewards_save(message: Message, state: FSMContext, bot: Bot):
     await admin_habit_game(message)
 
 
+def _cancel_keyboard(callback_data: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=callback_data)]]
+    )
+
+
+def _habit_game_return_callback(callback_data: str | None) -> str:
+    if isinstance(callback_data, str) and ":" in callback_data:
+        target = callback_data.split(":", 1)[1]
+        if target in {"admin_habit_reminders", "admin_habit_game"}:
+            return target
+    return "admin_habit_game"
+
+
+async def _return_after_habit_game_edit(
+    message: Message,
+    return_callback: str | None,
+    state: FSMContext | None = None,
+) -> None:
+    if return_callback == "admin_habit_reminders":
+        role = await get_admin_role(getattr(message.from_user, "id", None))
+        if role_has_permission(role, AdminPermission.SYSTEM):
+            await admin_habit_reminders(message, state=state)
+            return
+    await admin_habit_game(message, state=state)
+
+
 @router.callback_query(F.data == "set_game_window")
+@router.callback_query(F.data.startswith("set_game_window:"))
 async def set_game_window_start(callback: CallbackQuery, state: FSMContext):
+    return_callback = _habit_game_return_callback(getattr(callback, "data", None))
+    required_perm = (
+        AdminPermission.SYSTEM
+        if return_callback == "admin_habit_reminders"
+        else AdminPermission.CONTENT
+    )
+    if not await require_permission(callback, required_perm, state=state):
+        return
     await state.clear()
     await state.set_state(AdminStates.set_game_window)
-    await callback.message.answer(
-        "Введите время на выполнение после напоминания в минутах.\n"
-        "Пример: 60. Допустимо целое число от 1 и выше.",
-        reply_markup=kb.back_to_previous_menu("admin_habit_game"),
+    async with async_session_maker() as session:
+        conf = await session.get(HabitConfig, 1)
+        current_minutes = conf.time_window_minutes if conf else 60
+    msg = await callback.message.answer(
+        "⏳ <b>Окно выполнения привычки</b>\n\n"
+        f"Текущее значение: <b>{current_minutes} мин.</b>\n\n"
+        "Столько минут после напоминания у пользователя есть, чтобы отметить привычку выполненной. "
+        "Если не успеть — серия прервётся и начнётся заново.\n\n"
+        "Введите целое число минут (например, <code>60</code>) или нажмите «❌ Отмена», чтобы вернуться без изменений:",
+        reply_markup=_cancel_keyboard(return_callback),
+        parse_mode="HTML",
+    )
+    await state.update_data(
+        game_return_callback=return_callback,
+        last_msg_id=getattr(msg, "message_id", None),
     )
     await callback.answer()
 
 
 @router.message(AdminStates.set_game_window, ~F.text.startswith('/'))
 async def set_game_window_save(message: Message, state: FSMContext, bot: Bot):
+    if await state.get_state() != AdminStates.set_game_window.state:
+        return
+    data = await state.get_data()
+    return_callback = data.get("game_return_callback") or "admin_habit_game"
     await clean_chat_after_input(message, state)
     try:
-        val = int(message.text)
+        val = int((message.text or "").strip())
         if val < 1:
             raise ValueError
         async with async_session_maker() as session:
             conf = await session.get(HabitConfig, 1)
+            if not conf:
+                conf = HabitConfig(id=1)
+                session.add(conf)
             conf.time_window_minutes = val
             await session.commit()
         await state.clear()
-        await admin_habit_game(message)
-    except:
-        await message.answer("Нужно число.")
+        await _return_after_habit_game_edit(message, return_callback)
+    except ValueError:
+        await message.answer(
+            "Нужно ввести целое число от 1 и выше (например, 60):",
+            reply_markup=_cancel_keyboard(return_callback),
+        )
 
 
 @router.callback_query(F.data == "set_game_msg")
@@ -8615,12 +8826,15 @@ async def set_game_msg_start(callback: CallbackQuery, state: FSMContext):
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
         current_text = (conf.final_message or "") if conf else ""
-    prompt = "Введите текст поздравления при завершении цикла."
+    prompt = (
+        f"{ADMIN_TEXT_FORMATTING_HINT}\n\n"
+        "Отправьте новый текст поздравления при завершении цикла или нажмите «❌ Отмена»:"
+    )
     if current_text:
-        prompt = f"<b>Текущий текст победы:</b>\n{truncate_html_preview(current_text, max_length=1200)}\n\n{prompt}"
+        prompt = f"<b>Текущий текст победы:</b>\n{truncate_html_preview(current_text, max_length=900)}\n\n{prompt}"
     await callback.message.answer(
         prompt,
-        reply_markup=kb.back_to_previous_menu("admin_habit_game"),
+        reply_markup=_cancel_keyboard("admin_habit_game"),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -8628,9 +8842,14 @@ async def set_game_msg_start(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.set_game_msg, ~F.text.startswith('/'))
 async def set_game_msg_save(message: Message, state: FSMContext, bot: Bot):
+    if await state.get_state() != AdminStates.set_game_msg.state:
+        return
     await clean_chat_after_input(message, state)
     if not (message.html_text or message.text or "").strip():
-        await message.answer("Текст не может быть пустым. Попробуйте ещё раз:")
+        await message.answer(
+            "Текст не может быть пустым. Попробуйте ещё раз:",
+            reply_markup=_cancel_keyboard("admin_habit_game"),
+        )
         return
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
@@ -8641,36 +8860,70 @@ async def set_game_msg_save(message: Message, state: FSMContext, bot: Bot):
 
 
 @router.callback_query(F.data == "set_game_broken_msg")
+@router.callback_query(F.data.startswith("set_game_broken_msg:"))
 async def set_game_broken_msg_start(callback: CallbackQuery, state: FSMContext):
+    return_callback = _habit_game_return_callback(getattr(callback, "data", None))
+    required_perm = (
+        AdminPermission.SYSTEM
+        if return_callback == "admin_habit_reminders"
+        else AdminPermission.CONTENT
+    )
+    if not await require_permission(callback, required_perm, state=state):
+        return
     await state.clear()
     await state.set_state(AdminStates.set_game_broken_msg)
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
-        current_text = (conf.broken_streak_message if conf and conf.broken_streak_message else DEFAULT_HABIT_BROKEN_STREAK_MESSAGE)
-    await callback.message.answer(
-        f"<b>Текущий текст прерванной серии:</b>\n"
-        f"{truncate_html_preview(current_text, max_length=1200)}\n\n"
-        f"Введите новый текст сообщения при прерванной серии.\n"
-        f"💡 <i>Используйте <code>{{reward}}</code> для подстановки первой награды нового цикла "
-        f"(если не указать — награда добавится в конце автоматически).</i>",
-        reply_markup=kb.back_to_previous_menu("admin_habit_game"),
+        current_text = (
+            conf.broken_streak_message
+            if conf and conf.broken_streak_message
+            else DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
+        )
+        rewards = [item.strip() for item in (conf.reward_sequence or "М").split(",") if item.strip()] if conf else ["М"]
+        sample_reward = rewards[0] if rewards else "М"
+    example_text = build_habit_broken_streak_text(sample_reward, current_text)
+    msg = await callback.message.answer(
+        "💔 <b>Редактирование: Сообщение при прерванной серии</b>\n"
+        "<i>Отправляется, если пользователь пропустил день или не успел отметить привычку в окно выполнения.</i>\n\n"
+        f"<b>Текущий текст:</b>\n{truncate_html_preview(current_text, max_length=900)}\n\n"
+        f"{ADMIN_TEXT_FORMATTING_HINT}\n"
+        "💡 <b>Переменная:</b> <i>используйте <code>{reward}</code> для подстановки первой награды нового цикла "
+        "(если не указать — награда добавится в конце автоматически).</i>\n\n"
+        f"👁 <b>Пример того, как увидит пользователь:</b>\n"
+        f"{truncate_html_preview(example_text, max_length=600)}\n\n"
+        "Отправьте новый текст, чтобы сохранить изменения, или нажмите «❌ Отмена», чтобы вернуться без сохранения:",
+        reply_markup=_cancel_keyboard(return_callback),
         parse_mode="HTML",
+    )
+    await state.update_data(
+        game_return_callback=return_callback,
+        last_msg_id=getattr(msg, "message_id", None),
     )
     await callback.answer()
 
 
 @router.message(AdminStates.set_game_broken_msg, ~F.text.startswith('/'))
 async def set_game_broken_msg_save(message: Message, state: FSMContext, bot: Bot):
+    if await state.get_state() != AdminStates.set_game_broken_msg.state:
+        return
+    data = await state.get_data()
+    return_callback = data.get("game_return_callback") or "admin_habit_game"
     await clean_chat_after_input(message, state)
     if not (message.html_text or message.text or "").strip():
-        await message.answer("Текст не может быть пустым. Попробуйте ещё раз:")
+        await message.answer(
+            "Текст не может быть пустым. Попробуйте ещё раз:",
+            reply_markup=_cancel_keyboard(return_callback),
+        )
         return
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
+        if not conf:
+            conf = HabitConfig(id=1)
+            session.add(conf)
         conf.broken_streak_message = message.html_text or message.text
         await session.commit()
     await state.clear()
-    await admin_habit_game(message)
+    await _return_after_habit_game_edit(message, return_callback)
 
 
 @router.callback_query(F.data == "admin_section_payments")
@@ -10123,8 +10376,8 @@ async def admin_subscriptions_menu(callback: CallbackQuery, state: FSMContext | 
 
 
 @router.callback_query(F.data == "admin_prodamus_settings")
-async def admin_prodamus_settings(callback: CallbackQuery, state: FSMContext | None = None):
-    if not await require_permission(callback, AdminPermission.PAYMENTS, state=state):
+async def admin_prodamus_settings(event: CallbackQuery | Message, state: FSMContext | None = None):
+    if not await require_permission(event, AdminPermission.PAYMENTS, state=state):
         return
     return_callback = _ADMIN_PAYMENT_MAIN_CALLBACK
     await _clear_admin_navigation_state(state)
@@ -10135,44 +10388,84 @@ async def admin_prodamus_settings(callback: CallbackQuery, state: FSMContext | N
     async with async_session_maker() as session:
         config = await _ensure_subscription_config(session)
         await session.commit()
-    await callback.message.edit_text(
+    text = (
         "⚙️ <b>Настройки оплаты</b>\n\n"
-        "Технические параметры оплаты, провайдеры, стоимость сообщений и уведомления.",
-        reply_markup=kb.admin_prodamus_settings_keyboard(config, return_callback),
-        parse_mode="HTML",
+        "Технические параметры оплаты, провайдеры, стоимость сообщений и уведомления."
     )
-    await callback.answer()
+    markup = kb.admin_prodamus_settings_keyboard(config, return_callback)
+    if isinstance(event, CallbackQuery) or hasattr(event, "data"):
+        await event.message.edit_text(
+            text,
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
+        await event.answer()
+    else:
+        await send_smart_content(event, text, None, markup)
 
 
-@router.callback_query(F.data.in_({"admin_sub_notifs", "admin_sub_notifs_rem"}))
-async def admin_sub_notifs(event, state: FSMContext | None = None, from_reminders: bool | None = None):
-    is_from_reminders = (
-        from_reminders
-        if from_reminders is not None
-        else (getattr(event, "data", "") == "admin_sub_notifs_rem")
-    )
-    required_perm = AdminPermission.SYSTEM if is_from_reminders else AdminPermission.PAYMENTS
+def _resolve_sub_notifs_source(
+    event,
+    from_reminders: bool | None = None,
+    source: str | None = None,
+) -> str:
+    if source in {"payments", "automation", "legacy_reminders"}:
+        return source
+    if from_reminders is not None:
+        return "automation" if from_reminders else "payments"
+    data = getattr(event, "data", "") or ""
+    if data == "admin_sub_notifs_auto":
+        return "automation"
+    if data == "admin_sub_notifs_rem":
+        return "legacy_reminders"
+    return "payments"
+
+
+@router.callback_query(F.data.in_({"admin_sub_notifs", "admin_sub_notifs_auto", "admin_sub_notifs_rem"}))
+async def admin_sub_notifs(
+    event,
+    state: FSMContext | None = None,
+    from_reminders: bool | None = None,
+    source: str | None = None,
+    answer_callback: bool = True,
+):
+    resolved_source = _resolve_sub_notifs_source(event, from_reminders=from_reminders, source=source)
+    source_meta = {
+        "payments": (AdminPermission.PAYMENTS, "admin_sub_notifs", "admin_prodamus_settings"),
+        "automation": (AdminPermission.SYSTEM, "admin_sub_notifs_auto", "admin_section_automation"),
+        "legacy_reminders": (AdminPermission.SYSTEM, "admin_sub_notifs_rem", "admin_section_automation"),
+    }
+    required_perm, self_callback, back_callback = source_meta[resolved_source]
     if not await require_permission(event, required_perm, state=state):
         return
     await _clear_admin_navigation_state(state)
 
-    self_callback = "admin_sub_notifs_rem" if is_from_reminders else "admin_sub_notifs"
-    back_callback = "admin_reminders_settings" if is_from_reminders else "admin_prodamus_settings"
-    if state is not None:
-        await state.update_data(return_callback=self_callback)
+    async with async_session_maker() as session:
+        config = await _ensure_subscription_config(session)
+        await session.commit()
+        notif_enabled = bool(config.notifications_enabled)
 
+    notif_status = "✅ Включены" if notif_enabled else "❌ Выключены"
     builder = InlineKeyboardBuilder()
     for key, label in SUBSCRIPTION_NOTIFICATION_ITEMS:
         builder.button(text=label, callback_data=f"edit_cont_sub:{key}:{self_callback}")
+    builder.button(
+        text=f"📣 Оповещения админам о покупках: {notif_status}",
+        callback_data=f"admin_toggle_sub_notifs__{self_callback}",
+    )
     builder.button(text="⬅️ Назад", callback_data=back_callback)
     builder.adjust(1)
 
     text = (
-        "🔔 <b>Тексты уведомлений о подписке и оплате</b>\n\n"
-        "Выберите уведомление, чтобы посмотреть текущий текст и изменить его.\n"
-        "Изменения применяются сразу без перезапуска бота."
+        "💳 <b>Уведомления о подписке и оплате</b>\n\n"
+        "Автоматические сообщения пользователям о пробном периоде, автопродлении, окончании подписки и низком балансе.\n"
+        f"• <b>Оповещения админам о покупках:</b> {notif_status}\n\n"
+        "Выберите шаблон, чтобы увидеть текущий текст, переменные, пример сообщения и изменить его. "
+        "Изменения применяются сразу и синхронизируются со всеми разделами админки."
     )
     await send_smart_content(event, text, None, builder.as_markup())
+    if answer_callback and isinstance(event, CallbackQuery):
+        await event.answer()
 
 
 @router.callback_query(F.data.startswith("admin_prodamus_keys"))
@@ -10212,6 +10505,26 @@ async def admin_prodamus_keys(callback: CallbackQuery, state: FSMContext | None 
 
 @router.callback_query(F.data.startswith("admin_toggle_sub_notifs"))
 async def admin_toggle_sub_notifs(callback: CallbackQuery, state: FSMContext | None = None):
+    raw_source = callback.data.split("__", 1)[1] if "__" in (callback.data or "") else ""
+    if raw_source in {"admin_sub_notifs", "admin_sub_notifs_auto", "admin_sub_notifs_rem"}:
+        source_map = {
+            "admin_sub_notifs": ("payments", AdminPermission.PAYMENTS),
+            "admin_sub_notifs_auto": ("automation", AdminPermission.SYSTEM),
+            "admin_sub_notifs_rem": ("legacy_reminders", AdminPermission.SYSTEM),
+        }
+        source, required_perm = source_map[raw_source]
+        if not await require_permission(callback, required_perm, state=state):
+            return
+        await _clear_admin_navigation_state(state)
+        async with async_session_maker() as session:
+            config = await _ensure_subscription_config(session)
+            config.notifications_enabled = not config.notifications_enabled
+            new_state = config.notifications_enabled
+            await session.commit()
+        await callback.answer("✅ Оповещения включены" if new_state else "❌ Оповещения выключены")
+        await admin_sub_notifs(callback, state=state, source=source, answer_callback=False)
+        return
+
     current_screen = _admin_payment_action_source(callback.data, _ADMIN_PAYMENT_SETTINGS_CALLBACK)
     parent_callback = _admin_payment_settings_parent(current_screen)
     await _clear_admin_navigation_state(state)
@@ -12803,165 +13116,313 @@ async def admin_history_download(callback: CallbackQuery, state: FSMContext | No
 # ───── Настройки напоминаний неактивным ─────
 
 @router.callback_query(F.data == "admin_reminders_settings")
-async def admin_reminders_settings(event, state: FSMContext | None = None):
-    if not await is_admin_actor(event.from_user.id):
-        await event.answer("Недостаточно прав", show_alert=True)
+async def admin_reminders_settings(
+    event,
+    state: FSMContext | None = None,
+    answer_callback: bool = True,
+):
+    if not await require_permission(event, AdminPermission.SYSTEM, state=state):
         return
     await _clear_admin_navigation_state(state)
-    if state is not None:
-        await state.update_data(return_callback="admin_reminders_settings")
 
     async with async_session_maker() as session:
         conf = await session.get(BotConfig, 1)
+        if not conf:
+            conf = BotConfig(id=1)
+            session.add(conf)
+            await session.commit()
+        first_item = await session.get(Content, "main_reminder_first")
+        common_item = await session.get(Content, "main_reminder_common")
 
+    first_text = (
+        (first_item.text_content or "").strip()
+        if first_item and first_item.text_content
+        else DEFAULT_MAIN_REMINDER_FIRST_TEXT
+    )
+    common_text = (
+        (common_item.text_content or "").strip()
+        if common_item and common_item.text_content
+        else DEFAULT_MAIN_REMINDER_COMMON_TEXT
+    )
     enabled_text = "✅ Включены" if conf.main_reminders_enabled else "❌ Выключены"
     text = (
-        f"🔔 <b>Напоминания неактивным пользователям</b>\n\n"
-        f"Статус: <b>{enabled_text}</b>\n"
-        f"⏱ Первое напоминание через: <b>{conf.main_first_reminder_hours} ч.</b>\n"
-        f"⏱ Следующие напоминания через: <b>{conf.main_next_reminder_hours} ч.</b>\n\n"
-        f"<b>Как это работает:</b>\n"
-        f"Бот отслеживает активность пользователей. Если человек давно не писал и не нажимал кнопки, "
-        f"ему автоматически отправится напоминание с предложением вернуться.\n\n"
-        f"<b>Первое напоминание</b> отправляется через указанное количество часов после последнего действия. "
-        f"Если пользователь не отреагирует, следующие напоминания будут приходить с заданным интервалом.\n\n"
-        f"Если напоминания <b>выключены</b>, бот не будет отправлять ничего неактивным пользователям.\n\n"
-        f"📝 <b>Тексты напоминаний</b> можно изменить здесь или через «Контент» → «Главное меню / Старт»:\n"
-        f"• «Первое напоминание неактивным» отправляется в первый раз\n"
-        f"• «Повторное напоминание неактивным» отправляется далее\n"
-        f"Если тексты не заданы, используется стандартная фраза."
+        "🔔 <b>Напоминания неактивным пользователям</b>\n\n"
+        f"• <b>Статус:</b> {enabled_text}\n"
+        f"• <b>Первое напоминание:</b> через <b>{conf.main_first_reminder_hours} ч.</b> после последнего действия\n"
+        f"• <b>Повторные напоминания:</b> каждые <b>{conf.main_next_reminder_hours} ч.</b>, если человек не ответил\n\n"
+        "<b>Как это работает:</b>\n"
+        "Если пользователь давно не писал и не нажимал кнопки, бот мягко напомнит о себе. "
+        "Если напоминания выключены, неактивным пользователям ничего не отправляется.\n\n"
+        f"<b>Текущий текст первого напоминания:</b>\n{truncate_html_preview(first_text, max_length=280)}\n\n"
+        f"<b>Текущий текст повторного напоминания:</b>\n{truncate_html_preview(common_text, max_length=280)}\n\n"
+        "<i>Тексты можно редактировать здесь или в разделе «Контент» → «Главное меню / Старт».</i>"
     )
 
     builder = InlineKeyboardBuilder()
-    toggle_text = "❌ Выключить" if conf.main_reminders_enabled else "✅ Включить"
+    toggle_text = "❌ Выключить напоминания" if conf.main_reminders_enabled else "✅ Включить напоминания"
     builder.button(text=toggle_text, callback_data="admin_toggle_reminders")
-    builder.button(text="⏱ Первое напоминание (часы)", callback_data="admin_set_reminder_first")
-    builder.button(text="⏱ Следующие напоминания (часы)", callback_data="admin_set_reminder_next")
+    builder.button(
+        text=f"⏱ Первое напоминание ({conf.main_first_reminder_hours} ч.)",
+        callback_data="admin_set_reminder_first",
+    )
+    builder.button(
+        text=f"⏱ Повторные напоминания ({conf.main_next_reminder_hours} ч.)",
+        callback_data="admin_set_reminder_next",
+    )
     builder.button(
         text="✏️ Текст первого напоминания",
-        callback_data="edit_cont_main:main_reminder_first",
+        callback_data="edit_cont_main:main_reminder_first:admin_reminders_settings",
     )
     builder.button(
         text="✏️ Текст повторного напоминания",
-        callback_data="edit_cont_main:main_reminder_common",
-    )
-    builder.button(
-        text="✏️ Напоминание о привычке",
-        callback_data="edit_cont_habits:habit_reminder_text",
-    )
-    builder.button(
-        text="✏️ Напоминание о дневнике",
-        callback_data="edit_cont_journal:journal_reminder_text",
-    )
-    builder.button(
-        text="🔔 Уведомления о подписке и оплате",
-        callback_data="admin_sub_notifs_rem",
+        callback_data="edit_cont_main:main_reminder_common:admin_reminders_settings",
     )
     builder.button(text="⬅️ Назад", callback_data="admin_section_automation")
     builder.adjust(1)
 
     await send_smart_content(event, text, None, builder.as_markup())
+    if answer_callback and isinstance(event, CallbackQuery):
+        await event.answer()
 
 
 @router.callback_query(F.data == "admin_toggle_reminders")
 async def admin_toggle_reminders(callback: CallbackQuery, state: FSMContext | None = None):
-    if not await is_admin_actor(callback.from_user.id):
-        await callback.answer("Недостаточно прав", show_alert=True)
+    if not await require_permission(callback, AdminPermission.SYSTEM, state=state):
         return
     await _clear_admin_navigation_state(state)
     async with async_session_maker() as session:
         conf = await session.get(BotConfig, 1)
+        if not conf:
+            conf = BotConfig(id=1)
+            session.add(conf)
         conf.main_reminders_enabled = not conf.main_reminders_enabled
         new_state = conf.main_reminders_enabled
         await session.commit()
     await callback.answer("✅ Включены" if new_state else "❌ Выключены")
-    await admin_reminders_settings(callback, state=state)
+    await admin_reminders_settings(callback, state=state, answer_callback=False)
 
 
 @router.callback_query(F.data == "admin_set_reminder_first")
 async def admin_set_reminder_first(callback: CallbackQuery, state: FSMContext):
-    if not await is_admin_actor(callback.from_user.id):
-        await callback.answer("Недостаточно прав", show_alert=True)
+    if not await require_permission(callback, AdminPermission.SYSTEM, state=state):
         return
     await state.clear()
     await state.set_state(AdminStates.set_reminder_first_hours)
+    async with async_session_maker() as session:
+        conf = await session.get(BotConfig, 1)
+        current_hours = conf.main_first_reminder_hours if conf else 24
     await callback.answer()
 
-    builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Отмена", callback_data="admin_reminders_settings")
-    await callback.message.answer(
-        "⏱ <b>Первое напоминание</b>\n\n"
-        "Через сколько часов после последнего действия пользователя отправить первое напоминание?\n\n"
-        "Введите целое число (например, 24 означает что напоминание придёт через сутки неактивности):",
-        reply_markup=builder.as_markup(),
-        parse_mode='HTML'
+    msg = await callback.message.answer(
+        "⏱ <b>Первое напоминание неактивным</b>\n\n"
+        f"Текущее значение: <b>{current_hours} ч.</b>\n\n"
+        "Через сколько часов после последнего действия пользователя отправить первое напоминание?\n"
+        "Введите целое число (например, <code>24</code> — через сутки неактивности) или нажмите «❌ Отмена»:",
+        reply_markup=_cancel_keyboard("admin_reminders_settings"),
+        parse_mode='HTML',
     )
+    await state.update_data(last_msg_id=getattr(msg, "message_id", None))
 
 
 @router.message(AdminStates.set_reminder_first_hours, ~F.text.startswith("/"))
 async def save_reminder_first_hours(message: Message, state: FSMContext, bot: Bot):
     if await state.get_state() != AdminStates.set_reminder_first_hours.state:
         return
-    if not await is_admin_actor(message.from_user.id):
-        await state.clear()
+    if not await require_permission(message, AdminPermission.SYSTEM, state=state):
         return
     try:
-        hours = int(message.text.strip())
+        hours = int((message.text or "").strip())
         if hours < 1:
-            await message.answer("Минимум 1 час. Попробуйте ещё раз:")
+            await message.answer(
+                "Минимум 1 час. Введите целое число от 1 или нажмите «❌ Отмена»:",
+                reply_markup=_cancel_keyboard("admin_reminders_settings"),
+            )
             return
         async with async_session_maker() as session:
             conf = await session.get(BotConfig, 1)
+            if not conf:
+                conf = BotConfig(id=1)
+                session.add(conf)
             conf.main_first_reminder_hours = hours
             await session.commit()
         await state.clear()
         asyncio.create_task(send_temp_notification(bot, message.chat.id, f"✅ Первое напоминание: через {hours} ч. неактивности"))
         await admin_reminders_settings(message)
     except ValueError:
-        await message.answer("Нужно целое число. Попробуйте ещё раз:")
+        await message.answer(
+            "Нужно целое число (например, 24). Попробуйте ещё раз или нажмите «❌ Отмена»:",
+            reply_markup=_cancel_keyboard("admin_reminders_settings"),
+        )
 
 
 @router.callback_query(F.data == "admin_set_reminder_next")
 async def admin_set_reminder_next(callback: CallbackQuery, state: FSMContext):
-    if not await is_admin_actor(callback.from_user.id):
-        await callback.answer("Недостаточно прав", show_alert=True)
+    if not await require_permission(callback, AdminPermission.SYSTEM, state=state):
         return
     await state.clear()
     await state.set_state(AdminStates.set_reminder_next_hours)
+    async with async_session_maker() as session:
+        conf = await session.get(BotConfig, 1)
+        current_hours = conf.main_next_reminder_hours if conf else 48
     await callback.answer()
 
-    builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Отмена", callback_data="admin_reminders_settings")
-    await callback.message.answer(
-        "⏱ <b>Повторные напоминания</b>\n\n"
-        "С каким интервалом (в часах) отправлять последующие напоминания, если пользователь так и не вернулся?\n\n"
-        "Введите целое число (например, 48 означает напоминание раз в двое суток):",
-        reply_markup=builder.as_markup(),
-        parse_mode='HTML'
+    msg = await callback.message.answer(
+        "⏱ <b>Повторные напоминания неактивным</b>\n\n"
+        f"Текущее значение: <b>{current_hours} ч.</b>\n\n"
+        "С каким интервалом (в часах) отправлять последующие напоминания, если пользователь так и не вернулся?\n"
+        "Введите целое число (например, <code>48</code> — раз в двое суток) или нажмите «❌ Отмена»:",
+        reply_markup=_cancel_keyboard("admin_reminders_settings"),
+        parse_mode='HTML',
     )
+    await state.update_data(last_msg_id=getattr(msg, "message_id", None))
 
 
 @router.message(AdminStates.set_reminder_next_hours, ~F.text.startswith("/"))
 async def save_reminder_next_hours(message: Message, state: FSMContext, bot: Bot):
     if await state.get_state() != AdminStates.set_reminder_next_hours.state:
         return
-    if not await is_admin_actor(message.from_user.id):
-        await state.clear()
+    if not await require_permission(message, AdminPermission.SYSTEM, state=state):
         return
     try:
-        hours = int(message.text.strip())
+        hours = int((message.text or "").strip())
         if hours < 1:
-            await message.answer("Минимум 1 час. Попробуйте ещё раз:")
+            await message.answer(
+                "Минимум 1 час. Введите целое число от 1 или нажмите «❌ Отмена»:",
+                reply_markup=_cancel_keyboard("admin_reminders_settings"),
+            )
             return
         async with async_session_maker() as session:
             conf = await session.get(BotConfig, 1)
+            if not conf:
+                conf = BotConfig(id=1)
+                session.add(conf)
             conf.main_next_reminder_hours = hours
             await session.commit()
         await state.clear()
         asyncio.create_task(send_temp_notification(bot, message.chat.id, f"✅ Повторные напоминания: каждые {hours} ч."))
         await admin_reminders_settings(message)
     except ValueError:
-        await message.answer("Нужно целое число. Попробуйте ещё раз:")
+        await message.answer(
+            "Нужно целое число (например, 48). Попробуйте ещё раз или нажмите «❌ Отмена»:",
+            reply_markup=_cancel_keyboard("admin_reminders_settings"),
+        )
+
+
+# ───── Настройки напоминаний о привычках (из Автоматизаций) ─────
+
+@router.callback_query(F.data == "admin_habit_reminders")
+async def admin_habit_reminders(
+    event,
+    state: FSMContext | None = None,
+    answer_callback: bool = True,
+):
+    if not await require_permission(event, AdminPermission.SYSTEM, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+
+    async with async_session_maker() as session:
+        conf = await session.get(HabitConfig, 1)
+        if not conf:
+            conf = HabitConfig(id=1)
+            session.add(conf)
+            await session.commit()
+        reminder_item = await session.get(Content, "habit_reminder_text")
+        active_habits_count = (
+            await session.scalar(
+                select(func.count(Habit.id)).where(Habit.user_id.is_not(None), Habit.is_active == True)
+            )
+        ) or 0
+
+    reminder_text = (
+        (reminder_item.text_content or "").strip()
+        if reminder_item and reminder_item.text_content
+        else DEFAULT_HABIT_REMINDER_TEXT
+    )
+    broken_text = (
+        (conf.broken_streak_message or "").strip()
+        if conf and conf.broken_streak_message
+        else DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
+    )
+
+    text = (
+        "🧘 <b>Напоминания о привычках</b>\n\n"
+        "Каждый день в выбранное пользователем время (с учётом его часового пояса) "
+        "бот напоминает отметить привычку.\n\n"
+        f"• <b>Окно выполнения:</b> {conf.time_window_minutes} мин. после напоминания\n"
+        f"• <b>Активных привычек у пользователей:</b> {active_habits_count}\n\n"
+        f"<b>Текущий текст напоминания:</b>\n{truncate_html_preview(reminder_text, max_length=420)}\n\n"
+        f"<b>Текст при прерванной серии:</b>\n{truncate_html_preview(broken_text, max_length=420)}\n\n"
+        "<i>Изменения применяются сразу и синхронизируются с разделом «Контент и программы» → «Привычки».</i>"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✏️ Текст напоминания о привычке",
+        callback_data="edit_cont_habits:habit_reminder_text:admin_habit_reminders",
+    )
+    builder.button(
+        text=f"⏳ Окно выполнения ({conf.time_window_minutes} мин.)",
+        callback_data="set_game_window:admin_habit_reminders",
+    )
+    builder.button(
+        text="💔 Текст при прерванной серии",
+        callback_data="set_game_broken_msg:admin_habit_reminders",
+    )
+    builder.button(text="⬅️ Назад", callback_data="admin_section_automation")
+    builder.adjust(1)
+
+    await send_smart_content(event, text, None, builder.as_markup())
+    if answer_callback and isinstance(event, CallbackQuery):
+        await event.answer()
+
+
+# ───── Настройки напоминаний о дневнике (из Автоматизаций) ─────
+
+@router.callback_query(F.data == "admin_journal_reminders")
+async def admin_journal_reminders(
+    event,
+    state: FSMContext | None = None,
+    answer_callback: bool = True,
+):
+    if not await require_permission(event, AdminPermission.SYSTEM, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+
+    async with async_session_maker() as session:
+        reminder_item = await session.get(Content, "journal_reminder_text")
+        enabled_users_count = (
+            await session.scalar(
+                select(func.count(JournalSettings.user_id)).where(JournalSettings.reminders_enabled == True)
+            )
+        ) or 0
+
+    reminder_text = (
+        (reminder_item.text_content or "").strip()
+        if reminder_item and reminder_item.text_content
+        else DEFAULT_JOURNAL_REMINDER_TEXT
+    )
+
+    text = (
+        "📔 <b>Напоминания о дневнике</b>\n\n"
+        "Вечером в выбранное пользователем время бот напоминает пройти Дневник саморефлексии, "
+        "если запись за сегодня ещё не завершена.\n"
+        "К сообщению автоматически добавляются кнопки «▶️ Начать рефлексию» и «⏰ Напомнить позже».\n\n"
+        f"• <b>Пользователей с включённым напоминанием:</b> {enabled_users_count}\n\n"
+        f"<b>Текущий текст напоминания:</b>\n{truncate_html_preview(reminder_text, max_length=650)}\n\n"
+        "<i>Изменения применяются сразу и синхронизируются с разделом «Контент и программы» → «Дневник».</i>"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✏️ Изменить текст напоминания",
+        callback_data="edit_cont_journal:journal_reminder_text:admin_journal_reminders",
+    )
+    builder.button(text="⬅️ Назад", callback_data="admin_section_automation")
+    builder.adjust(1)
+
+    await send_smart_content(event, text, None, builder.as_markup())
+    if answer_callback and isinstance(event, CallbackQuery):
+        await event.answer()
 
 
 # ───── Настройки Webhook лендинга ─────
