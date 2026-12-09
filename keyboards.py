@@ -1105,7 +1105,7 @@ def admin_prodamus_settings_keyboard(config, back_callback: str = "admin_payment
     builder.button(text="🌐 Приём оплат с лендинга", callback_data="admin_webhook_settings__admin_prodamus_settings")
     builder.button(text="📝 Текст «О подписке»", callback_data="edit_cont_pay:subscription_info__admin_prodamus_settings")
     builder.button(text="🔔 Уведомления о подписке и оплате", callback_data="admin_sub_notifs")
-    builder.button(text=f"Уведомления о покупках: {notif_status}", callback_data="admin_toggle_sub_notifs__admin_prodamus_settings")
+    builder.button(text=f"Оповещения админам (оплаты и истечения): {notif_status}", callback_data="admin_toggle_sub_notifs__admin_prodamus_settings")
     builder.button(text=f"Система подписок: {sub_status}", callback_data="admin_toggle_subscriptions__admin_prodamus_settings")
     builder.button(text=f"🎁 Бонус при входе: {bonus_days} дн.", callback_data="admin_set_welcome_bonus__admin_prodamus_settings")
     builder.button(text="⬅️ Назад", callback_data=back_callback)

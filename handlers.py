@@ -5751,18 +5751,80 @@ NOTIFICATION_AUTO_BUTTON_NOTES = {
     "journal_reminder_text": "К сообщению автоматически добавятся кнопки «▶️ Начать рефлексию» и «⏰ Напомнить позже».",
 }
 
+TEXT_ONLY_NOTIFICATION_KEYS = frozenset(NOTIFICATION_DEFAULT_TEXTS.keys())
+PLAIN_TEXT_CONTENT_KEYS = frozenset({"referral_link_text"})
+
 ADMIN_TEXT_FORMATTING_HINT = (
     "🎨 <b>Оформление:</b> используйте обычное форматирование Telegram "
     "(жирный, курсив, подчёркивание, ссылки, списки) — бот сохранит его автоматически."
 )
+ADMIN_TEXT_ONLY_NOTE = (
+    "ℹ️ <i>Это текстовое уведомление — фото, видео и другие вложения к нему не прикрепляются "
+    "и пользователям не отправляются.</i>"
+)
+ADMIN_UNSUPPORTED_ATTACHMENT_ERROR = (
+    "⚠️ <b>Фото, видео и другие вложения здесь не поддерживаются.</b>\n\n"
+    "В этом сообщении бот отправляет пользователям только текст, без медиафайлов. "
+    "Изменения не сохранены.\n\n"
+    "Отправьте сообщение только текстом (без вложений) или нажмите «❌ Отмена»:"
+)
 
 
-def _render_notification_preview_example(key: str, template_text: str | None) -> str | None:
+def _has_unsupported_attachment(message: Message) -> bool:
+    return bool(
+        getattr(message, "photo", None)
+        or getattr(message, "video", None)
+        or getattr(message, "document", None)
+        or getattr(message, "audio", None)
+        or getattr(message, "voice", None)
+        or getattr(message, "video_note", None)
+        or getattr(message, "animation", None)
+        or getattr(message, "sticker", None)
+    )
+
+
+def _render_notification_preview_example(
+    key: str,
+    template_text: str | None,
+    *,
+    low_balance_threshold: float | int | str | None = None,
+) -> str | None:
     if key not in NOTIFICATION_DEFAULT_TEXTS:
         return None
     effective = (template_text or "").strip() or NOTIFICATION_DEFAULT_TEXTS[key]
     if key == "habit_reminder_text":
         return build_habit_reminder_text("Утренняя медитация", effective)
+    if key == "notif_low_balance":
+        threshold_value = low_balance_threshold if low_balance_threshold is not None else 10.0
+        return render_notification_template(
+            effective,
+            NOTIFICATION_DEFAULT_TEXTS[key],
+            threshold=threshold_value,
+        )
+    if key == "notif_sub_expired":
+        if "{plan_name}" in effective:
+            with_plan = render_notification_template(
+                effective,
+                NOTIFICATION_DEFAULT_TEXTS[key],
+                date="25.11.2026 19:00",
+                plan_name="Премиум",
+            )
+            without_plan = render_notification_template(
+                effective,
+                NOTIFICATION_DEFAULT_TEXTS[key],
+                date="25.11.2026 19:00",
+                plan_name="",
+            )
+            return (
+                f"• Если тариф указан:\n{truncate_html_preview(with_plan, max_length=260)}\n\n"
+                f"• Если тариф не передан (часть проверок):\n{truncate_html_preview(without_plan, max_length=260)}"
+            )
+        return render_notification_template(
+            effective,
+            NOTIFICATION_DEFAULT_TEXTS[key],
+            date="25.11.2026 19:00",
+            plan_name="",
+        )
     sample_values = NOTIFICATION_SAMPLE_VALUES.get(key)
     if sample_values:
         return render_notification_template(effective, NOTIFICATION_DEFAULT_TEXTS[key], **sample_values)
@@ -5780,7 +5842,10 @@ SUBSCRIPTION_NOTIFICATION_ITEMS = (
 )
 
 NOTIFICATION_PLACEHOLDER_HINTS = {
-    "habit_reminder_text": "Используйте <code>{habit_name}</code> для автоматической подстановки названия привычки.",
+    "habit_reminder_text": (
+        "Используйте <code>{habit_name}</code> для автоматической подстановки названия привычки "
+        "(если не указать — название добавится в начале сообщения автоматически)."
+    ),
     "notif_trial_expiring": (
         "Доступные переменные: <code>{date}</code> — дата окончания (МСК), "
         "<code>{time_left}</code> — сколько осталось (например: «2 дн.», «2 ч.»)."
@@ -5801,11 +5866,12 @@ NOTIFICATION_PLACEHOLDER_HINTS = {
         "<code>{date}</code> — дата окончания (МСК)."
     ),
     "notif_sub_expired": (
-        "Доступные переменные: <code>{plan_name}</code> — название тарифа, "
-        "<code>{date}</code> — дата окончания (необязательно)."
+        "Надёжно работает переменная <code>{date}</code> — дата окончания (МСК). "
+        "Переменная <code>{plan_name}</code> подставляется не во всех проверках окончания доступа "
+        "и может остаться пустой — не опирайтесь на неё как на обязательную."
     ),
     "notif_low_balance": (
-        "Доступная переменная: <code>{threshold}</code> — порог низкого баланса."
+        "Доступная переменная: <code>{threshold}</code> — текущий порог низкого баланса."
     ),
 }
 
@@ -6139,6 +6205,14 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
     async with async_session_maker() as session:
         content_obj = await session.get(Content, key, options=[selectinload(Content.media)])
         has_media = bool(content_obj and content_obj.media)
+        low_balance_threshold = None
+        if key == "notif_low_balance":
+            pay_conf = await session.get(PaymentConfig, 1)
+            if pay_conf is not None and pay_conf.low_balance_threshold is not None:
+                low_balance_threshold = pay_conf.low_balance_threshold
+
+    is_text_only_notification = key in TEXT_ONLY_NOTIFICATION_KEYS
+    supports_formatting = not key.startswith("btn_") and key not in PLAIN_TEXT_CONTENT_KEYS
 
     info_parts = [f"📝 <b>Редактирование: {html.escape(readable_name)}</b>"]
     description = NOTIFICATION_DESCRIPTIONS.get(key)
@@ -6159,30 +6233,48 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
             info_parts.append(f"<b>Текст кнопки:</b> <code>{html.escape(content_obj.button_text)}</code>")
         if content_obj.link_url:
             info_parts.append(f"<b>Ссылка:</b> <code>{html.escape(content_obj.link_url)}</code>")
-        if content_obj.media:
+        if content_obj.media and not is_text_only_notification:
             media_types = ", ".join(m.file_type for m in content_obj.media)
             info_parts.append(f"<b>Текущее медиа:</b> {html.escape(media_types)}")
 
-    info_parts.append(f"\n{ADMIN_TEXT_FORMATTING_HINT}")
+    if supports_formatting:
+        info_parts.append(f"\n{ADMIN_TEXT_FORMATTING_HINT}")
 
     placeholder_hint = NOTIFICATION_PLACEHOLDER_HINTS.get(key)
     if placeholder_hint:
         info_parts.append(f"💡 <b>Переменные:</b> <i>{placeholder_hint}</i>")
 
-    example_text = _render_notification_preview_example(key, saved_text or default_text)
+    example_text = _render_notification_preview_example(
+        key,
+        saved_text or default_text,
+        low_balance_threshold=low_balance_threshold,
+    )
     if example_text:
-        info_parts.append(
-            f"\n👁 <b>Пример того, как увидит пользователь:</b>\n"
-            f"{truncate_html_preview(example_text, max_length=600)}"
-        )
+        if key == "notif_sub_expired" and "{plan_name}" in (saved_text or default_text or ""):
+            info_parts.append(
+                f"\n👁 <b>Пример того, как увидит пользователь:</b>\n{example_text}\n"
+                "<i>⚠️ Проверьте, чтобы вариант без тарифа читался естественно.</i>"
+            )
+        else:
+            info_parts.append(
+                f"\n👁 <b>Пример того, как увидит пользователь:</b>\n"
+                f"{truncate_html_preview(example_text, max_length=600)}"
+            )
         auto_note = NOTIFICATION_AUTO_BUTTON_NOTES.get(key)
         if auto_note:
             info_parts.append(f"<i>{auto_note}</i>")
 
-    info_parts.append(
-        "\nОтправьте новый текст (или фото/видео с подписью), чтобы сохранить изменения, "
-        "или нажмите «❌ Отмена», чтобы вернуться без сохранения."
-    )
+    if is_text_only_notification:
+        info_parts.append(f"\n{ADMIN_TEXT_ONLY_NOTE}")
+        info_parts.append(
+            "Отправьте новый текст, чтобы сохранить изменения, "
+            "или нажмите «❌ Отмена», чтобы вернуться без сохранения."
+        )
+    else:
+        info_parts.append(
+            "\nОтправьте новый текст (или фото/видео с подписью), чтобы сохранить изменения, "
+            "или нажмите «❌ Отмена», чтобы вернуться без сохранения."
+        )
     text = "\n".join(info_parts)
 
     back_callback = _content_editor_return_callback(
@@ -6190,13 +6282,13 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
     )
 
     back_kb = InlineKeyboardBuilder()
-    if has_media:
+    if has_media and not is_text_only_notification:
         media_callback = f"confirm_del_cont_media_{category}:{key}"
         back_kb.button(text="🗑 Удалить медиа", callback_data=media_callback)
     back_kb.button(text="❌ Отмена", callback_data=back_callback)
     back_kb.adjust(1)
 
-    if content_obj and content_obj.media:
+    if content_obj and content_obj.media and not is_text_only_notification:
         m = content_obj.media[0]
         try:
             if m.file_type == "photo":
@@ -6313,6 +6405,25 @@ async def save_content(message: Message, state: FSMContext, bot: Bot):
     category = data.get('category', 'main')
     return_callback = data.get('return_callback')
 
+    if key in TEXT_ONLY_NOTIFICATION_KEYS:
+        cancel_cb = _content_editor_return_callback(data)
+        if _has_unsupported_attachment(message):
+            err_msg = await message.answer(
+                ADMIN_UNSUPPORTED_ATTACHMENT_ERROR,
+                reply_markup=_cancel_keyboard(cancel_cb),
+                parse_mode="HTML",
+            )
+            await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
+            return
+        if not (message.text or "").strip():
+            err_msg = await message.answer(
+                "⚠️ Текст уведомления не может быть пустым. Отправьте обычный текст или нажмите «❌ Отмена»:",
+                reply_markup=_cancel_keyboard(cancel_cb),
+                parse_mode="HTML",
+            )
+            await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
+            return
+
     if message.text != ".":
         # Определяем текст (из сообщения или из подписи к медиа)
         text = message.html_text or message.caption or message.text
@@ -6330,8 +6441,8 @@ async def save_content(message: Message, state: FSMContext, bot: Bot):
                     content.button_text = text
 
             has_media = bool(content.media)
-            # Если прислали медиа — обновляем его
-            if message.photo or message.video:
+            # Если прислали медиа — обновляем его (только для разделов с поддержкой медиа)
+            if (message.photo or message.video) and key not in TEXT_ONLY_NOTIFICATION_KEYS:
                 # Сначала удаляем старое медиа для этого ключа
                 await session.execute(delete(ContentMedia).where(ContentMedia.content_key == key))
 
@@ -8827,17 +8938,33 @@ async def set_game_msg_start(callback: CallbackQuery, state: FSMContext):
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
         current_text = (conf.final_message or "") if conf else ""
-    prompt = (
-        f"{ADMIN_TEXT_FORMATTING_HINT}\n\n"
-        "Отправьте новый текст поздравления при завершении цикла или нажмите «❌ Отмена»:"
-    )
+        rewards = [item.strip() for item in (conf.reward_sequence or "М,О,Л,О,Д,Е,Ц").split(",") if item.strip()] if conf else ["М", "О", "Л", "О", "Д", "Е", "Ц"]
+        max_days = conf.streak_days if conf and conf.streak_days else len(rewards)
+        sample_word = html.escape("".join(rewards[:max_days]))
+    parts = [
+        "🎉 <b>Редактирование: Сообщение победы в цикле привычек</b>",
+        "<i>Отправляется пользователю, когда он завершает полный цикл привычки.</i>",
+    ]
     if current_text:
-        prompt = f"<b>Текущий текст победы:</b>\n{truncate_html_preview(current_text, max_length=900)}\n\n{prompt}"
-    await callback.message.answer(
-        prompt,
+        safe_current = html.escape(current_text[:900])
+        parts.append(f"\n<b>Текущий текст победы:</b>\n{safe_current}")
+        parts.append(
+            "\n👁 <b>Пример того, как увидит пользователь:</b>\n"
+            f"🎉 <b>ПОБЕДА! ЦИКЛ ЗАВЕРШЕН!</b>\n"
+            f"Собрано: <b>{sample_word}</b>\n\n"
+            f"{html.escape(current_text[:500])}"
+        )
+    parts.append(
+        "\nℹ️ <i>Сообщение отправляется обычным текстом без форматирования и вложений "
+        "(жирный/курсив, HTML-теги, фото и видео не применяются).</i>\n"
+        "Отправьте новый текст поздравления или нажмите «❌ Отмена», чтобы вернуться без сохранения:"
+    )
+    msg = await callback.message.answer(
+        "\n".join(parts),
         reply_markup=_cancel_keyboard("admin_habit_game"),
         parse_mode="HTML",
     )
+    await state.update_data(last_msg_id=getattr(msg, "message_id", None))
     await callback.answer()
 
 
@@ -8846,15 +8973,28 @@ async def set_game_msg_save(message: Message, state: FSMContext, bot: Bot):
     if await state.get_state() != AdminStates.set_game_msg.state:
         return
     await clean_chat_after_input(message, state)
-    if not (message.html_text or message.text or "").strip():
-        await message.answer(
-            "Текст не может быть пустым. Попробуйте ещё раз:",
+    if _has_unsupported_attachment(message):
+        err_msg = await message.answer(
+            ADMIN_UNSUPPORTED_ATTACHMENT_ERROR,
+            reply_markup=_cancel_keyboard("admin_habit_game"),
+            parse_mode="HTML",
+        )
+        await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
+        return
+    plain_text = (message.text or "").strip()
+    if not plain_text:
+        err_msg = await message.answer(
+            "Текст не может быть пустым. Отправьте обычный текст или нажмите «❌ Отмена»:",
             reply_markup=_cancel_keyboard("admin_habit_game"),
         )
+        await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
         return
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
-        conf.final_message = message.html_text or message.text
+        if not conf:
+            conf = HabitConfig(id=1)
+            session.add(conf)
+        conf.final_message = plain_text
         await session.commit()
     await state.clear()
     await admin_habit_game(message)
@@ -8892,6 +9032,7 @@ async def set_game_broken_msg_start(callback: CallbackQuery, state: FSMContext):
         "(если не указать — награда добавится в конце автоматически).</i>\n\n"
         f"👁 <b>Пример того, как увидит пользователь:</b>\n"
         f"{truncate_html_preview(example_text, max_length=600)}\n\n"
+        f"{ADMIN_TEXT_ONLY_NOTE}\n"
         "Отправьте новый текст, чтобы сохранить изменения, или нажмите «❌ Отмена», чтобы вернуться без сохранения:",
         reply_markup=_cancel_keyboard(return_callback),
         parse_mode="HTML",
@@ -8910,11 +9051,20 @@ async def set_game_broken_msg_save(message: Message, state: FSMContext, bot: Bot
     data = await state.get_data()
     return_callback = data.get("game_return_callback") or "admin_habit_game"
     await clean_chat_after_input(message, state)
+    if _has_unsupported_attachment(message):
+        err_msg = await message.answer(
+            ADMIN_UNSUPPORTED_ATTACHMENT_ERROR,
+            reply_markup=_cancel_keyboard(return_callback),
+            parse_mode="HTML",
+        )
+        await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
+        return
     if not (message.html_text or message.text or "").strip():
-        await message.answer(
+        err_msg = await message.answer(
             "Текст не может быть пустым. Попробуйте ещё раз:",
             reply_markup=_cancel_keyboard(return_callback),
         )
+        await state.update_data(last_msg_id=getattr(err_msg, "message_id", None))
         return
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
@@ -10451,7 +10601,7 @@ async def admin_sub_notifs(
     for key, label in SUBSCRIPTION_NOTIFICATION_ITEMS:
         builder.button(text=label, callback_data=f"edit_cont_sub:{key}:{self_callback}")
     builder.button(
-        text=f"📣 Оповещения админам о покупках: {notif_status}",
+        text=f"📣 Оповещения админам (оплаты и истечения): {notif_status}",
         callback_data=f"admin_toggle_sub_notifs__{self_callback}",
     )
     builder.button(text="⬅️ Назад", callback_data=back_callback)
@@ -10460,7 +10610,7 @@ async def admin_sub_notifs(
     text = (
         "💳 <b>Уведомления о подписке и оплате</b>\n\n"
         "Автоматические сообщения пользователям о пробном периоде, автопродлении, окончании подписки и низком балансе.\n"
-        f"• <b>Оповещения админам о покупках:</b> {notif_status}\n\n"
+        f"• <b>Оповещения админам (оплаты, промокоды и истечения подписок):</b> {notif_status}\n\n"
         "Выберите шаблон, чтобы увидеть текущий текст, переменные, пример сообщения и изменить его. "
         "Изменения применяются сразу и синхронизируются со всеми разделами админки."
     )

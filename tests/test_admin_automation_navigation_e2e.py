@@ -46,12 +46,16 @@ from aiogram.methods.base import TelegramType
 from aiogram.types import (
     CallbackQuery,
     Chat,
+    Document,
     InlineKeyboardMarkup,
     Message,
     MessageEntity,
+    PhotoSize,
     Update,
     User as TgUser,
+    Video,
 )
+from sqlalchemy import select
 
 import ai_logs_admin
 import automation_admin
@@ -71,7 +75,9 @@ from database import (
     Base,
     BotConfig,
     Content,
+    ContentMedia,
     HabitConfig,
+    PaymentConfig,
     SubscriptionConfig,
     User,
     async_session_maker,
@@ -344,9 +350,13 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
     async def _send_text(
         self,
         user_id: int,
-        text: str,
+        text: str | None,
         *,
         entities: list[MessageEntity] | None = None,
+        caption: str | None = None,
+        photo: list[PhotoSize] | None = None,
+        video: Video | None = None,
+        document: Document | None = None,
     ) -> list[dict[str, Any]]:
         before = len(self.tg.events)
         self._update_seq += 1
@@ -358,6 +368,10 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
             from_user=TgUser(id=user_id, is_bot=False, first_name="Admin"),
             text=text,
             entities=entities,
+            caption=caption,
+            photo=photo,
+            video=video,
+            document=document,
         )
         self.tg.messages[msg.message_id] = msg.as_(self.bot)
         upd = Update(update_id=self._update_seq, message=msg)
@@ -553,7 +567,7 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
         sub_cbs = self._button_callbacks(sub_notifs)
         self.assertEqual(len([c for c in sub_cbs if c.startswith("edit_cont_sub:")]), 7)
         self.assertEqual(sub_cbs[-1], "admin_section_automation")
-        toggled = await self._click_button(uid, sub_notifs, "Оповещения админам о покупках")
+        toggled = await self._click_button(uid, sub_notifs, "Оповещения админам (оплаты и истечения)")
         self.assertEqual(self._button_callbacks(toggled)[-1], "admin_section_automation")
         auto = await self._click_button(uid, toggled, "Назад")
         self.assertIn("Автоматизации", auto["text"])
@@ -711,7 +725,7 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
         # Toggle purchase notifications from admin_sub_notifs -> stays on admin_sub_notifs
         async with async_session_maker() as session:
             before_notif = (await session.get(SubscriptionConfig, 1)).notifications_enabled
-        sub_from_pay = await self._click_button(uid, sub_from_pay, "Оповещения админам о покупках")
+        sub_from_pay = await self._click_button(uid, sub_from_pay, "Оповещения админам (оплаты и истечения)")
         self.assertEqual(self._button_callbacks(sub_from_pay)[-1], "admin_prodamus_settings")
         async with async_session_maker() as session:
             self.assertEqual((await session.get(SubscriptionConfig, 1)).notifications_enabled, not before_notif)
@@ -1225,3 +1239,178 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
             "admin_cat_subscription",
         ):
             self.assertIn(required_entry, entries, f"Missing route in admin_navigation_map: {required_entry}")
+
+    # =========================================================================
+    # 8. TARGETED CHECKS: HONEST EDITOR PROMPTS, ATTACHMENTS, PREVIEWS & LABELS
+    # =========================================================================
+
+    async def test_text_only_notification_editors_do_not_offer_media_and_reject_attachments(self):
+        uid = self.OWNER_ID
+        sample_photo = [PhotoSize(file_id="fake_photo_id", file_unique_id="u_photo", width=100, height=100)]
+        sample_video = Video(file_id="fake_video_id", file_unique_id="u_video", width=100, height=100, duration=5)
+        sample_doc = Document(file_id="fake_doc_id", file_unique_id="u_doc", file_name="note.pdf")
+
+        # 1) Verify all 11 text-only notification prompts do NOT invite photo/video and explain text-only limit
+        text_only_callbacks = [
+            *(f"edit_cont_sub:{key}:admin_sub_notifs_auto" for key, _ in handlers.SUBSCRIPTION_NOTIFICATION_ITEMS),
+            "edit_cont_habits:habit_reminder_text:admin_habit_reminders",
+            "edit_cont_journal:journal_reminder_text:admin_journal_reminders",
+            "edit_cont_main:main_reminder_first:admin_reminders_settings",
+            "edit_cont_main:main_reminder_common:admin_reminders_settings",
+        ]
+        for cb_data in text_only_callbacks:
+            prompt = self._last_screen(await self._click(uid, cb_data), context=f"prompt {cb_data}")
+            self.assertNotIn("фото/видео с подписью", prompt["text"], cb_data)
+            self.assertIn("текстовое уведомление", prompt["text"].lower(), cb_data)
+            cancel_cb = self._button_by_label(prompt, "Отмена")[1]
+            await self._click(uid, cancel_cb, message_id=prompt["message_id"])
+
+        # 2) Sending photo (with caption), video, or document to a text-only notification is rejected without saving
+        key = "notif_trial_expiring"
+        async with async_session_maker() as session:
+            before_text = (await session.get(Content, key)).text_content
+
+        prompt = self._last_screen(
+            await self._click(uid, f"edit_cont_sub:{key}:admin_sub_notifs_auto"),
+            context="open notif_trial_expiring for attachment rejection",
+        )
+        for kind, kwargs in (
+            ("photo", {"photo": sample_photo, "caption": "Подпись к фото"}),
+            ("video", {"video": sample_video, "caption": "Подпись к видео"}),
+            ("document", {"document": sample_doc, "caption": "Документ"}),
+        ):
+            err_screen = self._last_screen(
+                await self._send_text(uid, None, **kwargs),
+                context=f"reject {kind} for {key}",
+            )
+            self.assertIn("не поддерживаются", err_screen["text"])
+            self.assertEqual(self._button_by_label(err_screen, "Отмена")[1], "admin_sub_notifs_auto")
+            self.assertEqual(await self._fsm_state(uid), handlers.AdminStates.edit_content.state)
+            async with async_session_maker() as session:
+                self.assertEqual((await session.get(Content, key)).text_content, before_text)
+                media_rows = (
+                    await session.execute(select(ContentMedia).where(ContentMedia.content_key == key))
+                ).scalars().all()
+                self.assertEqual(media_rows, [], f"{kind} must not persist ContentMedia for text-only notification")
+
+        # After rejection, sending plain text still saves cleanly and returns to admin_sub_notifs_auto
+        saved_screen = self._last_screen(
+            await self._send_text(uid, "Чистый текст уведомления до {date} ({time_left})"),
+            context="save plain text after rejected attachment",
+        )
+        self.assertEqual(self._button_callbacks(saved_screen)[-1], "admin_section_automation")
+        async with async_session_maker() as session:
+            self.assertEqual(
+                (await session.get(Content, key)).text_content,
+                "Чистый текст уведомления до {date} ({time_left})",
+            )
+
+        # 3) Broken streak editor also explains text-only limit and rejects attachments without DB mutation
+        async with async_session_maker() as session:
+            before_broken = (await session.get(HabitConfig, 1)).broken_streak_message
+        broken_prompt = self._last_screen(
+            await self._click(uid, "set_game_broken_msg:admin_habit_reminders"),
+            context="broken streak prompt",
+        )
+        self.assertIn("текстовое уведомление", broken_prompt["text"].lower())
+        broken_err = self._last_screen(
+            await self._send_text(uid, None, photo=sample_photo, caption="Фото срыва"),
+            context="reject photo in set_game_broken_msg",
+        )
+        self.assertIn("не поддерживаются", broken_err["text"])
+        self.assertEqual(self._button_by_label(broken_err, "Отмена")[1], "admin_habit_reminders")
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(HabitConfig, 1)).broken_streak_message, before_broken)
+
+    async def test_notif_sub_expired_hint_and_preview_match_empty_plan_name_behavior(self):
+        uid = self.OWNER_ID
+        # 1) Default notif_sub_expired prompt warns that {plan_name} can be empty in part of checks
+        prompt = self._last_screen(
+            await self._click(uid, "edit_cont_sub:notif_sub_expired:admin_sub_notifs_auto"),
+            context="default notif_sub_expired prompt",
+        )
+        self.assertIn("{date}", prompt["text"])
+        self.assertIn("{plan_name}", prompt["text"])
+        self.assertIn("может остаться пустой", prompt["text"])
+
+        # 2) Save template using {plan_name}, then re-open -> preview shows BOTH named-plan and empty-plan outputs
+        await self._send_text(uid, "Тариф «{plan_name}» завершился {date}.")
+        prompt_with_plan = self._last_screen(
+            await self._click(uid, "edit_cont_sub:notif_sub_expired:admin_sub_notifs_auto"),
+            context="notif_sub_expired prompt with {plan_name}",
+        )
+        self.assertIn("Тариф «Премиум» завершился 25.11.2026 19:00.", prompt_with_plan["text"])
+        self.assertIn("Тариф «» завершился 25.11.2026 19:00.", prompt_with_plan["text"])
+
+        # 3) notif_low_balance preview uses the actual PaymentConfig.low_balance_threshold from DB
+        async with async_session_maker() as session:
+            pay_cfg = await session.get(PaymentConfig, 1)
+            pay_cfg.low_balance_threshold = 27.5
+            await session.commit()
+        low_prompt = self._last_screen(
+            await self._click(uid, "edit_cont_sub:notif_low_balance:admin_sub_notifs_auto"),
+            context="notif_low_balance prompt",
+        )
+        self.assertIn("27.5", low_prompt["text"])
+
+    async def test_admin_alerts_toggle_label_reflects_payments_and_expirations(self):
+        uid = self.OWNER_ID
+        for entry_cb in ("admin_sub_notifs_auto", "admin_sub_notifs", "admin_prodamus_settings"):
+            screen = self._last_screen(await self._click(uid, entry_cb), context=f"alerts label on {entry_cb}")
+            labels = self._button_labels(screen)
+            self.assertFalse(
+                any("о покупках" in label.lower() for label in labels),
+                f"Old purchase-only label still shown on {entry_cb}: {labels}",
+            )
+            toggle_label, toggle_cb = self._button_by_label(screen, "оплаты и истечения")
+            self.assertTrue(toggle_cb.startswith("admin_toggle_sub_notifs__"))
+            self.assertIn("истечения", toggle_label.lower())
+
+        # Verify toggling from admin_sub_notifs_auto updates SubscriptionConfig.notifications_enabled
+        async with async_session_maker() as session:
+            before = (await session.get(SubscriptionConfig, 1)).notifications_enabled
+        screen = self._last_screen(await self._click(uid, "admin_sub_notifs_auto"), context="sub auto toggle")
+        self.assertIn("истечения подписок", screen["text"].lower())
+        await self._click_button(uid, screen, "оплаты и истечения")
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(SubscriptionConfig, 1)).notifications_enabled, not before)
+
+    async def test_habit_victory_message_editor_does_not_promise_formatting_and_stores_plain_text(self):
+        uid = self.OWNER_ID
+        sample_photo = [PhotoSize(file_id="win_photo", file_unique_id="u_win", width=100, height=100)]
+
+        game_screen = self._last_screen(await self._click(uid, "admin_habit_game"), context="open admin_habit_game")
+        prompt = await self._click_button(uid, game_screen, "Изменить текст победы")
+
+        # Must NOT promise Telegram formatting; must explicitly state plain text without formatting/attachments
+        self.assertNotIn("🎨", prompt["text"])
+        self.assertIn("обычным текстом без форматирования", prompt["text"].lower())
+        self.assertIn("ПОБЕДА! ЦИКЛ ЗАВЕРШЕН!", prompt["text"])
+        self.assertEqual(self._button_by_label(prompt, "Отмена")[1], "admin_habit_game")
+
+        # Attachment is rejected without modifying DB
+        async with async_session_maker() as session:
+            before_final = (await session.get(HabitConfig, 1)).final_message
+        err = self._last_screen(
+            await self._send_text(uid, None, photo=sample_photo, caption="Фото победы"),
+            context="reject photo in set_game_msg",
+        )
+        self.assertIn("не поддерживаются", err["text"])
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(HabitConfig, 1)).final_message, before_final)
+
+        # Sending formatted Telegram text with bold entity stores PLAIN text (no raw <b> tags that runtime would escape!)
+        raw_victory = "Поздравляем! Ты прошёл путь героя!"
+        after_save = self._last_screen(
+            await self._send_text(
+                uid,
+                raw_victory,
+                entities=[MessageEntity(type="bold", offset=0, length=12)],
+            ),
+            context="save plain victory message",
+        )
+        self.assertIn("Настройки геймификации", after_save["text"])
+        async with async_session_maker() as session:
+            saved_final = (await session.get(HabitConfig, 1)).final_message
+            self.assertEqual(saved_final, raw_victory)
+            self.assertNotIn("<b>", saved_final)
