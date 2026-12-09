@@ -2,7 +2,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, func, select, update
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -219,13 +219,92 @@ async def grant_payment_bonus_days_reward(
             discount_percent=0,
         ))
 
-    # Also update User.subscription_end if user exists
+    # Also sync User.subscription_end cleanly with UserSubscription.end_date
     referrer_user = await session.get(User, referrer_id)
     if referrer_user:
-        if referrer_user.subscription_end and referrer_user.subscription_end > now:
-            referrer_user.subscription_end += timedelta(days=bonus_days)
+        if referrer_user.subscription_end and referrer_user.subscription_end > new_end:
+            pass
         else:
             referrer_user.subscription_end = new_end
 
     await session.flush()
     return True
+
+
+async def reverse_referral_reward_for_payment(
+    session: AsyncSession,
+    *,
+    payment_key: str,
+) -> bool:
+    """Idempotently reverse referral commission points or bonus days for a refunded payment."""
+    if not payment_key:
+        return False
+
+    point_prefix = f"ref-payment-points:{payment_key}:"
+    days_prefix = f"ref-payment-days:{payment_key}:"
+    grants = (
+        await session.scalars(
+            select(ReferralRewardGrant).where(
+                ReferralRewardGrant.grant_key.like(f"{point_prefix}%")
+                | ReferralRewardGrant.grant_key.like(f"{days_prefix}%")
+            )
+        )
+    ).all()
+    if not grants:
+        return False
+
+    reversed_any = False
+    now = msk_now()
+    for orig in grants:
+        rev_key = f"ref-reversal:{orig.grant_key}"
+        rev_grant = ReferralRewardGrant(
+            grant_key=rev_key,
+            referrer_id=orig.referrer_id,
+            referred_user_id=orig.referred_user_id,
+            reward_type=f"reversal_{orig.reward_type}",
+            points_amount=-abs(int(orig.points_amount or 0)),
+            bonus_days=-abs(int(orig.bonus_days or 0)),
+            created_at=datetime.utcnow(),
+        )
+        try:
+            async with session.begin_nested():
+                session.add(rev_grant)
+                await session.flush()
+        except IntegrityError:
+            continue
+
+        if orig.points_amount and orig.points_amount > 0:
+            pts = int(orig.points_amount)
+            await session.execute(
+                update(User)
+                .where(User.id == orig.referrer_id)
+                .values(
+                    referral_balance=case(
+                        (func.coalesce(User.referral_balance, 0) > pts, func.coalesce(User.referral_balance, 0) - pts),
+                        else_=0,
+                    )
+                )
+            )
+            reversed_any = True
+        elif orig.bonus_days and orig.bonus_days > 0:
+            days = int(orig.bonus_days)
+            try:
+                ref_sub = await session.scalar(
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == orig.referrer_id)
+                    .with_for_update()
+                )
+            except Exception:
+                ref_sub = await session.scalar(
+                    select(UserSubscription).where(UserSubscription.user_id == orig.referrer_id)
+                )
+            if ref_sub and ref_sub.end_date and ref_sub.end_date > now:
+                reduced = ref_sub.end_date - timedelta(days=days)
+                ref_sub.end_date = reduced if reduced > now else now
+                ref_user = await session.get(User, orig.referrer_id)
+                if ref_user is not None:
+                    ref_user.subscription_end = ref_sub.end_date
+            reversed_any = True
+
+    await session.flush()
+    return reversed_any

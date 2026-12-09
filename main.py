@@ -102,7 +102,7 @@ async def main():
     asyncio.create_task(followup_worker(bot))
     asyncio.create_task(journal_reminder_worker(bot))
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
 
 

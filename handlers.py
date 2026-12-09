@@ -19,7 +19,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select, update, func, delete, text, or_, and_, cast, String, case, union_all
+from sqlalchemy import select, update, func, delete, text, or_, and_, cast, String, case, union_all, Float, Numeric
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_upsert
 from sqlalchemy.orm import selectinload
@@ -37,6 +37,7 @@ from time_utils import (
     msk_now,
     normalize_habit_time,
     normalize_habit_timezone,
+    normalize_msk_naive,
     utc_naive,
 )
 from logging_config import get_logger
@@ -57,12 +58,29 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     IndexingQueue, ContentMedia, KnowledgeBase, Mailing, HabitConfig, Habit, PaymentConfig, PaymentProvider, \
     Transaction, Book, SubscriptionPlan, FunnelLanding, LandingNotificationClaim, FunnelState, FunnelEvent, BotConfig, SubscriptionConfig, \
     UserSubscription, PromoCode, ProdamusPayment, TrialUsageHistory, get_all_admin_ids, \
-    PaymentIntent, ReferralPaymentLog, AiDisclaimerClaim, TopicDialogueConfig, PendingAiFlow, SessionSummary, SummaryClaim, \
+    PaymentIntent, PaymentReconciliationEvent, ReferralPaymentLog, AiDisclaimerClaim, TopicDialogueConfig, PendingAiFlow, SessionSummary, SummaryClaim, \
     UserTopicSession, PreTestClaim, TopicPrerecordedDelivery, TestSession, TestAttempt, MenuSection, MenuButton, \
-    AdminNavigationContext, JournalEntry, JournalSettings, QuickNote, sync_book_menu_buttons, \
+    AdminNavigationContext, JournalEntry, JournalSettings, QuickNote, sync_book_menu_buttons, user_promo_association, \
     DEFAULT_HABIT_BROKEN_STREAK_MESSAGE, DEFAULT_HABIT_REMINDER_TEXT, DEFAULT_JOURNAL_REMINDER_TEXT, \
     DEFAULT_NOTIF_TRIAL_EXPIRING, DEFAULT_NOTIF_TRIAL_DISCOUNT, DEFAULT_NOTIF_TRIAL_FINISHED, \
     DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE
+from payment_integrity import (
+    TOKEN_EPSILON,
+    build_prodamus_signature_payload,
+    check_plan_eligibility,
+    count_open_reconciliation_events,
+    create_prodamus_signature,
+    flatten_prodamus_form,
+    mask_secret,
+    process_payment_refund,
+    record_reconciliation_event,
+    recover_reconciliation_event,
+    redact_payment_payload,
+    resolve_reconciliation_event,
+    round_tokens,
+    sort_prodamus_recursive,
+    stringify_prodamus_value,
+)
 import keyboards as kb
 from menu_service import classify_menu_action, is_menu_section_enabled, validate_menu_url
 from ai_dialogue_service import (
@@ -1099,35 +1117,49 @@ async def grant_referral_payment_reward(
     paying_user_id: int,
     amount: float,
     source_payment_key: str,
-):
+    *,
+    send_notification: bool = True,
+) -> dict | None:
     """
     Grants referral reward for successful cash payment of referred user.
     - 1st successful cash payment -> referral_first_pay_percent.
     - Every later unique successful cash payment -> referral_recurring_pay_percent.
     - Zero cash -> no reward.
     - Deduplicated by source_payment_key.
+    - When send_notification=False, returns notification payload dict to send AFTER commit.
     """
-    if amount <= 0:
-        return
+    if amount <= 0 or not source_payment_key:
+        return None
 
     sub_config = await session.get(SubscriptionConfig, 1)
     if not sub_config or not sub_config.referral_enabled:
-        return
+        return None
 
-    paying_user = await session.get(User, paying_user_id)
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind else ""
+    if dialect_name != "sqlite":
+        paying_user = await session.scalar(
+            select(User).where(User.id == paying_user_id).with_for_update()
+        )
+    else:
+        paying_user = await session.get(User, paying_user_id)
     if not paying_user or not paying_user.referrer_id:
-        return
+        return None
+
+    # Guard against self-referral abuse
+    if paying_user.referrer_id == paying_user_id:
+        return None
 
     referrer = await session.get(User, paying_user.referrer_id)
     if not referrer:
-        return
+        return None
 
     # Check deduplication by source_payment_key
     existing_log = await session.scalar(
         select(ReferralPaymentLog).where(ReferralPaymentLog.source_payment_key == source_payment_key)
     )
     if existing_log:
-        return
+        return None
 
     prev_cash_count = await session.scalar(
         select(func.count(ReferralPaymentLog.id)).where(
@@ -1136,6 +1168,19 @@ async def grant_referral_payment_reward(
         )
     ) or 0
     is_first = (prev_cash_count == 0)
+
+    # Atomically claim ReferralPaymentLog first inside a savepoint to guarantee idempotency
+    try:
+        async with session.begin_nested():
+            session.add(ReferralPaymentLog(
+                referrer_id=referrer.id,
+                referred_user_id=paying_user_id,
+                amount=amount,
+                source_payment_key=source_payment_key,
+            ))
+            await session.flush()
+    except IntegrityError:
+        return None
 
     reward_mode = getattr(sub_config, "referral_reward_mode", "points")
     points_reward = 0
@@ -1171,31 +1216,28 @@ async def grant_referral_payment_reward(
             if granted:
                 bonus_days_reward = bonus_days
 
-    session.add(ReferralPaymentLog(
-        referrer_id=referrer.id,
-        referred_user_id=paying_user_id,
-        amount=amount,
-        source_payment_key=source_payment_key,
-    ))
-
+    notif_payload = None
     if points_reward > 0:
-        try:
-            await bot.send_message(
-                referrer.id,
-                f"🎉 Твой реферал оплатил доступ! Тебе начислено <b>{points_reward} баллов</b>.",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
+        notif_payload = {
+            "referrer_id": referrer.id,
+            "text": f"🎉 Твой реферал оплатил доступ! Тебе начислено <b>{points_reward} баллов</b>.",
+        }
     elif bonus_days_reward > 0:
+        notif_payload = {
+            "referrer_id": referrer.id,
+            "text": f"🎉 Твой реферал оплатил доступ! Тебе начислено <b>{bonus_days_reward} бонусных дн.</b>",
+        }
+
+    if send_notification and notif_payload and bot is not None:
         try:
             await bot.send_message(
-                referrer.id,
-                f"🎉 Твой реферал оплатил доступ! Тебе начислено <b>{bonus_days_reward} бонусных дн.</b>",
+                notif_payload["referrer_id"],
+                notif_payload["text"],
                 parse_mode="HTML",
             )
         except Exception:
             pass
+    return notif_payload
 
 
 async def get_active_reserved_points(session, user_id: int) -> int:
@@ -1310,9 +1352,15 @@ async def create_payment_intent(
             selectinload(User.promo_codes).selectinload(PromoCode.applicable_plans),
         ]
     )
-    plan = await session.get(SubscriptionPlan, plan_id)
+    plan = await session.get(
+        SubscriptionPlan,
+        plan_id,
+        options=[selectinload(SubscriptionPlan.upgrades_to_plan)],
+    )
     if not plan:
         raise ValueError("Plan not found")
+
+    target_plan = plan.upgrades_to_plan if (plan.is_trial and plan.upgrades_to_plan) else plan
 
     active_reserved = await get_active_reserved_points(session, user_id)
     user_balance = (user.referral_balance or 0) if user else 0
@@ -1357,6 +1405,14 @@ async def create_payment_intent(
         promo_discount_rub=pricing["promo_discount_rub"],
         points_reserved=pricing["points_reserved"],
         final_amount=final_amt,
+        currency="RUB",
+        plan_name_snapshot=plan.name,
+        duration_value_snapshot=int(plan.duration_value or 1),
+        duration_unit_snapshot=str(plan.duration_unit or "days"),
+        is_trial_snapshot=bool(plan.is_trial),
+        allow_auto_renewal_snapshot=bool(target_plan.allow_auto_renewal),
+        prodamus_subscription_id_snapshot=target_plan.prodamus_subscription_id,
+        prodamus_autopayments_limit_snapshot=target_plan.prodamus_autopayments_limit,
         provider=intent_provider,
         status=intent_status,
         expires_at=expires_at,
@@ -1379,13 +1435,21 @@ async def settle_payment_intent(
     prodamus_subscription_id: int | None = None,
     prodamus_profile_id: int | None = None,
     notify_user: bool = True,
+    *,
+    telegram_charge_id: str = "",
+    provider_next_payment_at: datetime | None = None,
+    allow_recovery: bool = False,
 ):
     if intent.paid_at or intent.status in ("paid", "settling", "cancelled", "expired"):
         return
 
     now = msk_now()
-    is_pre_checkout_approved = bool(getattr(intent, "pre_checkout_approved_at", None) or intent.status == "authorized")
-    if intent.expires_at and intent.expires_at < now and not is_pre_checkout_approved:
+    is_pre_checkout_approved = bool(
+        allow_recovery
+        or getattr(intent, "pre_checkout_approved_at", None)
+        or intent.status == "authorized"
+    )
+    if intent.expires_at and normalize_msk_naive(intent.expires_at) < now and not is_pre_checkout_approved:
         await session.execute(
             update(PaymentIntent)
             .where(PaymentIntent.id == intent.id, PaymentIntent.status.in_(["pending", "authorized"]))
@@ -1406,24 +1470,90 @@ async def settle_payment_intent(
 
     intent.status = "settling"
 
-    user = await session.get(User, intent.user_id)
-    plan = await session.get(SubscriptionPlan, intent.plan_id)
-    if not user or not plan:
+    # Lock User -> UserSubscription to prevent lost subscription extensions & point race conditions
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind else ""
+    if dialect_name == "sqlite":
+        await session.execute(
+            update(User).where(User.id == intent.user_id).values(referral_balance=User.referral_balance)
+        )
+        user = await session.get(User, intent.user_id)
+        user_sub = await session.scalar(
+            select(UserSubscription).where(UserSubscription.user_id == intent.user_id)
+        )
+    else:
+        user = await session.scalar(
+            select(User).where(User.id == intent.user_id).with_for_update()
+        )
+        user_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == intent.user_id)
+            .with_for_update()
+        )
+
+    plan = await session.get(SubscriptionPlan, intent.plan_id) if intent.plan_id else None
+    if not user:
         return
 
-    if intent.points_reserved > 0:
-        user.referral_balance = max(0, (user.referral_balance or 0) - intent.points_reserved)
-
-    if plan.is_trial:
-        session.add(TrialUsageHistory(user_id=user.id, plan_id=plan.id, used_at=now))
-
-    user_sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user.id))
-    end_date = _extend_subscription_end_date(
-        user_sub.end_date if user_sub else None,
-        now,
-        plan.duration_value,
-        plan.duration_unit,
+    # Use snapshotted invoice terms so editing/disabling/deleting a plan after checkout
+    # never changes or breaks an already-paid invoice!
+    effective_plan_name = (
+        getattr(intent, "plan_name_snapshot", None)
+        or (plan.name if plan else f"Тариф #{intent.plan_id or ''}")
     )
+    effective_duration_value = int(
+        getattr(intent, "duration_value_snapshot", None)
+        or (plan.duration_value if plan else 0)
+        or 30
+    )
+    effective_duration_unit = (
+        getattr(intent, "duration_unit_snapshot", None)
+        or (plan.duration_unit if plan else "days")
+        or "days"
+    )
+    effective_is_trial = (
+        bool(intent.is_trial_snapshot)
+        if getattr(intent, "is_trial_snapshot", None) is not None
+        else bool(plan.is_trial if plan else False)
+    )
+    effective_allow_renewal = (
+        bool(intent.allow_auto_renewal_snapshot)
+        if getattr(intent, "allow_auto_renewal_snapshot", None) is not None
+        else bool(plan.allow_auto_renewal if plan else False)
+    )
+    if not plan and getattr(intent, "duration_value_snapshot", None) is None:
+        return
+
+    # Atomic SQL deduction of reserved points clamped at 0
+    if intent.points_reserved and intent.points_reserved > 0:
+        pts = int(intent.points_reserved)
+        await session.execute(
+            update(User)
+            .where(User.id == user.id)
+            .values(
+                referral_balance=case(
+                    (func.coalesce(User.referral_balance, 0) >= pts, func.coalesce(User.referral_balance, 0) - pts),
+                    else_=0,
+                )
+            )
+        )
+        await session.refresh(user, ["referral_balance"])
+
+    if effective_is_trial:
+        session.add(TrialUsageHistory(user_id=user.id, plan_id=intent.plan_id, used_at=now))
+
+    existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
+    calculated_end = _extend_subscription_end_date(
+        existing_end,
+        now,
+        effective_duration_value,
+        effective_duration_unit,
+    )
+    next_pay_naive = normalize_msk_naive(provider_next_payment_at) if provider_next_payment_at else None
+    if next_pay_naive and next_pay_naive > now:
+        end_date = next_pay_naive if (existing_end is None or next_pay_naive > existing_end) else calculated_end
+    else:
+        end_date = calculated_end
 
     if intent.provider in ("telegram_pay", "telegram", "tg"):
         provider_name = "TelegramPay"
@@ -1432,57 +1562,80 @@ async def settle_payment_intent(
     else:
         provider_name = "Points"
 
-    sub_id = prodamus_subscription_id or (getattr(user_sub, "prodamus_subscription_id", None) if user_sub else None)
-    prof_id = prodamus_profile_id or (getattr(user_sub, "prodamus_profile_id", None) if user_sub else None)
+    if provider_name == "Prodamus":
+        sub_id = prodamus_subscription_id
+        prof_id = prodamus_profile_id or (getattr(user_sub, "prodamus_profile_id", None) if user_sub else None)
+        effective_auto_renewal = bool(sub_id and effective_allow_renewal)
+    else:
+        # Telegram Pay and Points have no automated recurring billing engine
+        sub_id = getattr(user_sub, "prodamus_subscription_id", None) if user_sub else None
+        prof_id = getattr(user_sub, "prodamus_profile_id", None) if user_sub else None
+        effective_auto_renewal = False
 
     if user_sub:
-        user_sub.plan_id = plan.id
-        user_sub.start_date = user_sub.start_date if user_sub.end_date and user_sub.end_date > now else now
+        if plan is not None:
+            user_sub.plan_id = plan.id
+        user_sub.start_date = user_sub.start_date if (existing_end and existing_end > now) else now
         user_sub.end_date = end_date
-        user_sub.auto_renewal = bool(sub_id and plan.allow_auto_renewal) if provider_name == "Prodamus" else plan.allow_auto_renewal
+        user_sub.auto_renewal = effective_auto_renewal
         user_sub.payment_provider = provider_name
         user_sub.payment_attempt_count = 0
         user_sub.last_payment_attempt = None
-        if sub_id:
+        if provider_name == "Prodamus":
             user_sub.prodamus_subscription_id = sub_id
-        if prof_id:
-            user_sub.prodamus_profile_id = prof_id
+            if prof_id:
+                user_sub.prodamus_profile_id = prof_id
     else:
         session.add(UserSubscription(
             user_id=user.id,
-            plan_id=plan.id,
+            plan_id=plan.id if plan else None,
             start_date=now,
             end_date=end_date,
-            auto_renewal=bool(sub_id and plan.allow_auto_renewal) if provider_name == "Prodamus" else plan.allow_auto_renewal,
+            auto_renewal=effective_auto_renewal,
             payment_provider=provider_name,
             payment_attempt_count=0,
             discount_percent=0,
-            prodamus_subscription_id=sub_id,
-            prodamus_profile_id=prof_id,
+            prodamus_subscription_id=sub_id if provider_name == "Prodamus" else None,
+            prodamus_profile_id=prof_id if provider_name == "Prodamus" else None,
         ))
 
     user.subscription_end = end_date
 
-    session.add(Transaction(
-        user_id=user.id,
-        amount=intent.final_amount,
-        currency="RUB",
-        provider=payment_charge_id or provider_name,
-        status="success",
-    ))
+    # Store Transaction amount consistently in minor units (kopecks) with payment_key deduplication
+    amount_minor = int(round(float(intent.final_amount or 0.0) * 100))
+    tx_payment_key = f"pi:{intent.token}"
+    try:
+        async with session.begin_nested():
+            session.add(Transaction(
+                user_id=user.id,
+                amount=amount_minor,
+                currency=intent.currency or "RUB",
+                provider=payment_charge_id or provider_name,
+                payment_source=intent.provider,
+                payment_key=tx_payment_key,
+                telegram_payment_charge_id=telegram_charge_id or None,
+                provider_payment_charge_id=payment_charge_id or None,
+                status="success",
+            ))
+            await session.flush()
+    except IntegrityError:
+        pass
 
-    await grant_referral_payment_reward(
+    ref_notif = await grant_referral_payment_reward(
         session,
         bot,
         paying_user_id=user.id,
         amount=intent.final_amount,
         source_payment_key=f"pi_{intent.token}_{payment_charge_id}",
+        send_notification=False,
     )
 
     intent.status = "paid"
     intent.paid_at = now
     if not intent.provider_payment_id and payment_charge_id:
         intent.provider_payment_id = payment_charge_id
+    if not getattr(intent, "telegram_payment_charge_id", None) and telegram_charge_id:
+        intent.telegram_payment_charge_id = telegram_charge_id
 
     await session.execute(
         update(PaymentIntent)
@@ -1491,23 +1644,35 @@ async def settle_payment_intent(
             status="paid",
             paid_at=now,
             provider_payment_id=intent.provider_payment_id,
+            telegram_payment_charge_id=getattr(intent, "telegram_payment_charge_id", None),
         )
     )
 
+    # Commit ALL financial mutations BEFORE sending any Telegram notifications
     await session.commit()
 
-    if notify_user:
+    if notify_user and bot is not None:
         try:
             await bot.send_message(
                 user.id,
-                f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен!\n"
+                f"✅ Доступ к образовательной программе по тарифу «{effective_plan_name}» успешно оформлен!\n"
                 f"Действует до: {format_msk(end_date, '%d.%m.%Y %H:%M')} МСК."
             )
         except Exception:
             pass
 
+    if ref_notif and bot is not None:
+        try:
+            await bot.send_message(
+                ref_notif["referrer_id"],
+                ref_notif["text"],
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
     sub_config = await session.get(SubscriptionConfig, 1)
-    if sub_config and sub_config.notifications_enabled:
+    if sub_config and sub_config.notifications_enabled and bot is not None:
         admin_ids = await get_all_admin_ids()
         for admin_id in set(admin_ids):
             try:
@@ -1515,7 +1680,7 @@ async def settle_payment_intent(
                     admin_id,
                     f"🔔 Новый платеж ({provider_name})!\n\n"
                     f"Пользователь: {user.id}\n"
-                    f"Тариф программы: {plan.name}\n"
+                    f"Тариф программы: {effective_plan_name}\n"
                     f"Сумма: {intent.final_amount:.2f} руб."
                 )
             except Exception:
@@ -1535,23 +1700,43 @@ def _calculate_effective_discount(user_sub: UserSubscription | None, user_promos
 
 
 def _calculate_effective_promo(user_sub: UserSubscription | None, user_promos: list[PromoCode], plan_id: int | None) -> tuple[int, int | None]:
-    discount_percent = user_sub.discount_percent if user_sub else 0
+    discount_percent = 0
+    if user_sub and (user_sub.discount_percent or 0) > 0:
+        is_expired_trial_promo = (
+            user_sub.plan_id is None
+            and user_sub.end_date is not None
+            and normalize_msk_naive(user_sub.end_date) <= msk_now()
+        )
+        if not is_expired_trial_promo:
+            discount_percent = int(user_sub.discount_percent or 0)
+
     selected_promo_id = None
+    active_promos = [p for p in (user_promos or []) if getattr(p, "is_active", True)]
     if not plan_id:
+        all_plans_candidates = [p for p in active_promos if getattr(p, "applies_to_all_plans", False)]
+        if all_plans_candidates:
+            best_all = max(all_plans_candidates, key=lambda p: p.discount_percent)
+            if best_all.discount_percent > discount_percent:
+                discount_percent = best_all.discount_percent
+                selected_promo_id = best_all.id
         return discount_percent, selected_promo_id
 
-    plan_specific_promo = next((
-        p for p in user_promos
-        if not p.applies_to_all_plans and any(ap.id == plan_id for ap in p.applicable_plans)
-    ), None)
-    if plan_specific_promo and plan_specific_promo.discount_percent > discount_percent:
-        discount_percent = plan_specific_promo.discount_percent
-        selected_promo_id = plan_specific_promo.id
+    plan_specific_candidates = [
+        p for p in active_promos
+        if not p.applies_to_all_plans and any(ap.id == plan_id for ap in (p.applicable_plans or []))
+    ]
+    if plan_specific_candidates:
+        best_specific = max(plan_specific_candidates, key=lambda p: p.discount_percent)
+        if best_specific.discount_percent > discount_percent:
+            discount_percent = best_specific.discount_percent
+            selected_promo_id = best_specific.id
 
-    all_plans_promo = next((p for p in user_promos if p.applies_to_all_plans), None)
-    if all_plans_promo and all_plans_promo.discount_percent > discount_percent:
-        discount_percent = all_plans_promo.discount_percent
-        selected_promo_id = all_plans_promo.id
+    all_plans_candidates = [p for p in active_promos if p.applies_to_all_plans]
+    if all_plans_candidates:
+        best_all = max(all_plans_candidates, key=lambda p: p.discount_percent)
+        if best_all.discount_percent > discount_percent:
+            discount_percent = best_all.discount_percent
+            selected_promo_id = best_all.id
 
     return discount_percent, selected_promo_id
 
@@ -1587,51 +1772,23 @@ def _format_user_ref(user: User | None, user_id: int) -> str:
 
 
 def _sort_nested_payload(data):
-    if isinstance(data, dict):
-        return {k: _sort_nested_payload(v) for k, v in sorted(data.items())}
-    if isinstance(data, list):
-        return [_sort_nested_payload(item) for item in data]
-    return data
+    return sort_prodamus_recursive(data)
 
 
 def _stringify_prodamus_payload(data):
-    if isinstance(data, dict):
-        return {k: _stringify_prodamus_payload(v) for k, v in data.items()}
-    if isinstance(data, list):
-        return [_stringify_prodamus_payload(item) for item in data]
-    if data is None:
-        return ""
-    return str(data)
+    return stringify_prodamus_value(data)
 
 
 def _prodamus_signature_payload(payload: dict) -> str:
-    sorted_payload = _sort_nested_payload(_stringify_prodamus_payload(payload))
-    json_str = json.dumps(sorted_payload, ensure_ascii=False, separators=(",", ":"))
-    return json_str.replace("/", r"\/")
+    return build_prodamus_signature_payload(payload)
 
 
 def _build_prodamus_signature(payload: dict, secret_key: str) -> str:
-    return hmac.new(
-        secret_key.encode("utf-8"),
-        _prodamus_signature_payload(payload).encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    return create_prodamus_signature(payload, secret_key)
 
 
 def _flatten_prodamus_query(prefix: str, value):
-    if isinstance(value, dict):
-        pairs = []
-        for key, item in value.items():
-            next_prefix = f"{prefix}[{key}]" if prefix else str(key)
-            pairs.extend(_flatten_prodamus_query(next_prefix, item))
-        return pairs
-    if isinstance(value, list):
-        pairs = []
-        for index, item in enumerate(value):
-            next_prefix = f"{prefix}[{index}]"
-            pairs.extend(_flatten_prodamus_query(next_prefix, item))
-        return pairs
-    return [(prefix, value)]
+    return flatten_prodamus_form(value, prefix)
 
 
 def _prodamus_api_base(form_url: str) -> str:
@@ -1645,11 +1802,12 @@ async def _call_prodamus_set_activity(
         config: SubscriptionConfig,
         *,
         subscription_id: int,
-        active_user: int,
-        active_manager: int,
+        active_user: int | None = None,
+        active_manager: int | None = None,
         profile_id: int | None,
         tg_user_id: int | None,
 ) -> tuple[bool, str]:
+    """Call Prodamus official REST endpoint POST /rest/setActivity/ (form-urlencoded)."""
     if not config.prodamus_url or not config.prodamus_secret_key:
         return False, "Prodamus не настроен."
 
@@ -1657,27 +1815,45 @@ async def _call_prodamus_set_activity(
     if not api_base:
         return False, "Некорректный URL Prodamus."
 
-    payload = {
-        "subscription": subscription_id,
-        "active_user": active_user,
-        "active_manager": active_manager,
+    payload: dict[str, str | int] = {
+        "subscription": str(subscription_id),
     }
+    # Per official Prodamus docs, active_user and active_manager are mutually exclusive:
+    # - Subscriber deactivation uses active_user=0 ONLY.
+    # - Manager deactivation/activation uses active_manager=0 or active_manager=1 ONLY.
+    if active_user == 0:
+        payload["active_user"] = "0"
+    elif active_manager in (0, 1):
+        payload["active_manager"] = str(active_manager)
+    elif active_user is not None:
+        return False, "В Prodamus пользователь может только отключить автосписание (active_user=0)."
+    else:
+        return False, "Не указан параметр активности подписки Prodamus."
+
     if profile_id:
-        payload["profile"] = profile_id
+        payload["profile"] = str(profile_id)
     elif tg_user_id:
-        payload["tg_user_id"] = tg_user_id
+        payload["tg_user_id"] = str(tg_user_id)
     else:
         return False, "Не найден идентификатор профиля клиента в Prodamus."
 
     payload["signature"] = _build_prodamus_signature(payload, config.prodamus_secret_key)
-    endpoint = f"{api_base}rest-api-1/setactivity/"
+    endpoint = f"{api_base}rest/setActivity/"
+    form_body = urlencode(flatten_prodamus_form(payload))
 
     try:
         async with ClientSession() as http:
-            async with http.post(endpoint, json=payload, timeout=20) as response:
-                response_text = await response.text()
+            async with http.post(
+                endpoint,
+                data=form_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=20,
+            ) as response:
+                response_text = (await response.text()).strip()
                 if response.status >= 400:
                     return False, f"HTTP {response.status}: {response_text[:200]}"
+                if response_text.lower() == "success":
+                    return True, "success"
                 try:
                     response_json = json.loads(response_text)
                 except json.JSONDecodeError:
@@ -1726,6 +1902,17 @@ async def _show_admin_edit_plan_menu(bot: Bot, chat_id: int, message_id: int, pl
                 f"\nПовторный пробный период: через {plan.trial_cooldown_days} дн."
             )
 
+        target_plan = plan.upgrades_to_plan if (plan.is_trial and plan.upgrades_to_plan) else plan
+        if target_plan.allow_auto_renewal and not target_plan.prodamus_subscription_id:
+            text += (
+                "\n\n⚠️ <b>Внимание:</b> включено автопродление, но не задан «Код подписки в Prodamus». "
+                "Оплата этого тарифа через Prodamus будет отклонена, пока не задать код или не отключить автопродление."
+            )
+        text += (
+            "\n\nℹ️ <i>Изменение цены или длительности влияет только на новые заказы — "
+            "уже выставленные счета сохраняют зафиксированные условия.</i>"
+        )
+
         await bot.edit_message_text(
             text,
             chat_id=chat_id,
@@ -1755,7 +1942,8 @@ async def _show_admin_edit_promo_menu(bot: Bot, chat_id: int, message_id: int, p
             f"Бесплатные дни: {promo.free_days}\n"
             f"Использовано: {promo.times_used}/{promo.max_uses}\n"
             f"Применяется к: {applies_to_text}\n"
-            f"Статус: {'✅ Активен' if promo.is_active else '❌ Неактивен'}"
+            f"Статус: {'✅ Активен' if promo.is_active else '❌ Неактивен'}\n\n"
+            f"ℹ️ <i>Деактивация отключает скидку для новых заказов. Уже созданные счета сохраняют прежнюю сумму.</i>"
         )
         await bot.edit_message_text(
             text,
@@ -1829,29 +2017,36 @@ async def _send_subscription_info(user_id: int, chat_id: int, bot: Bot):
                 "sub_btn_name": "🤝 Бонус за приглашение",
             }
 
+        reserved_points = await get_active_reserved_points(session, user_id)
+
     sub_info = None
     text = ""
-    msk = timezone(timedelta(hours=3))
     now = msk_now()
 
     if not config.subscriptions_enabled:
         text = "Система доступа к образовательной программе сейчас выключена. Доступ открыт без оплаты."
-    elif user_sub and user_sub.end_date > now and user_sub.plan_id is not None:
-        end_date_msk = user_sub.end_date.astimezone(msk)
+    elif user_sub and normalize_msk_naive(user_sub.end_date) > now and user_sub.plan_id is not None:
+        end_date_str = format_msk(user_sub.end_date, "%d.%m.%Y %H:%M")
         plan = user_sub.plan
         plan_name_with_duration = "Неизвестный тариф"
         if plan:
             duration_unit_text = "дн." if plan.duration_unit == 'days' else "мес."
-            plan_name_with_duration = f"{plan.name} ({plan.duration_value} {duration_unit_text})"
+            plan_name_with_duration = f"{html.escape(plan.name or '')} ({plan.duration_value} {duration_unit_text})"
 
-        plan_allows_renewal = getattr(plan, 'allow_auto_renewal', True) if plan else True
+        is_prodamus_recurring = bool(
+            user_sub.payment_provider == "Prodamus" and user_sub.prodamus_subscription_id
+        )
+        can_manage_renewal = bool(
+            user_sub.auto_renewal
+            or (is_prodamus_recurring and getattr(plan, "allow_auto_renewal", False))
+        )
         renewal_line = ""
-        if plan_allows_renewal:
+        if can_manage_renewal:
             renewal_line = f"\n<b>Автопродление:</b> {'✅ Включено' if user_sub.auto_renewal else '❌ Выключено'}"
         text = (
             f"<b>⭐️ Доступ к образовательной программе активен</b>\n\n"
             f"<b>Тариф программы:</b> {plan_name_with_duration}\n"
-            f"<b>Действует до:</b> {end_date_msk.strftime('%d.%m.%Y %H:%M')} МСК"
+            f"<b>Действует до:</b> {end_date_str} МСК"
             f"{renewal_line}"
         )
 
@@ -1890,13 +2085,16 @@ async def _send_subscription_info(user_id: int, chat_id: int, bot: Bot):
                 price_line += f":</b> {final_price_to_charge:.2f} руб."
             text += price_line
 
+        if reserved_points > 0:
+            text += f"\n\n⏳ В неоплаченном заказе зарезервировано <b>{reserved_points}</b> реф. баллов."
+
         sub_info = {
             'auto_renewal': user_sub.auto_renewal,
             'is_trial': plan.is_trial if plan else False,
-            'allow_auto_renewal': getattr(plan, 'allow_auto_renewal', True) if plan else True
+            'allow_auto_renewal': can_manage_renewal,
         }
-    elif user_sub and user_sub.end_date > now and user_sub.plan_id is None and user_sub.payment_provider in ['Trial Promo', 'Trial Welcome']:
-        remaining_time = user_sub.end_date - now
+    elif user_sub and normalize_msk_naive(user_sub.end_date) > now and user_sub.plan_id is None and user_sub.payment_provider in ['Trial Promo', 'Trial Welcome']:
+        remaining_time = normalize_msk_naive(user_sub.end_date) - now
         remaining_seconds = remaining_time.total_seconds()
         remaining_days_display = 0 if remaining_seconds <= 0 else int((remaining_seconds + 86399) // 86400)
         remaining_hours = max(0, int(remaining_time.total_seconds() / 3600))
@@ -1919,6 +2117,8 @@ async def _send_subscription_info(user_id: int, chat_id: int, bot: Bot):
 
         if user_sub.discount_percent > 0:
             extra.append(f"🔥 У тебя есть скидка <b>{user_sub.discount_percent}%</b>, которая сгорит, если не оформить доступ до окончания бонусных дней!")
+        if reserved_points > 0:
+            extra.append(f"⏳ В неоплаченном заказе зарезервировано <b>{reserved_points}</b> реф. баллов.")
 
         if extra:
             text = f"{base_text}\n\n" + "\n".join(extra)
@@ -1929,14 +2129,13 @@ async def _send_subscription_info(user_id: int, chat_id: int, bot: Bot):
         base_text = content_obj.text_content if content_obj and content_obj.text_content else (
             "У тебя нет активного доступа ко всем функциям.\n\nОформи доступ, чтобы пользоваться всеми возможностями бота!"
         )
-        discount_percent = user_sub.discount_percent if user_sub and user_sub.discount_percent > 0 else 0
-        for p in user_promos:
-            if p.applies_to_all_plans and p.discount_percent > discount_percent:
-                discount_percent = p.discount_percent
+        discount_percent = _calculate_effective_discount(user_sub, list(user_promos or []), None)
         if discount_percent > 0:
             text = f"{base_text}\n\nДоступная скидка: <b>{discount_percent}%</b> (применяется к подходящим тарифам)"
         else:
             text = base_text
+        if reserved_points > 0:
+            text += f"\n\n⏳ В неоплаченном заказе зарезервировано <b>{reserved_points}</b> реф. баллов."
 
     reply_markup = await kb.configured_subscription_info_keyboard(sub_info, referral_info=referral_info)
     if subscription_media and len(text) <= 1024:
@@ -2234,10 +2433,17 @@ async def check_paid_access(event, bot: Bot, topic_slug: str | None = None, sect
                 return True
 
         pay_conf = await session.get(PaymentConfig, 1)
-        if pay_conf.mode == 'free':
+        if not pay_conf or pay_conf.mode == 'free':
             return True
         if pay_conf.mode == 'subscription':
-            if not user.subscription_end or user.subscription_end < msk_now():
+            sub_conf = await session.get(SubscriptionConfig, 1)
+            if sub_conf is not None and not sub_conf.subscriptions_enabled:
+                return True
+            user_sub = await session.scalar(
+                select(UserSubscription).where(UserSubscription.user_id == user_id)
+            )
+            effective_end = user_sub.end_date if user_sub else user.subscription_end
+            if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
                 await _send_access_denied(
                     event,
                     "❌ Твой доступ к образовательной программе истёк или демо-период закончился. Оформи доступ к программе, чтобы продолжить.",
@@ -2245,11 +2451,11 @@ async def check_paid_access(event, bot: Bot, topic_slug: str | None = None, sect
                 )
                 return False
         if pay_conf.mode == 'token':
-            cost = pay_conf.cost_per_message
-            if user.balance < cost:
+            cost = round_tokens(pay_conf.cost_per_message)
+            if round_tokens(user.balance) + TOKEN_EPSILON < cost:
                 await _send_access_denied(
                     event,
-                    f"❌ Недостаточно токенов. Стоимость сообщения: {cost}, твой баланс: {user.balance}. Пополни баланс, чтобы продолжить.",
+                    f"❌ Недостаточно токенов. Стоимость сообщения: {cost:g}, твой баланс: {round_tokens(user.balance):g}. Пополни баланс, чтобы продолжить.",
                     reply_markup=kb.token_alert_keyboard(),
                 )
                 return False
@@ -4024,6 +4230,28 @@ async def process_image_edit(message: Message, bot: Bot):
             pass
 
 
+async def _refund_user_tokens_atomic(user_id: int, amount: float) -> None:
+    """Atomically refund `amount` tokens after an AI/media processing failure."""
+    refund_amount = round_tokens(amount)
+    if refund_amount <= 0:
+        return
+    try:
+        async with async_session_maker() as session:
+            await session.execute(
+                update(User)
+                .where(User.id == user_id)
+                .values(
+                    balance=cast(
+                        func.round(cast(func.coalesce(User.balance, 0.0) + refund_amount, Numeric(18, 4)), 4),
+                        Float,
+                    )
+                )
+            )
+            await session.commit()
+    except Exception:
+        payments_logger.exception("Failed to refund %s tokens for user_id=%s", refund_amount, user_id)
+
+
 async def _debit_user_tokens_atomic(
     session,
     bot: Bot,
@@ -4035,33 +4263,74 @@ async def _debit_user_tokens_atomic(
     *,
     notify_low_balance: bool = False,
 ) -> bool:
-    """Atomically deduct `cost` tokens using SQL CAS without overwriting concurrent updates."""
+    """Atomically deduct `cost` tokens using SQL CAS with float-drift protection."""
+    debit_cost = round_tokens(cost)
+    if debit_cost <= 0:
+        return True
+
+    rounded_remaining = cast(
+        func.round(
+            cast(
+                case(
+                    (User.balance - debit_cost < 0.0, 0.0),
+                    else_=User.balance - debit_cost,
+                ),
+                Numeric(18, 4),
+            ),
+            4,
+        ),
+        Float,
+    )
     debit_stmt = (
         update(User)
-        .where(User.id == user_id, User.balance >= cost)
-        .values(balance=User.balance - cost)
+        .where(User.id == user_id, User.balance + TOKEN_EPSILON >= debit_cost)
+        .values(balance=rounded_remaining)
         .returning(User.balance)
     )
     new_balance = (await session.execute(debit_stmt)).scalar_one_or_none()
     if new_balance is None:
+        fresh_balance = await session.scalar(select(User.balance).where(User.id == user_id))
+        bal_display = round_tokens(fresh_balance if fresh_balance is not None else user.balance)
         await message.answer(
-            f"❌ Недостаточно токенов. Стоимость сообщения: {cost}, твой баланс: {user.balance}",
+            f"❌ Недостаточно токенов. Стоимость сообщения: {debit_cost:g}, твой баланс: {bal_display:g}",
             reply_markup=kb.token_alert_keyboard(),
         )
         return False
 
+    new_balance_clean = round_tokens(new_balance)
+    should_send_low_alert = False
+    low_alert_text = None
     if notify_low_balance:
-        if new_balance <= low_balance_threshold and not user.low_balance_notified:
-            asyncio.create_task(bot.send_message(user_id, "⚠️ Баланс подходит к концу!"))
+        if new_balance_clean <= round_tokens(low_balance_threshold) + TOKEN_EPSILON and not user.low_balance_notified:
             await session.execute(
                 update(User).where(User.id == user_id).values(low_balance_notified=True)
             )
-        elif new_balance > low_balance_threshold and user.low_balance_notified:
+            should_send_low_alert = True
+            try:
+                from subscription_notifications import automatic_send_allowed, get_notification_text
+                if await automatic_send_allowed(session):
+                    low_alert_text = await get_notification_text(
+                        session,
+                        "notif_low_balance",
+                        DEFAULT_NOTIF_LOW_BALANCE,
+                        balance=f"{new_balance_clean:g}",
+                        threshold=f"{round_tokens(low_balance_threshold):g}",
+                    )
+            except Exception:
+                low_alert_text = "⚠️ Баланс подходит к концу!"
+        elif new_balance_clean > round_tokens(low_balance_threshold) + TOKEN_EPSILON and user.low_balance_notified:
             await session.execute(
                 update(User).where(User.id == user_id).values(low_balance_notified=False)
             )
 
     await session.commit()
+    if should_send_low_alert and low_alert_text and bot is not None:
+        async def _send_low_balance():
+            try:
+                await bot.send_message(user_id, low_alert_text, parse_mode="HTML")
+            except Exception:
+                pass
+        asyncio.create_task(_send_low_balance())
     return True
 
 
@@ -4080,6 +4349,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
         return
 
     persisted = False
+    debited_tokens = 0.0
     try:
         async with get_user_chat_lock(user_id):
             async with async_session_maker() as session:
@@ -4098,15 +4368,25 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                     await message.answer("⛔️ Ты заблокирован(а) администратором.")
                     return
 
+                current_slug = user.current_topic_slug or "free_session"
+                topic_obj = await session.scalar(select(Topic).where(Topic.slug == current_slug))
+                is_paid_topic = True if (topic_obj is None or topic_obj.is_paid) else False
+
                 pay_conf = await session.get(PaymentConfig, 1)
-                if not user.is_admin and pay_conf.mode != 'free':
+                if is_paid_topic and not user.is_admin and pay_conf and pay_conf.mode != 'free':
                     if pay_conf.mode == 'subscription':
-                        if not user.subscription_end or user.subscription_end < msk_now():
-                            await message.answer(
-                                "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
-                                reply_markup=kb.payment_alert_keyboard(),
+                        sub_conf = await session.get(SubscriptionConfig, 1)
+                        if sub_conf is None or sub_conf.subscriptions_enabled:
+                            user_sub = await session.scalar(
+                                select(UserSubscription).where(UserSubscription.user_id == user_id)
                             )
-                            return
+                            effective_end = user_sub.end_date if user_sub else user.subscription_end
+                            if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
+                                await message.answer(
+                                    "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
+                                    reply_markup=kb.payment_alert_keyboard(),
+                                )
+                                return
                     elif pay_conf.mode == 'token':
                         if not await _debit_user_tokens_atomic(
                             session,
@@ -4116,11 +4396,12 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                             pay_conf.cost_per_message,
                             pay_conf.low_balance_threshold,
                             message,
+                            notify_low_balance=True,
                         ):
                             return
+                        debited_tokens = round_tokens(pay_conf.cost_per_message)
 
                 # Resolve immutable snapshot ONCE before any network awaits
-                current_slug = user.current_topic_slug or "free_session"
                 current_did = await get_active_topic_dialogue_id(
                     session, user_id, current_slug, default=user.current_dialogue_id or 1
                 )
@@ -4182,6 +4463,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         session.add(ai_msg)
                         await session.commit()
 
+                    debited_tokens = 0.0
                     await send_ai_response(
                         message.chat.id,
                         response_text,
@@ -4190,14 +4472,19 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                     )
                 except Exception:
+                    if debited_tokens > 0:
+                        await _refund_user_tokens_atomic(user_id, debited_tokens)
+                        debited_tokens = 0.0
                     logger.exception("Photo processing failed")
-                    await message.answer("Не удалось обработать изображение. Попробуйте позже.")
+                    await message.answer("Не удалось обработать изображение. Попробуй позже.")
                 finally:
                     try:
                         await waiting.delete()
                     except Exception:
                         pass
     except Exception:
+        if debited_tokens > 0:
+            await _refund_user_tokens_atomic(user_id, debited_tokens)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise
@@ -4218,6 +4505,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
         return
 
     persisted = False
+    debited_tokens = 0.0
     try:
         async with get_user_chat_lock(user_id):
             async with async_session_maker() as session:
@@ -4236,15 +4524,25 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                     await message.answer("⛔️ Ты заблокирован(а) администратором.")
                     return
 
+                current_slug = user.current_topic_slug or "free_session"
+                topic_obj = await session.scalar(select(Topic).where(Topic.slug == current_slug))
+                is_paid_topic = True if (topic_obj is None or topic_obj.is_paid) else False
+
                 pay_conf = await session.get(PaymentConfig, 1)
-                if not user.is_admin and pay_conf.mode != 'free':
+                if is_paid_topic and not user.is_admin and pay_conf and pay_conf.mode != 'free':
                     if pay_conf.mode == 'subscription':
-                        if not user.subscription_end or user.subscription_end < msk_now():
-                            await message.answer(
-                                "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
-                                reply_markup=kb.payment_alert_keyboard(),
+                        sub_conf = await session.get(SubscriptionConfig, 1)
+                        if sub_conf is None or sub_conf.subscriptions_enabled:
+                            user_sub = await session.scalar(
+                                select(UserSubscription).where(UserSubscription.user_id == user_id)
                             )
-                            return
+                            effective_end = user_sub.end_date if user_sub else user.subscription_end
+                            if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
+                                await message.answer(
+                                    "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
+                                    reply_markup=kb.payment_alert_keyboard(),
+                                )
+                                return
                     elif pay_conf.mode == 'token':
                         if not await _debit_user_tokens_atomic(
                             session,
@@ -4254,10 +4552,11 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                             pay_conf.cost_per_message,
                             pay_conf.low_balance_threshold,
                             message,
+                            notify_low_balance=True,
                         ):
                             return
+                        debited_tokens = round_tokens(pay_conf.cost_per_message)
 
-                current_slug = user.current_topic_slug or "free_session"
                 current_did = await get_active_topic_dialogue_id(
                     session, user_id, current_slug, default=user.current_dialogue_id or 1
                 )
@@ -4312,6 +4611,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         session.add(ai_msg)
                         await session.commit()
 
+                    debited_tokens = 0.0
                     await send_ai_response(
                         message.chat.id,
                         response_text,
@@ -4320,14 +4620,19 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                     )
                 except Exception:
+                    if debited_tokens > 0:
+                        await _refund_user_tokens_atomic(user_id, debited_tokens)
+                        debited_tokens = 0.0
                     logger.exception("Audio transcription failed")
-                    await message.answer("Не удалось распознать аудио. Попробуйте позже.")
+                    await message.answer("Не удалось распознать аудио. Попробуй позже.")
                 finally:
                     try:
                         await waiting.delete()
                     except Exception:
                         pass
     except Exception:
+        if debited_tokens > 0:
+            await _refund_user_tokens_atomic(user_id, debited_tokens)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise
@@ -4370,6 +4675,7 @@ async def _process_chat_messages(
     user_prompt = messages_to_persist[-1]
     combined_user_text = "\n\n".join(messages_to_persist)
     persisted = False
+    debited_tokens = 0.0
 
     try:
         async with get_user_chat_lock(user_id):
@@ -4397,16 +4703,26 @@ async def _process_chat_messages(
                     await state.clear()
                     return
 
+                current_slug = user.current_topic_slug or "free_session"
+                topic_obj = await session.scalar(select(Topic).where(Topic.slug == current_slug))
+                is_paid_topic = True if (topic_obj is None or topic_obj.is_paid) else False
+
                 pay_conf = await session.get(PaymentConfig, 1)
 
-                if not user.is_admin and pay_conf.mode != 'free':
+                if is_paid_topic and not user.is_admin and pay_conf and pay_conf.mode != 'free':
                     if pay_conf.mode == 'subscription':
-                        if not user.subscription_end or user.subscription_end < msk_now():
-                            await message.answer(
-                                "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
-                                reply_markup=kb.payment_alert_keyboard(),
+                        sub_conf = await session.get(SubscriptionConfig, 1)
+                        if sub_conf is None or sub_conf.subscriptions_enabled:
+                            user_sub = await session.scalar(
+                                select(UserSubscription).where(UserSubscription.user_id == user_id)
                             )
-                            return
+                            effective_end = user_sub.end_date if user_sub else user.subscription_end
+                            if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
+                                await message.answer(
+                                    "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
+                                    reply_markup=kb.payment_alert_keyboard(),
+                                )
+                                return
 
                     elif pay_conf.mode == 'token':
                         if not await _debit_user_tokens_atomic(
@@ -4420,9 +4736,9 @@ async def _process_chat_messages(
                             notify_low_balance=True,
                         ):
                             return
+                        debited_tokens = round_tokens(pay_conf.cost_per_message)
 
                 # Resolve immutable snapshot ONCE before any network awaits
-                current_slug = user.current_topic_slug or "free_session"
                 current_did = await get_active_topic_dialogue_id(
                     session, user_id, current_slug, default=user.current_dialogue_id or 1
                 )
@@ -4466,11 +4782,22 @@ async def _process_chat_messages(
                     **ai_kwargs,
                 )
                 should_start_test, response_text = extract_test_start_directive(response_text)
+            except Exception:
+                if debited_tokens > 0:
+                    await _refund_user_tokens_atomic(user_id, debited_tokens)
+                    debited_tokens = 0.0
+                raise
             finally:
                 try:
                     await waiting_msg.delete()
                 except Exception:
                     pass
+
+            if response_text:
+                debited_tokens = 0.0
+            elif debited_tokens > 0:
+                await _refund_user_tokens_atomic(user_id, debited_tokens)
+                debited_tokens = 0.0
 
             async with async_session_maker() as session:
                 if response_text:
@@ -4501,6 +4828,8 @@ async def _process_chat_messages(
                     dialogue_id=snapshot.dialogue_id,
                 )
     except Exception:
+        if debited_tokens > 0:
+            await _refund_user_tokens_atomic(user_id, debited_tokens)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise
@@ -4575,7 +4904,12 @@ async def ref_balance(callback: CallbackQuery):
     async with async_session_maker() as session:
         user = await session.get(User, callback.from_user.id)
         balance = user.referral_balance if user and user.referral_balance else 0
-    await callback.message.answer(f"💰 Твой баланс: {balance} баллов.")
+        reserved = await get_active_reserved_points(session, callback.from_user.id)
+    available = max(0, balance - reserved)
+    text = f"💰 Твой баланс: {balance} баллов."
+    if reserved > 0:
+        text += f"\n⏳ Зарезервировано в неоплаченных заказах: {reserved} баллов (доступно: {available})."
+    await callback.message.answer(text)
     await callback.answer()
 
 
@@ -4607,7 +4941,9 @@ async def ref_view_list(callback: CallbackQuery):
 
     text = "👥 Твои рефералы:\n"
     for r in refs:
-        text += f"- {r.first_name} (@{r.username})\n"
+        display_name = r.first_name or f"Пользователь {r.id}"
+        username_part = f" (@{r.username})" if r.username else ""
+        text += f"- {display_name}{username_part}\n"
 
     await callback.message.answer(text)
     await callback.answer()
@@ -9446,11 +9782,13 @@ async def save_token_price(message: Message, state: FSMContext):
 
 
 @router.callback_query(F.data == "open_payment_menu")
-async def open_payment_menu(callback: CallbackQuery, bot: Bot):
+async def open_payment_menu(callback: CallbackQuery, bot: Bot, state: FSMContext | None = None):
+    if state is not None:
+        await state.clear()
     async with async_session_maker() as session:
         user = await session.get(User, callback.from_user.id)
         conf = await session.get(PaymentConfig, 1)
-        mode = conf.mode
+        mode = conf.mode if conf else "free"
         if mode == 'subscription':
             await _send_subscription_info(callback.from_user.id, callback.message.chat.id, bot)
             try:
@@ -9471,21 +9809,23 @@ async def open_payment_menu(callback: CallbackQuery, bot: Bot):
 
     if mode == 'token':
         text += (
-            f"\n\nБаланс токенов: <b>{user.balance if user else 0}</b>\n"
-            f"Стоимость 1 сообщения: {conf.cost_per_message} токенов."
+            f"\n\nБаланс токенов: <b>{round_tokens(user.balance) if user else 0:g}</b>\n"
+            f"Стоимость 1 сообщения: {round_tokens(conf.cost_per_message):g} токенов."
         )
     # ВАЖНО: Передаем media в функцию отправки
     await send_smart_content(
         callback,
         text,
         media,
-        await kb.configured_payment_main_keyboard(mode, user.balance, user.subscription_end),
+        await kb.configured_payment_main_keyboard(mode, user.balance if user else 0, user.subscription_end if user else None),
         bot,
     )
 
 
 @router.callback_query(F.data == "show_subscription_info")
-async def show_subscription_info(callback: CallbackQuery, bot: Bot):
+async def show_subscription_info(callback: CallbackQuery, bot: Bot, state: FSMContext | None = None):
+    if state is not None:
+        await state.clear()
     await _send_subscription_info(callback.from_user.id, callback.message.chat.id, bot)
     try:
         await callback.message.delete()
@@ -9495,7 +9835,9 @@ async def show_subscription_info(callback: CallbackQuery, bot: Bot):
 
 
 @router.callback_query(F.data == "show_subscription_info_from_chat")
-async def show_subscription_info_from_chat(callback: CallbackQuery, bot: Bot):
+async def show_subscription_info_from_chat(callback: CallbackQuery, bot: Bot, state: FSMContext | None = None):
+    if state is not None:
+        await state.clear()
     await _send_subscription_info(callback.from_user.id, callback.message.chat.id, bot)
     try:
         await callback.message.delete()
@@ -9517,6 +9859,7 @@ async def show_subscription_plans(callback: CallbackQuery):
         )
         is_admin_user = callback.from_user.id in OWNER_IDS or bool(user and user.is_admin)
         discount = _calculate_effective_discount(user.subscription if user else None, list(user.promo_codes or []), None) if user else 0
+        user_sub = user.subscription if user else None
 
     await send_smart_content(
         callback,
@@ -9526,6 +9869,8 @@ async def show_subscription_plans(callback: CallbackQuery):
             user_promos=list(user.promo_codes or []) if user else None,
             current_discount=discount,
             is_admin=is_admin_user,
+            user_sub=user_sub,
+            user_id=callback.from_user.id,
         )
     )
 
@@ -9537,7 +9882,11 @@ async def pay_buy_subscription(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("select_plan_"))
 async def process_plan_selection(callback: CallbackQuery):
-    plan_id = int(callback.data.split("_")[-1])
+    try:
+        plan_id = int(callback.data.split("_")[-1])
+    except (ValueError, IndexError):
+        await callback.answer("Тариф недоступен", show_alert=True)
+        return
 
     async with async_session_maker() as session:
         plan = await session.get(
@@ -9557,6 +9906,20 @@ async def process_plan_selection(callback: CallbackQuery):
                 selectinload(User.promo_codes).selectinload(PromoCode.applicable_plans),
             ]
         )
+        if not user:
+            await callback.answer("Профиль не найден. Нажми /start и попробуй снова.", show_alert=True)
+            return
+
+        is_admin_user = callback.from_user.id in OWNER_IDS or bool(user.is_admin)
+        eligible, reason = await check_plan_eligibility(
+            session,
+            user_id=callback.from_user.id,
+            plan=plan,
+            is_admin=is_admin_user,
+        )
+        if not eligible:
+            await callback.answer(reason or "Тариф недоступен.", show_alert=True)
+            return
 
         # Cancel any previous uncompleted pending choice intents for this user to release reservations
         # DO NOT cancel intents already handed to providers (telegram_pay or prodamus)
@@ -9582,7 +9945,7 @@ async def process_plan_selection(callback: CallbackQuery):
             end_date_str = format_msk(sub.end_date, "%d.%m.%Y %H:%M") if (sub and sub.end_date) else ""
             success_text = (
                 f"🎉 <b>Доступ к образовательной программе успешно активирован!</b>\n\n"
-                f"Тариф: <b>{plan.name}</b>\n"
+                f"Тариф: <b>{html.escape(plan.name or '')}</b>\n"
                 f"Оплачено баллами: <b>{intent.points_reserved}</b>\n"
                 f"К оплате: <b>0.00 RUB</b>\n"
             )
@@ -9592,21 +9955,44 @@ async def process_plan_selection(callback: CallbackQuery):
             await send_smart_content(callback, success_text, None, builder.as_markup())
             return
 
+        provider_markup = await kb.payment_provider_keyboard(plan_id, final_price, intent_token=intent.token)
+        # If only the "Назад" button is present, no payment provider is configured
+        has_provider_btn = any(
+            btn.callback_data and (btn.callback_data.startswith("pay_prodamus_") or btn.callback_data.startswith("pay_prov_sub_"))
+            for row in provider_markup.inline_keyboard
+            for btn in row
+        )
+        if not has_provider_btn:
+            await session.execute(
+                update(PaymentIntent)
+                .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
+                .values(status="cancelled")
+            )
+            await session.commit()
+            await callback.answer("Способы оплаты временно не настроены. Попробуй позже.", show_alert=True)
+            return
+
+        price_lines = [f"💰 Базовая стоимость: {intent.gross_amount:.2f} RUB"]
+        if intent.promo_discount_rub and intent.promo_discount_rub > 0:
+            price_lines.append(f"🎁 Скидка по промокоду: −{intent.promo_discount_rub:.2f} RUB")
+        if intent.points_reserved and intent.points_reserved > 0:
+            price_lines.append(f"⭐ Реферальные баллы: −{intent.points_reserved} RUB")
+        price_lines.append(f"💳 <b>К оплате: {final_price:.2f} RUB</b>")
+
         text = (
-            f"🎫 <b>Выбран тариф образовательной программы: {plan.name}</b>\n"
-            f"💰 Стоимость: {final_price:.2f} RUB\n"
+            f"🎫 <b>Выбран тариф образовательной программы: {html.escape(plan.name or '')}</b>\n"
+            + "\n".join(price_lines) + "\n"
             f"🗓 Срок: {duration_text}\n\n"
-            f"<i>{plan.description or ''}</i>\n\n"
+            f"<i>{html.escape(plan.description or '')}</i>\n\n"
             f"Выбери способ оплаты доступа:"
         )
         if plan.is_trial and plan.upgrades_to_plan:
             text += (
-                f"\n\nПосле пробного периода: {plan.upgrades_to_plan.name}"
+                f"\n\nПосле пробного периода: {html.escape(plan.upgrades_to_plan.name or '')}"
                 f" ({plan.upgrades_to_plan.price:.2f} RUB / {_duration_text(plan.upgrades_to_plan)})"
             )
 
-    await send_smart_content(callback, text, None,
-                             await kb.payment_provider_keyboard(plan_id, final_price, intent_token=intent.token))
+    await send_smart_content(callback, text, None, provider_markup)
 
 
 @router.callback_query(F.data == "pay_topup_balance")
@@ -9616,17 +10002,18 @@ async def pay_topup_balance(callback: CallbackQuery, state: FSMContext):
     builder = InlineKeyboardBuilder()
     builder.button(text="⬅️ Отмена", callback_data="open_payment_menu")
 
-    await callback.message.answer("Введи сумму пополнения в рублях (целое число):", reply_markup=builder.as_markup())
+    await callback.message.answer("Введи сумму пополнения в рублях (целое число от 10 до 500000):", reply_markup=builder.as_markup())
     await callback.answer()
 
 
 @router.message(PaymentStates.set_token_amount, ~F.text.startswith('/'))
 async def process_token_amount(message: Message, state: FSMContext):
     try:
-        amount = int(message.text)
-        if amount < 10: raise ValueError
-    except:
-        await message.answer("Минимальная сумма 10 рублей. Введи число.")
+        amount = int((message.text or "").strip())
+        if amount < 10 or amount > 500000:
+            raise ValueError
+    except ValueError:
+        await message.answer("Сумма должна быть целым числом от 10 до 500000 рублей. Попробуй ещё раз.")
         return
 
     await state.update_data(amount=amount)
@@ -9638,13 +10025,17 @@ async def process_token_amount(message: Message, state: FSMContext):
 async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bot: Bot):
     parts = callback.data.split("_")
 
-    if "sub" in parts:
-        prov_id = int(parts[3])
-        token_or_plan_id = "_".join(parts[4:])
-        action = 'sub'
-    else:
-        prov_id = int(parts[2])
-        action = 'token'
+    try:
+        if "sub" in parts:
+            prov_id = int(parts[3])
+            token_or_plan_id = "_".join(parts[4:])
+            action = 'sub'
+        else:
+            prov_id = int(parts[2])
+            action = 'token'
+    except (ValueError, IndexError):
+        await callback.answer("Некорректные параметры оплаты.", show_alert=True)
+        return
 
     async with async_session_maker() as session:
         prices = []
@@ -9652,12 +10043,18 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
         description = ""
         payload = ""
         amount_kops = 0
+        intent = None
+
+        provider = await session.get(PaymentProvider, prov_id)
+        if not provider or not provider.is_active or not (provider.provider_token or "").strip():
+            await callback.answer("Этот способ оплаты сейчас недоступен.", show_alert=True)
+            return
 
         if action == 'sub':
             intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token_or_plan_id))
             if intent:
-                plan = await session.get(SubscriptionPlan, intent.plan_id)
-                if not plan:
+                plan = await session.get(SubscriptionPlan, intent.plan_id) if intent.plan_id else None
+                if not plan and getattr(intent, "duration_value_snapshot", None) is None:
                     await callback.answer("Тариф не найден", show_alert=True)
                     return
                 if intent.user_id != callback.from_user.id:
@@ -9667,7 +10064,7 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                     await callback.answer(f"Заказ уже {intent.status}. Пожалуйста, выбери тариф заново.", show_alert=True)
                     return
                 now = msk_now()
-                if intent.expires_at and intent.expires_at < now:
+                if intent.expires_at and normalize_msk_naive(intent.expires_at) < now:
                     intent.status = "expired"
                     await session.commit()
                     await callback.answer("Срок действия предложения истёк, выбери тариф заново.", show_alert=True)
@@ -9712,39 +10109,48 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                 if not plan:
                     await callback.answer("Тариф не найден", show_alert=True)
                     return
+                user_obj = await session.get(User, callback.from_user.id)
+                is_admin_user = callback.from_user.id in OWNER_IDS or bool(user_obj and user_obj.is_admin)
+                eligible, reason = await check_plan_eligibility(
+                    session,
+                    user_id=callback.from_user.id,
+                    plan=plan,
+                    is_admin=is_admin_user,
+                )
+                if not eligible:
+                    await callback.answer(reason or "Тариф недоступен.", show_alert=True)
+                    return
                 intent = await create_payment_intent(session, callback.from_user.id, plan.id, provider="telegram_pay", bot=bot)
 
+            plan_name_disp = getattr(intent, "plan_name_snapshot", None) or (plan.name if plan else "Подписка")
+            dur_val = getattr(intent, "duration_value_snapshot", None) or (plan.duration_value if plan else 1)
+            dur_unit = getattr(intent, "duration_unit_snapshot", None) or (plan.duration_unit if plan else "days")
+            dur_disp = f"{dur_val} {'мес.' if dur_unit == 'months' else 'дн.'}"
+
             if intent.final_amount <= 0.0:
-                await callback.message.answer(f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен за счет баллов!")
+                await callback.message.answer(f"✅ Доступ к образовательной программе по тарифу «{plan_name_disp}» успешно оформлен за счет баллов!")
                 await callback.answer()
                 return
 
             amount_kops = int(round(intent.final_amount * 100))
-            title = f"Образовательная программа: {plan.name}"
-            description = f"Доступ к образовательной программе на {_duration_text(plan)}"
+            title = f"Образовательная программа: {plan_name_disp}"[:32]
+            description = f"Доступ к образовательной программе на {dur_disp}"
             payload = f"pi_{intent.token}"
 
         else:
-            data = await state.get_data()
-            rub_amount = data.get('amount', 100)
+            data = await state.get_data() if state is not None else {}
+            raw_amount = data.get("amount")
+            try:
+                rub_amount = int(raw_amount)
+            except (TypeError, ValueError):
+                rub_amount = 0
+            if rub_amount < 10 or rub_amount > 500000:
+                await callback.answer("Сумма пополнения не задана. Нажми «Пополнить баланс» и введи сумму заново.", show_alert=True)
+                return
             amount_kops = rub_amount * 100
-            title = "Пополнение баланса образовательной программы"
-            description = f"Пополнение на {rub_amount} RUB"
-            payload = f"token_{callback.from_user.id}_{rub_amount}"
-
-        provider = await session.get(PaymentProvider, prov_id)
-
-        if not provider:
-            if action == 'sub' and intent:
-                async with async_session_maker() as cleanup_session:
-                    await cleanup_session.execute(
-                        update(PaymentIntent)
-                        .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
-                        .values(status="cancelled")
-                    )
-                    await cleanup_session.commit()
-            await callback.answer("Ошибка провайдера", show_alert=True)
-            return
+            title = "Пополнение баланса"
+            description = f"Пополнение баланса на {rub_amount} RUB"
+            payload = f"token_{callback.from_user.id}_{rub_amount}_{secrets.token_hex(6)}"
 
         prices.append(LabeledPrice(label=title, amount=amount_kops))
 
@@ -9762,11 +10168,13 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                 title=title,
                 description=description,
                 provider_token=provider.provider_token,
-                currency="rub",
+                currency="RUB",
                 prices=prices,
                 start_parameter="pay",
                 payload=payload
             )
+            if action == 'token' and state is not None:
+                await state.clear()
         except TelegramBadRequest as e:
             if action == 'sub' and intent:
                 async with async_session_maker() as cleanup_session:
@@ -9784,16 +10192,16 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                 error_text,
             )
             if "PAYMENT_PROVIDER_INVALID" in error_text:
-                await callback.message.answer("⚠️ Извините, платежная система временно недоступна. Администратор уже уведомлен.")
+                await callback.message.answer("⚠️ Извини, платёжная система временно недоступна. Администратор уже уведомлён.")
                 for owner_id in OWNER_IDS:
                     try:
                         safe_prov = html.escape(provider.name or "")
                         await bot.send_message(owner_id, f"🚨 <b>КРИТИЧЕСКАЯ ОШИБКА ОПЛАТЫ!</b>\n\nПровайдер: {safe_prov}\nОшибка: Неверный токен (PAYMENT_PROVIDER_INVALID).\n\nЗамените токен в настройках!", parse_mode='HTML')
-                    except:
+                    except Exception:
                         pass
             else:
-                await callback.message.answer(f"⚠️ Ошибка при создании счета: {e}")
-        except Exception as e:
+                await callback.message.answer("⚠️ Не удалось создать счёт на оплату. Попробуй позже или выбери другой способ оплаты.")
+        except Exception:
             if action == 'sub' and intent:
                 async with async_session_maker() as cleanup_session:
                     await cleanup_session.execute(
@@ -9807,14 +10215,47 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                 callback.from_user.id,
                 provider.name,
             )
-            await callback.message.answer("Произошла неизвестная ошибка при оплате.")
+            await callback.message.answer("Произошла ошибка при создании счёта. Попробуй позже.")
 
     await callback.answer()
 
 
+def _parse_token_invoice_payload(payload: str) -> tuple[int, int] | None:
+    """Parse `token_<uid>_<rub>[_<nonce>]` strictly."""
+    parts = (payload or "").split("_")
+    if len(parts) < 3 or parts[0] != "token":
+        return None
+    try:
+        uid = int(parts[1])
+        rub = int(parts[2])
+    except (ValueError, TypeError):
+        return None
+    if uid <= 0 or rub <= 0:
+        return None
+    return uid, rub
+
+
+def _parse_legacy_sub_payload(payload: str) -> tuple[int, int | None] | None:
+    """Parse legacy `sub_<plan_id>[_<uid>]` strictly."""
+    parts = (payload or "").split("_")
+    if len(parts) < 2 or parts[0] != "sub":
+        return None
+    try:
+        plan_id = int(parts[1])
+        uid = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+    except (ValueError, TypeError):
+        return None
+    if plan_id <= 0:
+        return None
+    return plan_id, uid
+
+
 @router.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery, bot: Bot):
-    payload = pre_checkout_query.invoice_payload or ""
+    payload = (pre_checkout_query.invoice_payload or "").strip()
+    from_uid = pre_checkout_query.from_user.id if pre_checkout_query.from_user else None
+    currency = (pre_checkout_query.currency or "").upper()
+
     if payload.startswith("pi_"):
         token = payload[3:]
         async with async_session_maker() as session:
@@ -9833,106 +10274,619 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery, bot: Bot):
             if pre_checkout_query.total_amount != expected_amount:
                 await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная сумма счета.")
                 return
-            if (pre_checkout_query.currency or "").upper() != "RUB":
+            expected_currency = (getattr(intent, "currency", None) or "RUB").upper()
+            if currency != expected_currency:
                 await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная валюта счета.")
                 return
-            if pre_checkout_query.from_user and pre_checkout_query.from_user.id != intent.user_id:
+            if from_uid and from_uid != intent.user_id:
                 await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счет выставлен другому пользователю.")
                 return
 
             now = msk_now()
             if not intent.pre_checkout_approved_at:
-                if intent.expires_at and intent.expires_at <= now:
-                    intent.status = "expired"
+                if intent.expires_at and normalize_msk_naive(intent.expires_at) <= now:
+                    await session.execute(
+                        update(PaymentIntent)
+                        .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
+                        .values(status="expired")
+                    )
                     await session.commit()
-                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Срок действия счета истек. Пожалуйста, сформируйте новый счет.")
+                    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Срок действия счета истек. Сформируй новый счет.")
                     return
 
-            intent.status = "authorized"
-            intent.pre_checkout_approved_at = now
+            cas_res = await session.execute(
+                update(PaymentIntent)
+                .where(
+                    PaymentIntent.id == intent.id,
+                    PaymentIntent.status.in_(["pending", "authorized"]),
+                )
+                .values(status="authorized", pre_checkout_approved_at=now)
+            )
             await session.commit()
+            if cas_res.rowcount == 0:
+                await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счет уже обработан или отменен.")
+                return
             await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
             return
 
-    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+    if payload.startswith("token_"):
+        parsed = _parse_token_invoice_payload(payload)
+        if not parsed:
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Некорректный счет пополнения.")
+            return
+        target_uid, rub_amount = parsed
+        if from_uid and from_uid != target_uid:
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счет выставлен другому пользователю.")
+            return
+        if currency != "RUB":
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная валюта счета.")
+            return
+        if pre_checkout_query.total_amount != rub_amount * 100:
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная сумма счета.")
+            return
+        async with async_session_maker() as session:
+            user = await session.get(User, target_uid)
+            if not user:
+                await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Пользователь не найден.")
+                return
+        await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+        return
+
+    if payload.startswith("sub_"):
+        parsed_sub = _parse_legacy_sub_payload(payload)
+        if not parsed_sub:
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Некорректный счет подписки.")
+            return
+        plan_id, payload_uid = parsed_sub
+        if payload_uid and from_uid and from_uid != payload_uid:
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Счет выставлен другому пользователю.")
+            return
+        if currency != "RUB":
+            await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная валюта счета.")
+            return
+        async with async_session_maker() as session:
+            plan = await session.get(SubscriptionPlan, plan_id)
+            if not plan or not plan.is_active:
+                await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Тариф недоступен.")
+                return
+            expected_amount = int(round(plan.price * 100))
+            if pre_checkout_query.total_amount != expected_amount:
+                await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неверная сумма счета.")
+                return
+        await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+        return
+
+    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Неизвестный тип счета.")
+
+
+async def _notify_admins_telegram_reconciliation(bot: Bot, title: str, details: str) -> None:
+    if bot is None:
+        return
+    try:
+        admin_ids = await get_all_admin_ids()
+    except Exception:
+        admin_ids = list(OWNER_IDS)
+    for aid in set(admin_ids):
+        try:
+            await bot.send_message(aid, f"🚨 <b>{html.escape(title)}</b>\n\n{details}", parse_mode="HTML")
+        except Exception:
+            pass
 
 
 @router.message(F.successful_payment)
 async def process_successful_payment(message: Message, bot: Bot):
     payment = message.successful_payment
-    payload = payment.invoice_payload or ""
+    payload = (payment.invoice_payload or "").strip()
+    from_uid = message.from_user.id if message.from_user else None
+    tg_charge_id = (getattr(payment, "telegram_payment_charge_id", None) or "").strip()
+    prov_charge_id = (getattr(payment, "provider_payment_charge_id", None) or "").strip()
+    currency = (payment.currency or "").upper()
+    total_minor = int(getattr(payment, "total_amount", 0) or 0)
+    amount_rub = round(total_minor / 100.0, 2)
+
+    charge_dedup_key = (
+        f"tg_charge:{tg_charge_id}" if tg_charge_id
+        else (f"tg_prov:{prov_charge_id}" if prov_charge_id else None)
+    )
+    raw_tg_payload = {
+        "invoice_payload": payload,
+        "currency": currency,
+        "total_amount": total_minor,
+        "telegram_payment_charge_id": tg_charge_id,
+        "provider_payment_charge_id": prov_charge_id,
+        "from_user_id": from_uid,
+    }
+
     payments_logger.info(
-        "Successful Telegram payment: user_id=%s payload=%s amount=%s currency=%s provider_charge_id=%s",
-        message.from_user.id,
+        "Successful Telegram payment: user_id=%s payload=%s amount=%s currency=%s tg_charge_id=%s provider_charge_id=%s",
+        from_uid,
         payload,
-        payment.total_amount,
-        payment.currency,
-        payment.provider_payment_charge_id,
+        total_minor,
+        currency,
+        tg_charge_id or "-",
+        prov_charge_id or "-",
     )
 
     async with async_session_maker() as session:
+        # Global DB-level idempotency check by Telegram / provider charge ID BEFORE any credit!
+        if tg_charge_id:
+            existing_tx = await session.scalar(
+                select(Transaction).where(Transaction.telegram_payment_charge_id == tg_charge_id)
+            )
+            if existing_tx is not None:
+                payments_logger.info("Duplicate Telegram payment ignored (tg_charge_id=%s)", tg_charge_id)
+                return
+        if charge_dedup_key:
+            existing_tx = await session.scalar(
+                select(Transaction).where(Transaction.payment_key == charge_dedup_key)
+            )
+            if existing_tx is not None:
+                payments_logger.info("Duplicate Telegram payment ignored (payment_key=%s)", charge_dedup_key)
+                return
+
         if payload.startswith("pi_"):
             token = payload[3:]
             intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
-            if intent:
-                if intent.provider != "telegram_pay":
-                    payments_logger.error(
-                        "Telegram payment rejected: wrong provider for intent %s (provider=%s)",
-                        intent.token,
-                        intent.provider,
-                    )
-                    return
-                expected_amount = int(round(intent.final_amount * 100))
-                if payment.total_amount != expected_amount or (payment.currency or "").upper() != "RUB" or (message.from_user and message.from_user.id != intent.user_id):
-                    payments_logger.error(
-                        "Telegram payment mismatch: user_id=%s, intent_user=%s, total_amount=%s, expected=%s, currency=%s",
-                        message.from_user.id if message.from_user else None,
-                        intent.user_id,
-                        payment.total_amount,
-                        expected_amount,
-                        payment.currency,
-                    )
-                    return
-                if not (intent.pre_checkout_approved_at or intent.status == "authorized"):
-                    payments_logger.error(
-                        "Telegram payment rejected: intent %s not pre-checkout authorized",
-                        intent.token,
-                    )
-                    return
-                await settle_payment_intent(session, bot, intent, payment_charge_id=payment.provider_payment_charge_id or "")
+            if not intent:
+                rec_dedup = f"tg:unmatched_pi:{tg_charge_id or prov_charge_id or token}"
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="telegram_unmatched_review",
+                    event_dedup_key=rec_dedup,
+                    user_id=from_uid,
+                    intent_token=token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"PaymentIntent token={token} not found on successful_payment",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: заказ не найден",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• User ID: <code>{from_uid}</code>\n"
+                    f"• Token: <code>{html.escape(token)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>\n"
+                    f"Событие сохранено в очереди сверки.",
+                )
                 return
 
-        user = await session.get(User, message.from_user.id)
-        conf = await session.get(PaymentConfig, 1)
+            if intent.status == "paid" or intent.paid_at is not None:
+                same_charge = bool(
+                    (tg_charge_id and getattr(intent, "telegram_payment_charge_id", None) == tg_charge_id)
+                    or (prov_charge_id and intent.provider_payment_id == prov_charge_id)
+                    or (not tg_charge_id and not prov_charge_id)
+                )
+                if same_charge:
+                    return
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="duplicate_order_paid_review",
+                    event_dedup_key=f"tg:dup_paid:{tg_charge_id or prov_charge_id}:{token}",
+                    user_id=from_uid or intent.user_id,
+                    plan_id=intent.plan_id,
+                    intent_token=intent.token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Distinct Telegram charge arrived for already-paid intent {intent.token}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: повторная оплата оплаченного заказа",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{intent.token}</code>\n"
+                    f"• Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                )
+                return
+
+            if intent.provider != "telegram_pay":
+                payments_logger.error(
+                    "Telegram payment rejected: wrong provider for intent %s (provider=%s)",
+                    intent.token,
+                    intent.provider,
+                )
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="wrong_provider_review",
+                    event_dedup_key=f"tg:wrong_provider:{tg_charge_id or prov_charge_id or intent.token}",
+                    user_id=from_uid or intent.user_id,
+                    plan_id=intent.plan_id,
+                    intent_token=intent.token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Intent provider={intent.provider}, received via Telegram Pay",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: неверный провайдер заказа",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{intent.token}</code> (provider={html.escape(str(intent.provider))})\n"
+                    f"• User ID: <code>{from_uid}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                )
+                return
+
+            expected_amount = int(round(intent.final_amount * 100))
+            expected_currency = (getattr(intent, "currency", None) or "RUB").upper()
+            if total_minor != expected_amount or currency != expected_currency or (from_uid and from_uid != intent.user_id):
+                payments_logger.error(
+                    "Telegram payment mismatch: user_id=%s, intent_user=%s, total_amount=%s, expected=%s, currency=%s",
+                    from_uid,
+                    intent.user_id,
+                    total_minor,
+                    expected_amount,
+                    currency,
+                )
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="amount_mismatch_review",
+                    event_dedup_key=f"tg:mismatch:{tg_charge_id or prov_charge_id or intent.token}",
+                    user_id=from_uid or intent.user_id,
+                    plan_id=intent.plan_id,
+                    intent_token=intent.token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Expected {expected_amount} {expected_currency} for user={intent.user_id}, got {total_minor} {currency} from user={from_uid}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: несоответствие суммы/валюты/пользователя",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{intent.token}</code>\n"
+                    f"• Получено: <b>{amount_rub:.2f} {html.escape(currency)}</b> от <code>{from_uid}</code>\n"
+                    f"• Ожидалось: <b>{intent.final_amount:.2f} {expected_currency}</b> от <code>{intent.user_id}</code>",
+                )
+                return
+
+            if not (intent.pre_checkout_approved_at or intent.status == "authorized"):
+                payments_logger.error(
+                    "Telegram payment rejected: intent %s not pre-checkout authorized",
+                    intent.token,
+                )
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="unauthorized_payment_review",
+                    event_dedup_key=f"tg:unauth:{tg_charge_id or prov_charge_id or intent.token}",
+                    user_id=from_uid or intent.user_id,
+                    plan_id=intent.plan_id,
+                    intent_token=intent.token,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"successful_payment arrived for intent {intent.token} without pre_checkout authorization (status={intent.status})",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: оплата без pre_checkout",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Intent: <code>{intent.token}</code> (status={html.escape(str(intent.status))})\n"
+                    f"• User ID: <code>{from_uid}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>",
+                )
+                return
+
+            await settle_payment_intent(
+                session,
+                bot,
+                intent,
+                payment_charge_id=prov_charge_id or tg_charge_id,
+                telegram_charge_id=tg_charge_id,
+            )
+            return
+
+        if payload.startswith("token_"):
+            parsed_tok = _parse_token_invoice_payload(payload)
+            if not parsed_tok or not charge_dedup_key:
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="telegram_invalid_token_payment",
+                    event_dedup_key=f"tg:invalid_tok:{tg_charge_id or prov_charge_id or payload}:{total_minor}",
+                    user_id=from_uid,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Malformed token payload or missing charge_id: payload={payload}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: некорректное пополнение токенов",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Payload: <code>{html.escape(payload)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>",
+                )
+                return
+
+            payload_uid, rub_amount = parsed_tok
+            if (from_uid and from_uid != payload_uid) or currency != "RUB" or total_minor != rub_amount * 100:
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="amount_mismatch_review",
+                    event_dedup_key=f"tg:tok_mismatch:{charge_dedup_key}",
+                    user_id=from_uid or payload_uid,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Token topup mismatch: payload_uid={payload_uid}, from_uid={from_uid}, expected={rub_amount * 100} RUB, got={total_minor} {currency}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: несоответствие пополнения токенов",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Payload: <code>{html.escape(payload)}</code>\n"
+                    f"• Получено: <b>{amount_rub:.2f} {html.escape(currency)}</b> от <code>{from_uid}</code>",
+                )
+                return
+
+            user = await session.get(User, payload_uid)
+            conf = await session.get(PaymentConfig, 1)
+            if not user:
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="telegram_unmatched_review",
+                    event_dedup_key=f"tg:tok_no_user:{charge_dedup_key}",
+                    user_id=payload_uid,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency="RUB",
+                    details=f"User {payload_uid} not found for token topup",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: пользователь не найден при пополнении",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• User ID: <code>{payload_uid}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} RUB</b>",
+                )
+                return
+
+            tokens = round_tokens(rub_amount * (conf.currency_ratio if conf else 1.0))
+
+            # Atomic DB-level deduplication BEFORE crediting balance!
+            try:
+                async with session.begin_nested():
+                    session.add(Transaction(
+                        user_id=payload_uid,
+                        amount=total_minor,
+                        currency="RUB",
+                        provider=prov_charge_id or tg_charge_id or "TelegramPay",
+                        payment_source="telegram_token",
+                        payment_key=charge_dedup_key,
+                        telegram_payment_charge_id=tg_charge_id or None,
+                        provider_payment_charge_id=prov_charge_id or None,
+                        status="success",
+                    ))
+                    await session.flush()
+            except IntegrityError:
+                payments_logger.info("Duplicate token topup blocked by DB unique key: %s", charge_dedup_key)
+                return
+
+            await session.execute(
+                update(User)
+                .where(User.id == payload_uid)
+                .values(
+                    balance=cast(
+                        func.round(cast(func.coalesce(User.balance, 0.0) + tokens, Numeric(18, 4)), 4),
+                        Float,
+                    ),
+                    low_balance_notified=False,
+                )
+            )
+            # Commit BEFORE sending Telegram notification so notification failure never rolls back credit!
+            await session.commit()
+
+            try:
+                await message.answer(f"✅ Баланс пополнен на {tokens:g} токенов.")
+            except Exception:
+                payments_logger.exception("Failed to notify user %s after committed token topup", payload_uid)
+            return
 
         if payload.startswith("sub_"):
-            parts = payload.split("_")
-            plan_id = int(parts[1])
-            plan = await session.get(SubscriptionPlan, plan_id)
-            if plan:
-                intent = await create_payment_intent(session, message.from_user.id, plan.id, provider="telegram", bot=bot)
-                await settle_payment_intent(session, bot, intent, payment_charge_id=payment.provider_payment_charge_id or "")
+            parsed_sub = _parse_legacy_sub_payload(payload)
+            if not parsed_sub or not charge_dedup_key:
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="telegram_invalid_sub_payment",
+                    event_dedup_key=f"tg:invalid_sub:{tg_charge_id or prov_charge_id or payload}:{total_minor}",
+                    user_id=from_uid,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Malformed legacy sub payload or missing charge_id: payload={payload}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: некорректный legacy sub платёж",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Payload: <code>{html.escape(payload)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>",
+                )
                 return
 
-        elif payload.startswith("token_"):
-            parts = payload.split("_")
-            rub_amount = int(parts[2])
-            tokens = rub_amount * (conf.currency_ratio if conf else 1)
-            if user:
-                user.balance += tokens
-                user.low_balance_notified = False
-            await message.answer(f"✅ Баланс пополнен на {tokens} токенов.")
+            plan_id, payload_uid = parsed_sub
+            target_uid = from_uid or payload_uid
+            plan = await session.get(SubscriptionPlan, plan_id)
+            user = await session.get(User, target_uid) if target_uid else None
+            if (
+                not plan
+                or not user
+                or (payload_uid and from_uid and from_uid != payload_uid)
+                or currency != "RUB"
+                or total_minor != int(round(plan.price * 100))
+            ):
+                rec_ev, _ = await record_reconciliation_event(
+                    session,
+                    provider="telegram_pay",
+                    issue_type="amount_mismatch_review" if (plan and user) else "telegram_unmatched_review",
+                    event_dedup_key=f"tg:sub_invalid:{charge_dedup_key}",
+                    user_id=target_uid,
+                    plan_id=plan_id,
+                    provider_payment_id=tg_charge_id or prov_charge_id or None,
+                    amount=amount_rub,
+                    currency=currency or "RUB",
+                    details=f"Legacy sub payment validation failed: plan_id={plan_id}, expected={int(round(plan.price * 100)) if plan else None} RUB, got={total_minor} {currency}",
+                    payload=raw_tg_payload,
+                )
+                await session.commit()
+                await _notify_admins_telegram_reconciliation(
+                    bot,
+                    "Сверка Telegram Pay: несоответствие legacy sub платежа",
+                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Payload: <code>{html.escape(payload)}</code>\n"
+                    f"• User ID: <code>{target_uid}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>",
+                )
+                return
 
-        # Лог транзакции
-        txn = Transaction(
-            user_id=message.from_user.id,
-            amount=payment.total_amount,
-            currency=payment.currency,
-            provider=payment.provider_payment_charge_id,
-            status='success'
+            # Atomic DB-level dedup BEFORE granting access (and do NOT drain referral points!)
+            try:
+                async with session.begin_nested():
+                    session.add(Transaction(
+                        user_id=user.id,
+                        amount=total_minor,
+                        currency="RUB",
+                        provider=prov_charge_id or tg_charge_id or "TelegramPay",
+                        payment_source="telegram_legacy_sub",
+                        payment_key=charge_dedup_key,
+                        telegram_payment_charge_id=tg_charge_id or None,
+                        provider_payment_charge_id=prov_charge_id or None,
+                        status="success",
+                    ))
+                    await session.flush()
+            except IntegrityError:
+                payments_logger.info("Duplicate legacy sub payment blocked by DB unique key: %s", charge_dedup_key)
+                return
+
+            now = msk_now()
+            bind = session.get_bind()
+            dialect_name = bind.dialect.name if bind else ""
+            if dialect_name != "sqlite":
+                await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+                user_sub = await session.scalar(
+                    select(UserSubscription).where(UserSubscription.user_id == user.id).with_for_update()
+                )
+            else:
+                await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
+                user_sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user.id))
+
+            existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
+            end_date = _extend_subscription_end_date(existing_end, now, plan.duration_value, plan.duration_unit)
+            if user_sub:
+                user_sub.plan_id = plan.id
+                user_sub.start_date = user_sub.start_date if (existing_end and existing_end > now) else now
+                user_sub.end_date = end_date
+                user_sub.auto_renewal = False
+                user_sub.payment_provider = "TelegramPay"
+                user_sub.payment_attempt_count = 0
+                user_sub.last_payment_attempt = None
+            else:
+                session.add(UserSubscription(
+                    user_id=user.id,
+                    plan_id=plan.id,
+                    start_date=now,
+                    end_date=end_date,
+                    auto_renewal=False,
+                    payment_provider="TelegramPay",
+                    payment_attempt_count=0,
+                    discount_percent=0,
+                ))
+            user.subscription_end = end_date
+            if plan.is_trial:
+                session.add(TrialUsageHistory(user_id=user.id, plan_id=plan.id, used_at=now))
+
+            ref_notif = await grant_referral_payment_reward(
+                session,
+                bot,
+                paying_user_id=user.id,
+                amount=amount_rub,
+                source_payment_key=charge_dedup_key,
+                send_notification=False,
+            )
+            sub_config = await session.get(SubscriptionConfig, 1)
+            notify_admins = bool(sub_config and sub_config.notifications_enabled)
+            plan_name_disp = plan.name or f"Тариф #{plan.id}"
+            await session.commit()
+
+            if bot is not None:
+                try:
+                    await bot.send_message(
+                        user.id,
+                        f"✅ Доступ к образовательной программе по тарифу «{plan_name_disp}» успешно оформлен!\n"
+                        f"Действует до: {format_msk(end_date, '%d.%m.%Y %H:%M')} МСК.",
+                    )
+                except Exception:
+                    pass
+                if ref_notif:
+                    try:
+                        await bot.send_message(ref_notif["referrer_id"], ref_notif["text"], parse_mode="HTML")
+                    except Exception:
+                        pass
+                if notify_admins:
+                    for admin_id in set(await get_all_admin_ids()):
+                        try:
+                            await bot.send_message(
+                                admin_id,
+                                f"🔔 Новый платеж (TelegramPay)!\n\n"
+                                f"Пользователь: {user.id}\n"
+                                f"Тариф программы: {plan_name_disp}\n"
+                                f"Сумма: {amount_rub:.2f} руб.",
+                            )
+                        except Exception:
+                            pass
+            return
+
+        # Unknown payload -> ALWAYS persist for reconciliation so paid money is never silently lost!
+        rec_ev, _ = await record_reconciliation_event(
+            session,
+            provider="telegram_pay",
+            issue_type="telegram_unknown_payload_review",
+            event_dedup_key=f"tg:unknown:{tg_charge_id or prov_charge_id or payload}:{total_minor}",
+            user_id=from_uid,
+            provider_payment_id=tg_charge_id or prov_charge_id or None,
+            amount=amount_rub,
+            currency=currency or "RUB",
+            details=f"Unknown successful_payment payload: {payload}",
+            payload=raw_tg_payload,
         )
-        session.add(txn)
         await session.commit()
+        await _notify_admins_telegram_reconciliation(
+            bot,
+            "Сверка Telegram Pay: неизвестный payload платежа",
+            f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
+            f"• User ID: <code>{from_uid}</code>\n"
+            f"• Payload: <code>{html.escape(payload or '—')}</code>\n"
+            f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+        )
 
 
 async def admin_books_manager(event, page=0, state: FSMContext | None = None):
@@ -10355,7 +11309,11 @@ async def admin_add_plan_start(callback: CallbackQuery, state: FSMContext):
 @router.message(AdminStates.plan_name, ~F.text.startswith('/'))
 async def save_plan_name(message: Message, state: FSMContext):
     await clean_chat_after_input(message, state)
-    await state.update_data(p_name=message.text.strip())
+    p_name = (message.text or "").strip()
+    if not p_name:
+        await message.answer("❌ Название тарифа не может быть пустым. Введите название:")
+        return
+    await state.update_data(p_name=p_name)
 
     await state.set_state(AdminStates.plan_price)
     msg = await message.answer(
@@ -10468,8 +11426,30 @@ async def admin_toggle_plan(callback: CallbackQuery):
     await callback.answer()
 
 
+async def _check_plan_deletable(session, plan_id: int) -> tuple[bool, str | None]:
+    sub_count = await session.scalar(select(func.count(UserSubscription.id)).where(UserSubscription.plan_id == plan_id)) or 0
+    if sub_count:
+        return False, "На тарифе есть подписчики — удалить нельзя. Вместо удаления деактивируйте тариф."
+    intent_count = await session.scalar(select(func.count(PaymentIntent.id)).where(PaymentIntent.plan_id == plan_id)) or 0
+    if intent_count:
+        return False, "По тарифу есть заказы/история оплат — удалить нельзя. Вместо удаления деактивируйте тариф."
+    pmt_count = await session.scalar(select(func.count(ProdamusPayment.id)).where(ProdamusPayment.plan_id == plan_id)) or 0
+    if pmt_count:
+        return False, "По тарифу есть платежи Prodamus — удалить нельзя. Вместо удаления деактивируйте тариф."
+    upgrade_refs = await session.scalar(
+        select(func.count(SubscriptionPlan.id)).where(SubscriptionPlan.upgrades_to_plan_id == plan_id)
+    ) or 0
+    if upgrade_refs:
+        return False, "На этот тариф ссылается пробный тариф (автопереход). Сначала уберите связь."
+    return True, None
+
+
 async def _execute_legacy_plan_delete(callback: CallbackQuery, pid: int):
     async with async_session_maker() as session:
+        can_del, reason = await _check_plan_deletable(session, pid)
+        if not can_del:
+            await callback.answer(reason or "Тариф нельзя удалить.", show_alert=True)
+            return
         plan = await session.get(SubscriptionPlan, pid)
         if plan:
             await session.delete(plan)
@@ -10628,11 +11608,6 @@ async def admin_prodamus_keys(callback: CallbackQuery, state: FSMContext | None 
     if callback.data.endswith("_from_settings"):
         back_callback = "admin_prodamus_settings"
 
-    def _mask(value: str | None) -> str:
-        if not value:
-            return "не задан"
-        return value if len(value) <= 10 else f"{value[:4]}...{value[-4:]}"
-
     def _preview(value: str | None, limit: int = 120) -> str:
         if not value:
             return "не задан"
@@ -10642,9 +11617,10 @@ async def admin_prodamus_keys(callback: CallbackQuery, state: FSMContext | None 
     text = (
         "<b>Текущие ключи Prodamus</b>\n\n"
         f"URL формы: <code>{html.escape(config.prodamus_url or 'не задан')}</code>\n"
-        f"Секретный ключ: <code>{_mask(config.prodamus_secret_key)}</code>\n"
+        f"Секретный ключ: <code>{html.escape(mask_secret(config.prodamus_secret_key))}</code>\n"
         f"Контент / доступы для чека: <code>{html.escape(_preview(config.prodamus_paid_content))}</code>\n"
-        f"Telegram Pay Token (не обязателен для Prodamus): <code>{_mask(config.telegram_pay_token)}</code>"
+        f"Telegram Pay Token (не обязателен для Prodamus): <code>{html.escape(mask_secret(config.telegram_pay_token))}</code>\n\n"
+        "ℹ️ <i>URL вебхука Prodamus: <code>https://ваш_домен/webhooks/prodamus</code> (HTTP POST с подписью <code>Sign</code>).</i>"
     )
     await callback.message.edit_text(
         text,
@@ -10761,18 +11737,27 @@ async def admin_payment_stats(callback: CallbackQuery, state: FSMContext | None 
             )
         ).scalar() or 0.0
 
+        # Exclude prodamus/zero_cash Transaction rows to avoid double counting with ProdamusPayment
         total_telegram_revenue_minor = (
             await session.execute(
-                select(func.sum(Transaction.amount)).where(Transaction.status == "success")
+                select(func.sum(Transaction.amount)).where(
+                    Transaction.status == "success",
+                    or_(
+                        Transaction.payment_source.is_(None),
+                        Transaction.payment_source.notin_(["prodamus", "zero_cash"]),
+                    ),
+                )
             )
         ).scalar() or 0
-        total_telegram_revenue = float(total_telegram_revenue_minor or 0) / 100
+        total_telegram_revenue = float(total_telegram_revenue_minor or 0) / 100.0
 
         total_landing_revenue = (
             await session.execute(
                 select(func.sum(FunnelLanding.amount)).where(FunnelLanding.status == "paid")
             )
         ).scalar() or 0
+
+        open_reconciliation_count = await count_open_reconciliation_events(session)
 
         total_subscription_revenue = float(total_prodamus_revenue) + float(total_telegram_revenue)
         total_revenue = total_subscription_revenue + float(total_landing_revenue)
@@ -10803,7 +11788,8 @@ async def admin_payment_stats(callback: CallbackQuery, state: FSMContext | None 
         f"• Доход Telegram Pay / токены: {total_telegram_revenue:,.2f} руб.\n"
         f"• Доход с лендинга / покупок: {float(total_landing_revenue):,.2f} руб.\n"
         f"• Общий доход: {total_revenue:,.2f} руб.\n"
-        f"• Доход только по подпискам: {total_subscription_revenue:,.2f} руб.\n\n"
+        f"• Доход только по подпискам: {total_subscription_revenue:,.2f} руб.\n"
+        f"• ⚠️ Требуют сверки: {open_reconciliation_count}\n\n"
         f"📉 <b>Популярность тарифов (Активные):</b>\n"
     )
 
@@ -10813,9 +11799,18 @@ async def admin_payment_stats(callback: CallbackQuery, state: FSMContext | None 
     else:
         text += "• Нет активных тарифов\n"
 
+    stats_kb = InlineKeyboardBuilder()
+    rec_label = (
+        f"⚠️ Сверка платежей ({open_reconciliation_count})"
+        if open_reconciliation_count > 0
+        else "🔍 Сверка платежей (0)"
+    )
+    stats_kb.row(InlineKeyboardButton(text=rec_label, callback_data="admin_preconcile_0"))
+    stats_kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=back_callback))
+
     await callback.message.edit_text(
         text,
-        reply_markup=kb.back_to_previous_menu(back_callback),
+        reply_markup=stats_kb.as_markup(),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -10846,8 +11841,10 @@ async def process_welcome_bonus_days(message: Message, state: FSMContext, bot: B
     parent_callback = _admin_payment_settings_parent(current_screen)
     try:
         days = int(message.text.strip())
+        if days < 0:
+            raise ValueError
     except ValueError:
-        await message.answer("Введите целое число.")
+        await message.answer("Введите неотрицательное целое число (0 или больше).")
         return
 
     async with async_session_maker() as session:
@@ -10920,9 +11917,10 @@ async def process_single_payment_key(message: Message, state: FSMContext, bot: B
     text = (
         "<b>Текущие ключи Prodamus</b>\n\n"
         f"URL формы: <code>{html.escape(config.prodamus_url or 'не задан')}</code>\n"
-        f"Секретный ключ: <code>{(config.prodamus_secret_key[:4] + '...' + config.prodamus_secret_key[-4:]) if config.prodamus_secret_key and len(config.prodamus_secret_key) > 10 else (config.prodamus_secret_key or 'не задан')}</code>\n"
+        f"Секретный ключ: <code>{html.escape(mask_secret(config.prodamus_secret_key))}</code>\n"
         f"Контент / доступы для чека: <code>{html.escape(_preview(config.prodamus_paid_content))}</code>\n"
-        f"Telegram Pay Token (не обязателен для Prodamus): <code>{(config.telegram_pay_token[:4] + '...' + config.telegram_pay_token[-4:]) if config.telegram_pay_token and len(config.telegram_pay_token) > 10 else (config.telegram_pay_token or 'не задан')}</code>"
+        f"Telegram Pay Token (не обязателен для Prodamus): <code>{html.escape(mask_secret(config.telegram_pay_token))}</code>\n\n"
+        "ℹ️ <i>URL вебхука Prodamus: <code>https://ваш_домен/webhooks/prodamus</code> (HTTP POST с подписью <code>Sign</code>).</i>"
     )
     await bot.edit_message_text(
         text,
@@ -11080,6 +12078,22 @@ async def process_edit_plan_field(message: Message, state: FSMContext, bot: Bot)
         await message.answer("❌ Ошибка: Введите корректное значение.")
         return
 
+    if field == "name" and not str(new_value).strip():
+        await message.answer("❌ Название тарифа не может быть пустым.")
+        return
+    if field == "price" and float(new_value) < 0:
+        await message.answer("❌ Цена тарифа не может быть отрицательной.")
+        return
+    if field == "duration_value" and int(new_value) < 1:
+        await message.answer("❌ Длительность тарифа должна быть не меньше 1.")
+        return
+    if field == "trial_cooldown_days" and int(new_value) < 0:
+        await message.answer("❌ Повторный пробный период не может быть отрицательным.")
+        return
+    if field in ("prodamus_subscription_id", "prodamus_autopayments_limit") and new_value is not None and int(new_value) < 1:
+        await message.answer("❌ Значение должно быть положительным числом или «0» для сброса.")
+        return
+
     async with async_session_maker() as session:
         plan = await session.get(SubscriptionPlan, plan_id)
         if plan:
@@ -11093,9 +12107,9 @@ async def process_edit_plan_field(message: Message, state: FSMContext, bot: Bot)
 async def _execute_admin_delete_plan(callback: CallbackQuery, state: FSMContext | None, plan_id: int):
     await _clear_admin_navigation_state(state)
     async with async_session_maker() as session:
-        active_users = await session.scalar(select(func.count(UserSubscription.id)).where(UserSubscription.plan_id == plan_id))
-        if active_users:
-            await callback.answer("На тарифе есть активные подписчики, удалить нельзя.", show_alert=True)
+        can_del, reason = await _check_plan_deletable(session, plan_id)
+        if not can_del:
+            await callback.answer(reason or "Тариф нельзя удалить.", show_alert=True)
             return
         plan = await session.get(SubscriptionPlan, plan_id)
         if plan:
@@ -11115,10 +12129,10 @@ async def admin_delete_plan_new(callback: CallbackQuery, state: FSMContext | Non
         return
     if isinstance(callback, CallbackQuery):
         async with async_session_maker() as session:
-            active_users = await session.scalar(select(func.count(UserSubscription.id)).where(UserSubscription.plan_id == plan_id))
+            can_del, reason = await _check_plan_deletable(session, plan_id)
             plan = await session.get(SubscriptionPlan, plan_id)
-        if active_users:
-            await callback.answer("На тарифе есть активные подписчики, удалить нельзя.", show_alert=True)
+        if not can_del:
+            await callback.answer(reason or "Тариф нельзя удалить.", show_alert=True)
             return
         if not plan:
             await callback.answer("Тариф уже удалён.", show_alert=True)
@@ -11197,7 +12211,11 @@ async def admin_create_promo(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.set_promo_code, F.text)
 async def process_promo_code(message: Message, state: FSMContext, bot: Bot):
-    await state.update_data(code=normalize_promo_code(message.text))
+    norm = normalize_promo_code(message.text)
+    if not norm:
+        await message.answer("Код промокода не может быть пустым. Введите текст промокода:")
+        return
+    await state.update_data(code=norm)
     await state.set_state(AdminStates.set_promo_discount)
     data = await state.get_data()
     await message.delete()
@@ -11470,6 +12488,9 @@ async def process_edit_promo_field(message: Message, state: FSMContext, bot: Bot
     raw_value = message.text.strip()
     if field == "code":
         new_value = normalize_promo_code(raw_value)
+        if not new_value:
+            await message.answer("Код промокода не может быть пустым.")
+            return
     else:
         try:
             new_value = int(raw_value)
@@ -11508,7 +12529,9 @@ async def process_edit_promo_field(message: Message, state: FSMContext, bot: Bot
 @router.callback_query(F.data == "sub_enter_promo")
 async def sub_enter_promo(callback: CallbackQuery, state: FSMContext):
     await state.set_state(UserStates.awaiting_promo_code)
-    await callback.message.answer("Введи промокод:")
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⬅️ Отмена", callback_data="show_subscription_info_from_chat")
+    await callback.message.answer("Введи промокод:", reply_markup=builder.as_markup())
     await callback.answer()
 
 
@@ -11517,6 +12540,19 @@ async def process_user_promo_code(message: Message, state: FSMContext, bot: Bot)
     code_text = normalize_promo_code(message.text)
     now = msk_now()
     back_kb = kb.back_to_previous_menu("show_subscription_info_from_chat")
+    if not code_text:
+        await message.answer("❌ Промокод не может быть пустым. Попробуй ещё раз или нажми «Назад».", reply_markup=back_kb)
+        return
+
+    trial_activated = False
+    discount_banked = False
+    is_active_sub = False
+    promo_discount = 0
+    promo_free_days = 0
+    final_sub_end = None
+    notify_admins = False
+    user_ref_pc = ""
+
     async with async_session_maker() as session:
         promo = await session.scalar(
             select(PromoCode).where(
@@ -11528,6 +12564,11 @@ async def process_user_promo_code(message: Message, state: FSMContext, bot: Bot)
         if not promo:
             await message.answer("❌ Промокод не найден, истёк или недействителен. Попробуй ещё раз или нажми «Назад».", reply_markup=back_kb)
             return
+
+        bind = session.get_bind()
+        dialect_name = bind.dialect.name if bind else ""
+        if dialect_name != "sqlite":
+            await session.execute(select(User.id).where(User.id == message.from_user.id).with_for_update())
 
         user = await session.get(
             User,
@@ -11542,7 +12583,7 @@ async def process_user_promo_code(message: Message, state: FSMContext, bot: Bot)
             await message.answer("Не удалось найти профиль пользователя. Нажми /start и попробуй снова.", reply_markup=back_kb)
             return
         user_sub = user.subscription
-        if promo in user.promo_codes:
+        if any(p.id == promo.id for p in (user.promo_codes or [])):
             await state.clear()
             await message.answer("❌ Ты уже активировал(а) этот промокод.", reply_markup=back_kb)
             return
@@ -11551,102 +12592,161 @@ async def process_user_promo_code(message: Message, state: FSMContext, bot: Bot)
             await message.answer("❌ Этот промокод неактивен (0% скидки и 0 дней). Обратись к администратору.", reply_markup=back_kb)
             return
 
-        if promo not in user.promo_codes:
-            user.promo_codes.append(promo)
-        is_active_sub = user_sub and user_sub.end_date > now and user_sub.plan_id is not None
-        if not user_sub:
-            user_sub = UserSubscription(user_id=message.from_user.id, start_date=now, end_date=now, auto_renewal=False, payment_provider="Trial Promo", discount_percent=0)
-            session.add(user_sub)
+        is_active_sub = bool(
+            user_sub
+            and user_sub.end_date is not None
+            and normalize_msk_naive(user_sub.end_date) > now
+            and user_sub.plan_id is not None
+        )
+        # Do NOT burn promo usage when promo only grants free days and user already has an active paid plan
+        if promo.free_days > 0 and is_active_sub and promo.discount_percent == 0:
+            await state.clear()
+            await message.answer(
+                f"ℹ️ Этот промокод даёт пробный период ({promo.free_days} дн.). Активируй его после окончания текущего доступа к образовательной программе.",
+                reply_markup=back_kb,
+            )
+            return
 
-        trial_activated = False
-        discount_banked = False
-
-        if promo.free_days > 0:
-            if is_active_sub:
-                if promo.discount_percent == 0:
-                    await state.clear()
-                    await message.answer(
-                        f"ℹ️ Этот промокод даёт пробный период ({promo.free_days} дн.). Активируй его после окончания текущего доступа к образовательной программе.",
-                        reply_markup=back_kb
+        # 1. Atomically claim per-user activation via primary key (user_id, promo_code_id)
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    user_promo_association.insert().values(
+                        user_id=user.id,
+                        promo_code_id=promo.id,
                     )
-                    return
-                await message.answer(
-                    f"✅ Скидка {promo.discount_percent}% сохранена, но пробный период ({promo.free_days} дн.) нельзя активировать, пока у тебя есть другой активный платный доступ к образовательной программе."
                 )
-            else:
-                user_sub.plan_id = None
-                user_sub.start_date = user_sub.start_date if (user_sub.start_date and user_sub.start_date < now) else now
-                user_sub.end_date = _extend_subscription_end_date(user_sub.end_date, now, promo.free_days, "days")
-                user_sub.auto_renewal = False
-                user_sub.payment_provider = "Trial Promo"
-                user_sub.payment_method_id = None
-                user_sub.last_payment_attempt = None
-                user_sub.payment_attempt_count = 0
-                session.add(TrialUsageHistory(user_id=message.from_user.id, plan_id=None, used_at=now))
-                trial_activated = True
+                await session.flush()
+        except IntegrityError:
+            await state.clear()
+            await message.answer("❌ Ты уже активировал(а) этот промокод.", reply_markup=back_kb)
+            return
 
-        if promo.discount_percent > 0:
-            if promo.applies_to_all_plans and promo.discount_percent > user_sub.discount_percent:
-                user_sub.discount_percent = promo.discount_percent
-            discount_banked = True
-
-        result = await session.execute(
+        # 2. Atomically claim global usage quota BEFORE mutating subscription/access
+        claim_res = await session.execute(
             update(PromoCode)
-            .where(PromoCode.id == promo.id, PromoCode.times_used < PromoCode.max_uses)
+            .where(
+                PromoCode.id == promo.id,
+                PromoCode.is_active == True,
+                PromoCode.times_used < PromoCode.max_uses,
+            )
             .values(times_used=PromoCode.times_used + 1)
         )
-        if result.rowcount == 0:
+        if claim_res.rowcount == 0:
+            await session.rollback()
             await state.clear()
             await message.answer("❌ Промокод уже исчерпан. Попробуй другой.", reply_markup=back_kb)
             return
-        await session.refresh(promo)
-        user_ref_pc = f"{message.from_user.first_name or ''}"
-        if message.from_user.username:
-            user_ref_pc += f" (@{message.from_user.username})"
-        user_ref_pc += f" [id=<code>{message.from_user.id}</code>]"
-        logger.info(f"ПРОМОКОД | {user_ref_pc} | код={code_text} | скидка={promo.discount_percent}% | дней={promo.free_days}")
+
+        if dialect_name != "sqlite" and user_sub is not None:
+            user_sub = await session.scalar(
+                select(UserSubscription).where(UserSubscription.user_id == user.id).with_for_update()
+            )
+        if not user_sub:
+            user_sub = UserSubscription(
+                user_id=message.from_user.id,
+                start_date=now,
+                end_date=now,
+                auto_renewal=False,
+                payment_provider="Trial Promo",
+                discount_percent=0,
+            )
+            session.add(user_sub)
+
+        if promo.free_days > 0 and not is_active_sub:
+            user_sub.plan_id = None
+            user_sub.start_date = (
+                user_sub.start_date
+                if (user_sub.start_date and normalize_msk_naive(user_sub.start_date) < now)
+                else now
+            )
+            user_sub.end_date = _extend_subscription_end_date(
+                normalize_msk_naive(user_sub.end_date) if user_sub.end_date else None,
+                now,
+                promo.free_days,
+                "days",
+            )
+            user_sub.auto_renewal = False
+            user_sub.payment_provider = "Trial Promo"
+            user_sub.payment_method_id = None
+            user_sub.last_payment_attempt = None
+            user_sub.payment_attempt_count = 0
+            session.add(TrialUsageHistory(user_id=message.from_user.id, plan_id=None, used_at=now))
+            trial_activated = True
+
+        if promo.discount_percent > 0:
+            if promo.applies_to_all_plans and promo.discount_percent > (user_sub.discount_percent or 0):
+                user_sub.discount_percent = promo.discount_percent
+            discount_banked = True
+
+        promo_discount = int(promo.discount_percent or 0)
+        promo_free_days = int(promo.free_days or 0)
+
+        safe_first = html.escape(message.from_user.first_name or "")
+        safe_username = f" (@{html.escape(message.from_user.username)})" if message.from_user.username else ""
+        user_ref_pc = f"{safe_first}{safe_username} [id=<code>{message.from_user.id}</code>]"
 
         config = await _ensure_subscription_config(session)
-        if config.notifications_enabled:
-            for admin_id in await get_all_admin_ids():
-                try:
-                    await bot.send_message(
-                        admin_id,
-                        f"🎁 Активирован промокод «{code_text}»\nПользователь: {user_ref_pc}\nСкидка: {promo.discount_percent}%\nДней: {promo.free_days}",
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
+        notify_admins = bool(config.notifications_enabled)
 
-        user.subscription_end = user_sub.end_date if user_sub.end_date > now else None
+        effective_sub_end = normalize_msk_naive(user_sub.end_date) if user_sub.end_date else None
+        user.subscription_end = effective_sub_end if (effective_sub_end and effective_sub_end > now) else None
+        final_sub_end = user.subscription_end
+
+        # Commit ALL mutations BEFORE sending any Telegram messages!
         await session.commit()
 
+    logger.info(
+        "ПРОМОКОД | user_id=%s | код=%s | скидка=%s%% | дней=%s",
+        message.from_user.id,
+        code_text,
+        promo_discount,
+        promo_free_days,
+    )
+
+    if notify_admins:
+        safe_code = html.escape(code_text)
+        for admin_id in set(await get_all_admin_ids()):
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"🎁 Активирован промокод «{safe_code}»\nПользователь: {user_ref_pc}\nСкидка: {promo_discount}%\nДней: {promo_free_days}",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
     await state.clear()
-    if promo.free_days > 0 and trial_activated and discount_banked:
+    if promo_free_days > 0 and is_active_sub and discount_banked:
         await message.answer(
-            f"✅ Тебе начислен пробный период: <b>{promo.free_days} дн.</b> (до {format_msk(user.subscription_end, '%d.%m.%Y %H:%M')} МСК).\n\n"
-            f"🔥 Также тебе назначена скидка <b>{promo.discount_percent}%</b>! "
-            f"Она сохранится для всех автоплатежей, <b>если ты оформишь доступ к образовательной программе до окончания пробного периода</b>.",
-            parse_mode="HTML"
+            f"✅ Скидка <b>{promo_discount}%</b> сохранена! Пробный период ({promo_free_days} дн.) нельзя активировать, пока у тебя есть другой активный платный доступ к образовательной программе.",
+            parse_mode="HTML",
         )
-    elif promo.free_days > 0 and trial_activated:
+    elif promo_free_days > 0 and trial_activated and discount_banked:
+        await message.answer(
+            f"✅ Тебе начислен пробный период: <b>{promo_free_days} дн.</b> (до {format_msk(final_sub_end, '%d.%m.%Y %H:%M')} МСК).\n\n"
+            f"🔥 Также тебе назначена скидка <b>{promo_discount}%</b>! "
+            f"Она сохранится для всех автоплатежей, <b>если ты оформишь доступ к образовательной программе до окончания пробного периода</b>.",
+            parse_mode="HTML",
+        )
+    elif promo_free_days > 0 and trial_activated:
         await message.answer(
             f"✅ Пробный период успешно активирован!\n"
-            f"Тебе начислено: <b>{promo.free_days} бесплатных дней</b>.\n"
-            f"Доступ активен до: {format_msk(user.subscription_end, '%d.%m.%Y %H:%M')} МСК.",
-            parse_mode="HTML"
+            f"Тебе начислено: <b>{promo_free_days} бесплатных дней</b>.\n"
+            f"Доступ активен до: {format_msk(final_sub_end, '%d.%m.%Y %H:%M')} МСК.",
+            parse_mode="HTML",
         )
     elif discount_banked:
         if not is_active_sub:
             await message.answer(
-                f"✅ Скидка <b>{promo.discount_percent}%</b> сохранена!\n"
+                f"✅ Скидка <b>{promo_discount}%</b> сохранена!\n"
                 "Она будет автоматически применена при выборе тарифа образовательной программы и всех последующих автоплатежах.",
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
         else:
             await message.answer(
-                f"✅ Скидка <b>{promo.discount_percent}%</b> сохранена! Она будет применена при <b>следующем</b> продлении или смене тарифа.",
-                parse_mode="HTML"
+                f"✅ Скидка <b>{promo_discount}%</b> сохранена! Она будет применена при <b>следующем</b> продлении или смене тарифа.",
+                parse_mode="HTML",
             )
     await _send_subscription_info(message.from_user.id, message.chat.id, bot)
 
@@ -11656,7 +12756,8 @@ async def sub_toggle_renewal(callback: CallbackQuery, bot: Bot):
     async with async_session_maker() as session:
         config = await _ensure_subscription_config(session)
         user_sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == callback.from_user.id).options(selectinload(UserSubscription.plan)))
-        if not user_sub or not user_sub.plan:
+        now = msk_now()
+        if not user_sub or not user_sub.plan or not user_sub.end_date or normalize_msk_naive(user_sub.end_date) <= now:
             await callback.answer("Активный платный доступ к образовательной программе не найден.", show_alert=True)
             return
         if user_sub.payment_provider == "Prodamus" and user_sub.prodamus_subscription_id:
@@ -11665,7 +12766,7 @@ async def sub_toggle_renewal(callback: CallbackQuery, bot: Bot):
                     config,
                     subscription_id=user_sub.prodamus_subscription_id,
                     active_user=0,
-                    active_manager=1,
+                    active_manager=None,
                     profile_id=user_sub.prodamus_profile_id,
                     tg_user_id=callback.from_user.id,
                 )
@@ -11680,7 +12781,14 @@ async def sub_toggle_renewal(callback: CallbackQuery, bot: Bot):
                 )
                 return
         else:
-            user_sub.auto_renewal = not user_sub.auto_renewal
+            if user_sub.auto_renewal:
+                user_sub.auto_renewal = False
+            else:
+                await callback.answer(
+                    "Автопродление доступно только при оплате тарифа с автопродлением через Prodamus.",
+                    show_alert=True,
+                )
+                return
         await session.commit()
         state_text = "включено" if user_sub.auto_renewal else "выключено"
     await callback.answer(f"Автопродление {state_text}.", show_alert=True)
@@ -11689,6 +12797,64 @@ async def sub_toggle_renewal(callback: CallbackQuery, bot: Bot):
         await callback.message.delete()
     except Exception:
         pass
+
+
+@router.callback_query(F.data.startswith("cancel_payment_intent_"))
+async def cancel_payment_intent(callback: CallbackQuery):
+    token = callback.data[len("cancel_payment_intent_"):].strip()
+    if not token:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    async with async_session_maker() as session:
+        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
+        if not intent:
+            await callback.answer("Заказ не найден.", show_alert=True)
+            return
+        if intent.user_id != callback.from_user.id:
+            await callback.answer("Заказ принадлежит другому пользователю.", show_alert=True)
+            return
+        if intent.status == "paid":
+            await callback.answer("Заказ уже оплачен и не может быть отменён.", show_alert=True)
+            return
+        if intent.status in ("cancelled", "expired"):
+            await callback.answer("Заказ уже отменён.", show_alert=True)
+            return
+        cas_res = await session.execute(
+            update(PaymentIntent)
+            .where(
+                PaymentIntent.id == intent.id,
+                PaymentIntent.user_id == callback.from_user.id,
+                PaymentIntent.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        if cas_res.rowcount == 0:
+            await callback.answer("Заказ уже обработан.", show_alert=True)
+            return
+        order_num = f"pi_{intent.token}"
+        await session.execute(
+            update(ProdamusPayment)
+            .where(
+                or_(ProdamusPayment.order_id == order_num, ProdamusPayment.merchant_order_num == order_num),
+                ProdamusPayment.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        released_pts = int(intent.points_reserved or 0)
+        await session.commit()
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💳 Выбрать тариф", callback_data="sub_select_plan")
+    builder.button(text="⬅️ В главное меню", callback_data="back_to_main_menu_text")
+    builder.adjust(1)
+    msg = "❌ Заказ отменён."
+    if released_pts > 0:
+        msg += f"\n⭐ Зарезервированные реферальные баллы ({released_pts}) возвращены на твой баланс."
+    try:
+        await callback.message.edit_text(msg, reply_markup=builder.as_markup())
+    except Exception:
+        await callback.message.answer(msg, reply_markup=builder.as_markup())
+    await callback.answer("Заказ отменён")
 
 
 @router.callback_query(F.data.startswith("pay_prodamus_"))
@@ -11714,7 +12880,7 @@ async def pay_prodamus(callback: CallbackQuery):
                 await callback.answer(f"Заказ уже {intent.status}. Пожалуйста, выбери тариф заново.", show_alert=True)
                 return
             now = msk_now()
-            if intent.expires_at and intent.expires_at < now:
+            if intent.expires_at and normalize_msk_naive(intent.expires_at) < now:
                 intent.status = "expired"
                 await session.commit()
                 await callback.answer("Срок действия заказа истёк, выбери тариф заново.", show_alert=True)
@@ -11736,12 +12902,35 @@ async def pay_prodamus(callback: CallbackQuery):
             except Exception:
                 plan = None
 
+            if plan:
+                user_obj = await session.get(User, callback.from_user.id)
+                is_admin_user = callback.from_user.id in OWNER_IDS or bool(user_obj and user_obj.is_admin)
+                eligible, reason = await check_plan_eligibility(
+                    session,
+                    user_id=callback.from_user.id,
+                    plan=plan,
+                    is_admin=is_admin_user,
+                )
+                if not eligible:
+                    await callback.answer(reason or "Тариф недоступен.", show_alert=True)
+                    return
+
         if not plan or not config.prodamus_url or not config.prodamus_secret_key:
             await callback.answer("Prodamus не настроен полностью.", show_alert=True)
             return
 
         target_plan = plan.upgrades_to_plan if plan.is_trial and plan.upgrades_to_plan else plan
-        if target_plan.allow_auto_renewal and not target_plan.prodamus_subscription_id:
+        eff_allow_renewal = (
+            bool(intent.allow_auto_renewal_snapshot)
+            if (intent is not None and getattr(intent, "allow_auto_renewal_snapshot", None) is not None)
+            else bool(target_plan.allow_auto_renewal)
+        )
+        eff_target_sub_id = (
+            getattr(intent, "prodamus_subscription_id_snapshot", None)
+            if (intent is not None and getattr(intent, "prodamus_subscription_id_snapshot", None) is not None)
+            else target_plan.prodamus_subscription_id
+        )
+        if eff_allow_renewal and not eff_target_sub_id:
             await callback.answer("Для тарифа не задан код подписки в Prodamus.", show_alert=True)
             return
 
@@ -11783,23 +12972,38 @@ async def pay_prodamus(callback: CallbackQuery):
             builder = InlineKeyboardBuilder()
             builder.button(text="⬅️ Главное меню", callback_data="back_to_main_menu_text")
             await callback.message.edit_text(
-                f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен за счет баллов!",
-                reply_markup=builder.as_markup()
+                f"✅ Доступ к образовательной программе по тарифу «{html.escape(plan.name or '')}» успешно оформлен за счет баллов!",
+                reply_markup=builder.as_markup(),
+                parse_mode="HTML",
             )
             await callback.answer()
             return
 
-        final_price = float(intent.final_amount)
+        final_price = round(float(intent.final_amount), 2)
         order_id = f"pi_{intent.token}"
         intent_token = str(intent.token)
         intent_id = int(intent.id)
-        target_sub_id = target_plan.prodamus_subscription_id
-        target_autopay_limit = target_plan.prodamus_autopayments_limit
-        is_trial = bool(plan.is_trial)
-        plan_duration_value = int(plan.duration_value) if plan.duration_value else 0
+        target_sub_id = eff_target_sub_id if eff_allow_renewal else target_plan.prodamus_subscription_id
+        target_autopay_limit = (
+            getattr(intent, "prodamus_autopayments_limit_snapshot", None)
+            if (getattr(intent, "prodamus_autopayments_limit_snapshot", None) is not None)
+            else target_plan.prodamus_autopayments_limit
+        )
+        is_trial = (
+            bool(intent.is_trial_snapshot)
+            if getattr(intent, "is_trial_snapshot", None) is not None
+            else bool(plan.is_trial)
+        )
+        plan_duration_value = int(
+            getattr(intent, "duration_value_snapshot", None) or plan.duration_value or 0
+        )
+        plan_duration_unit = str(
+            getattr(intent, "duration_unit_snapshot", None) or plan.duration_unit or "days"
+        )
         plan_id = int(plan.id)
-        plan_name = str(plan.name)
+        plan_name = str(getattr(intent, "plan_name_snapshot", None) or plan.name)
         target_plan_name = str(target_plan.name)
+        target_plan_base_price = round(float(target_plan.price or 0.0), 2)
         prodamus_url = str(config.prodamus_url or "").strip()
         prodamus_secret_key = str(config.prodamus_secret_key or "").strip()
         prodamus_paid_content = (config.prodamus_paid_content or "").strip()
@@ -11813,6 +13017,8 @@ async def pay_prodamus(callback: CallbackQuery):
                 plan_id=plan_id,
                 amount=final_price,
                 order_id=order_id,
+                merchant_order_num=order_id,
+                currency="RUB",
                 prodamus_subscription_id=target_sub_id,
                 event_type="link_created",
                 status="pending",
@@ -11826,31 +13032,44 @@ async def pay_prodamus(callback: CallbackQuery):
                 )
 
     try:
-        payload = {
+        payload: dict[str, object] = {
             "do": "pay",
             "order_id": order_id,
-            "products": [{
-                "name": target_plan_name,
-                "price": final_price,
-                "quantity": 1,
-                "type": "service",
-            }],
-            "order_sum": final_price,
+            "currency": "rub",
             "customer_extra": f"pi_token={intent_token};user_id={callback.from_user.id};plan_id={plan_id}",
         }
         if prodamus_paid_content:
             payload["paid_content"] = prodamus_paid_content
+
         if target_sub_id:
-            payload["subscription"] = target_sub_id
-        if target_sub_id and target_autopay_limit:
-            payload["subscription_limit_autopayments"] = target_autopay_limit
-        if target_sub_id and is_trial and plan_duration_value > 0:
-            payload["subscription_demo_period"] = plan_duration_value
+            # Per official Prodamus docs: when `subscription` is passed, `products` is ignored;
+            # first-payment discount (promo/points/trial price) must be sent via `discount_value`,
+            # and `subscription_demo_period` is strictly in DAYS.
+            payload["subscription"] = str(target_sub_id)
+            first_payment_discount = round(max(0.0, target_plan_base_price - final_price), 2)
+            if first_payment_discount > 0:
+                payload["discount_value"] = f"{first_payment_discount:.2f}"
+            if target_autopay_limit:
+                payload["subscription_limit_autopayments"] = str(target_autopay_limit)
+            if is_trial and plan_duration_value > 0:
+                demo_days = plan_duration_value * 30 if plan_duration_unit == "months" else plan_duration_value
+                payload["subscription_demo_period"] = str(demo_days)
+        else:
+            payload["products"] = [{
+                "name": target_plan_name,
+                "price": f"{final_price:.2f}",
+                "quantity": "1",
+                "type": "service",
+            }]
+            payload["order_sum"] = f"{final_price:.2f}"
+            payload["payments_limit"] = "1"
+
         payload["signature"] = _build_prodamus_signature(payload, prodamus_secret_key)
         query = urlencode(_flatten_prodamus_query("", payload))
         pay_url = f"{prodamus_url}{'&' if '?' in prodamus_url else '?'}{query}"
         builder = InlineKeyboardBuilder()
         builder.button(text="💳 Оплатить через Prodamus", url=pay_url)
+        builder.button(text="❌ Отменить заказ", callback_data=f"cancel_payment_intent_{intent_token}")
         builder.button(text="⬅️ Назад", callback_data=f"select_plan_{plan_id}")
         builder.adjust(1)
         await callback.message.edit_text(
@@ -11958,9 +13177,19 @@ async def _render_payment_log(callback: CallbackQuery, page: int, filter_key: st
     if filter_key not in _PLOG_FILTERS:
         filter_key = "all"
 
+    async with async_session_maker() as session:
+        open_rec_count = await count_open_reconciliation_events(session)
+
+    rec_button_label = (
+        f"⚠️ Сверка платежей ({open_rec_count})"
+        if open_rec_count > 0
+        else "🔍 Сверка платежей (0)"
+    )
+
     def empty_log_keyboard():
         builder = InlineKeyboardBuilder()
         builder.row(*kb.standard_pagination_row(0, 1, lambda target: f"admin_plog_{target}_{filter_key}"))
+        builder.row(InlineKeyboardButton(text=rec_button_label, callback_data="admin_preconcile_0"))
         builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_payment_settings"))
         return builder.as_markup()
 
@@ -12030,10 +13259,227 @@ async def _render_payment_log(callback: CallbackQuery, page: int, filter_key: st
         total_pages,
         lambda target: f"admin_plog_{target}_{filter_key}",
     ))
-
+    builder.row(InlineKeyboardButton(text=rec_button_label, callback_data="admin_preconcile_0"))
     builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_payment_settings"))
     await callback.message.edit_text(filtered_text, reply_markup=builder.as_markup(), parse_mode="HTML")
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_preconcile_view_"))
+async def admin_reconciliation_view(callback: CallbackQuery, state: FSMContext | None = None):
+    if not await require_permission(callback, AdminPermission.PAYMENTS, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+    parts = callback.data.split("_")
+    try:
+        event_id = int(parts[3])
+        page = int(parts[4]) if len(parts) > 4 else 0
+    except (ValueError, IndexError):
+        await callback.answer("Событие не найдено.", show_alert=True)
+        return
+
+    async with async_session_maker() as session:
+        ev = await session.get(PaymentReconciliationEvent, event_id)
+
+    if not ev:
+        await callback.answer("Событие сверки не найдено.", show_alert=True)
+        await _render_admin_reconciliation_list(callback, page)
+        return
+
+    amount_str = f"{ev.amount:.2f} {ev.currency or 'RUB'}" if ev.amount is not None else "—"
+    payload_preview = (ev.redacted_payload or "")[:400]
+    text = (
+        f"🔍 <b>Событие сверки #{ev.id}</b>\n\n"
+        f"• Статус: <code>{html.escape(ev.status)}</code>\n"
+        f"• Провайдер: <code>{html.escape(ev.provider)}</code>\n"
+        f"• Тип проблемы: <code>{html.escape(ev.issue_type)}</code>\n"
+        f"• Сумма: <b>{html.escape(amount_str)}</b>\n"
+        f"• User ID: <code>{ev.user_id or 'не определён'}</code>\n"
+        f"• Plan ID: <code>{ev.plan_id or 'не определён'}</code>\n"
+        f"• Intent token: <code>{html.escape(ev.intent_token or '—')}</code>\n"
+        f"• Prodamus order_id: <code>{html.escape(ev.prodamus_order_id or '—')}</code>\n"
+        f"• Merchant order_num: <code>{html.escape(ev.merchant_order_num or '—')}</code>\n"
+        f"• Provider payment ID: <code>{html.escape(ev.provider_payment_id or '—')}</code>\n"
+        f"• Дата: {format_msk(ev.created_at, '%d.%m.%Y %H:%M')} МСК\n"
+    )
+    if ev.details:
+        text += f"\n<b>Детали:</b>\n{html.escape(ev.details[:500])}\n"
+    if ev.resolution_note:
+        text += f"\n<b>Решение:</b> {html.escape(ev.resolution_note[:300])}\n"
+    if payload_preview:
+        text += f"\n<b>Payload (обезличен):</b>\n<code>{html.escape(payload_preview)}</code>"
+
+    builder = InlineKeyboardBuilder()
+    if ev.status == "open":
+        if ev.issue_type != "demo_payment_ignored" and (ev.intent_token or (ev.user_id and ev.plan_id)):
+            builder.row(InlineKeyboardButton(
+                text="✅ Восстановить и выдать доступ",
+                callback_data=f"confirm_admin_preconcile_recover_{ev.id}_{page}",
+            ))
+        if ev.user_id or ev.intent_token or ev.provider_payment_id:
+            builder.row(InlineKeyboardButton(
+                text="💸 Зафиксировать возврат (отозвать доступ)",
+                callback_data=f"confirm_admin_preconcile_refund_{ev.id}_{page}",
+            ))
+        builder.row(InlineKeyboardButton(
+            text="🗑 Закрыть без начисления",
+            callback_data=f"confirm_admin_preconcile_ignore_{ev.id}_{page}",
+        ))
+    builder.row(InlineKeyboardButton(text="⬅️ К списку сверки", callback_data=f"admin_preconcile_{page}"))
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("confirm_admin_preconcile_"))
+async def confirm_admin_reconciliation_action(callback: CallbackQuery, state: FSMContext | None = None):
+    if not await require_permission(callback, AdminPermission.PAYMENTS, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+    parts = callback.data.split("_")
+    try:
+        action = parts[3]
+        event_id = int(parts[4])
+        page = int(parts[5]) if len(parts) > 5 else 0
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+
+    prompts = {
+        "recover": f"Восстановить платёж #{event_id} и выдать пользователю доступ? Операция защищена от дублей.",
+        "refund": f"Зафиксировать возврат по событию #{event_id}, отозвать активный доступ и сторнировать реферальную награду?",
+        "ignore": f"Закрыть событие сверки #{event_id} без выдачи доступа и без финансовых изменений?",
+    }
+    if action not in prompts:
+        await callback.answer("Неизвестное действие.", show_alert=True)
+        return
+
+    await _ask_admin_confirmation(
+        callback,
+        prompts[action],
+        f"confirmed_admin_preconcile_{action}_{event_id}_{page}",
+        f"admin_preconcile_view_{event_id}_{page}",
+    )
+
+
+@router.callback_query(F.data.startswith("confirmed_admin_preconcile_"))
+async def confirmed_admin_reconciliation_action(callback: CallbackQuery, state: FSMContext | None = None):
+    if not await require_permission(callback, AdminPermission.PAYMENTS, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+    parts = callback.data.split("_")
+    try:
+        action = parts[3]
+        event_id = int(parts[4])
+        page = int(parts[5]) if len(parts) > 5 else 0
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+
+    admin_id = callback.from_user.id
+    if action == "recover":
+        async with async_session_maker() as session:
+            ok, msg = await recover_reconciliation_event(
+                session,
+                callback.bot,
+                event_id=event_id,
+                admin_id=admin_id,
+            )
+        await callback.answer(msg[:190], show_alert=True)
+    elif action == "refund":
+        async with async_session_maker() as session:
+            ev = await session.get(PaymentReconciliationEvent, event_id)
+            if not ev or ev.status != "open":
+                await callback.answer("Запись уже обработана или не найдена.", show_alert=True)
+                await _render_admin_reconciliation_list(callback, page)
+                return
+            await process_payment_refund(
+                session,
+                provider=ev.provider,
+                payment_key=ev.provider_payment_id or ev.prodamus_order_id or ev.event_dedup_key,
+                user_id=ev.user_id,
+                prodamus_order_id=ev.prodamus_order_id,
+                merchant_order_num=ev.merchant_order_num,
+                intent_token=ev.intent_token,
+                amount=ev.amount,
+                currency=ev.currency or "RUB",
+                reason=f"manual_refund_by_admin_{admin_id}",
+                revoke_access=True,
+            )
+            await resolve_reconciliation_event(
+                session,
+                event_id=event_id,
+                admin_id=admin_id,
+                new_status="resolved_refunded",
+                note=f"Refund recorded by admin {admin_id}",
+            )
+            await session.commit()
+        await callback.answer("Возврат зафиксирован, доступ отозван.", show_alert=True)
+    elif action == "ignore":
+        async with async_session_maker() as session:
+            ok = await resolve_reconciliation_event(
+                session,
+                event_id=event_id,
+                admin_id=admin_id,
+                new_status="resolved_ignored",
+                note=f"Closed without grant by admin {admin_id}",
+            )
+            await session.commit()
+        await callback.answer("Запись закрыта." if ok else "Запись уже обработана.", show_alert=True)
+    else:
+        await callback.answer("Неизвестное действие.", show_alert=True)
+        return
+
+    await _render_admin_reconciliation_list(callback, page)
+
+
+async def _render_admin_reconciliation_list(callback: CallbackQuery, page: int = 0):
+    page_size = 8
+    async with async_session_maker() as session:
+        total_open = await count_open_reconciliation_events(session)
+        total_all = await session.scalar(select(func.count(PaymentReconciliationEvent.id))) or 0
+        total_pages = max(1, math.ceil(total_all / page_size)) if total_all else 1
+        page = max(0, min(page, total_pages - 1))
+        events = (
+            await session.execute(
+                select(PaymentReconciliationEvent)
+                .order_by(
+                    case((PaymentReconciliationEvent.status == "open", 0), else_=1),
+                    PaymentReconciliationEvent.id.desc(),
+                )
+                .offset(page * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+
+    lines = [
+        f"🔍 <b>Сверка платежей</b> (открытых: {total_open}, всего: {total_all})",
+        "Здесь фиксируются несопоставленные оплаты, расхождения сумм/валют, поздние списания и возвраты.",
+        "",
+    ]
+    builder = InlineKeyboardBuilder()
+    for ev in events:
+        marker = "🔴" if ev.status == "open" else "✅"
+        amt = f"{ev.amount:.0f} {ev.currency or 'RUB'}" if ev.amount is not None else "—"
+        label = f"{marker} #{ev.id} · {ev.provider} · {ev.issue_type} · {amt}"[:60]
+        builder.row(InlineKeyboardButton(text=label, callback_data=f"admin_preconcile_view_{ev.id}_{page}"))
+
+    if not events:
+        lines.append("Необработанных расхождений нет.")
+
+    builder.row(*kb.standard_pagination_row(page, total_pages, lambda target: f"admin_preconcile_{target}"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_payment_settings"))
+    await callback.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_preconcile_"))
+async def admin_reconciliation_list(callback: CallbackQuery, state: FSMContext | None = None):
+    if not await require_permission(callback, AdminPermission.PAYMENTS, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+    parts = callback.data.split("_")
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    await _render_admin_reconciliation_list(callback, page)
 
 
 @router.callback_query(F.data.in_({"noop", "ignore"}))
@@ -13593,18 +15039,18 @@ async def admin_webhook_settings(event, state: FSMContext | None = None):
         conf = await session.get(BotConfig, 1)
 
     enabled_text = "✅ Включён" if conf.webhook_enabled else "❌ Выключен"
-    secret_display = conf.webhook_secret[:8] + "…" if conf.webhook_secret and len(conf.webhook_secret) > 8 else (conf.webhook_secret or "не задан")
+    secret_display = mask_secret(conf.webhook_secret)
     port = conf.webhook_port or 8081
     text = (
         f"🌐 <b>Прием уведомлений об оплате</b>\n\n"
-        f"Статус: <b>{enabled_text}</b>\n"
-        f"🔑 Секретный код: <code>{secret_display}</code>\n"
-        f"🔌 Порт: <b>{port}</b>\n\n"
+        f"Статус вебхука лендинга: <b>{enabled_text}</b>\n"
+        f"🔑 Секретный код: <code>{html.escape(secret_display)}</code>\n"
+        f"🔌 Порт HTTP-сервера: <b>{port}</b>\n\n"
 
         f"<b>Что это такое:</b>\n"
         f"Этот адрес принимает уведомления об оплатах с вашей страницы оплаты или из GetCourse. "
-        f"Когда клиент оплачивает, система отправляет запрос на бота, "
-        f"и бот автоматически уведомляет клиента и вас.\n\n"
+        f"На этом же порту работает приём вебхуков Prodamus (<code>/webhooks/prodamus</code>), "
+        f"который запускается автоматически при наличии настроек Prodamus — даже если вебхук лендинга выключен.\n\n"
 
         f"<b>Как подключить:</b>\n"
         f"1. Включите прием уведомлений кнопкой ниже\n"

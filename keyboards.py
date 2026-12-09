@@ -725,20 +725,59 @@ async def payment_providers_keyboard(is_subscription=False, plan_id=None):
     return builder.as_markup()
 
 
-async def user_plans_keyboard(user_promos=None, current_discount=0, is_admin=False):
+async def user_plans_keyboard(
+    user_promos=None,
+    current_discount=0,
+    is_admin=False,
+    user_sub=None,
+    user_id: int | None = None,
+):
     """Клавиатура с тарифами для клиента."""
+    from payment_integrity import check_plan_eligibility
+
+    active_promos = [p for p in (user_promos or []) if getattr(p, "is_active", True)]
     async with async_session_maker() as session:
         query = select(SubscriptionPlan).where(SubscriptionPlan.is_active == True).order_by(SubscriptionPlan.price)
         plans = (await session.execute(query)).scalars().all()
 
+        eligible_plans = []
+        for p in plans:
+            if p.admin_only and not is_admin:
+                continue
+            if user_id is not None and p.is_trial:
+                eligible, _ = await check_plan_eligibility(
+                    session,
+                    user_id=user_id,
+                    plan=p,
+                    is_admin=is_admin,
+                )
+                if not eligible:
+                    continue
+            eligible_plans.append(p)
+
     builder = InlineKeyboardBuilder()
-    for p in plans:
-        if p.admin_only and not is_admin:
-            continue
+    for p in eligible_plans:
         duration_text = f"{p.duration_value} дн." if p.duration_unit == 'days' else f"{p.duration_value} мес."
-        price = p.price
-        if current_discount > 0:
-            price = price * (1 - current_discount / 100)
+        price = float(p.price)
+        if not p.is_trial:
+            plan_discount = int(current_discount or 0)
+            if user_sub is not None and getattr(user_sub, "discount_percent", 0):
+                from time_utils import msk_now, normalize_msk_naive
+                is_expired_trial_promo = (
+                    getattr(user_sub, "plan_id", None) is None
+                    and getattr(user_sub, "end_date", None) is not None
+                    and normalize_msk_naive(user_sub.end_date) <= msk_now()
+                )
+                if not is_expired_trial_promo:
+                    plan_discount = max(plan_discount, int(user_sub.discount_percent or 0))
+            for promo in active_promos:
+                applies = bool(getattr(promo, "applies_to_all_plans", False)) or any(
+                    getattr(ap, "id", None) == p.id for ap in (getattr(promo, "applicable_plans", None) or [])
+                )
+                if applies and int(getattr(promo, "discount_percent", 0) or 0) > plan_discount:
+                    plan_discount = int(promo.discount_percent)
+            if plan_discount > 0:
+                price = round(price * (1 - plan_discount / 100.0), 2)
         price_text = f"{price:.0f}" if price == int(price) else f"{price:.2f}"
         trial_mark = " (пробный)" if p.is_trial else ""
         builder.button(

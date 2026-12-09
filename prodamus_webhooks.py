@@ -1,23 +1,26 @@
 """
 Prodamus webhook handler.
-Works with payment notifications and recurring subscription events.
+Works with payment notifications, recurring subscription events, failures,
+cancellations, resumptions, refunds, and financial reconciliation.
 """
+from __future__ import annotations
+
 import hashlib
-import hmac
 import html
 import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import func, select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from database import (
     DEFAULT_NOTIF_SUB_RENEWAL,
     PaymentIntent,
     ProdamusPayment,
-    ReferralPaymentLog,
     SubscriptionConfig,
     SubscriptionPlan,
     TrialUsageHistory,
@@ -26,7 +29,27 @@ from database import (
     async_session_maker,
     get_all_admin_ids,
 )
-from subscription_notifications import get_notification_text, send_html_with_fallback
+from payment_integrity import (
+    PRODAMUS_ERROR_DESCRIPTIONS,
+    build_prodamus_payment_key,
+    classify_prodamus_event,
+    create_prodamus_signature as _create_prodamus_signature,
+    extract_prodamus_identities,
+    parse_prodamus_bracket_form,
+    parse_prodamus_datetime_msk_naive,
+    process_payment_refund,
+    record_reconciliation_event,
+    redact_payment_payload,
+    to_float as _to_float,
+    to_int as _to_int,
+    verify_prodamus_signature as _verify_prodamus_signature,
+)
+from subscription_notifications import (
+    get_notification_text,
+    normalize_msk_naive,
+    send_deduplicated_notification,
+    send_html_with_fallback,
+)
 from time_utils import format_msk, msk_now
 
 log = logging.getLogger("payments")
@@ -36,76 +59,19 @@ MSK = timezone(timedelta(hours=3))
 def _format_user_ref(user: User | None, user_id: int) -> str:
     if not user:
         return f"[id=<code>{user_id}</code>]"
-    user_ref = f"{user.first_name or ''}"
+    user_ref = html.escape(user.first_name or "")
     if user.username:
-        user_ref += f" (@{user.username})"
+        user_ref += f" (@{html.escape(user.username)})"
     user_ref += f" [id=<code>{user_id}</code>]"
     return user_ref
 
 
-def _sort_dict(data):
-    if isinstance(data, dict):
-        return {k: _sort_dict(v) for k, v in sorted(data.items())}
-    if isinstance(data, list):
-        return [_sort_dict(item) for item in data]
-    return data
-
-
-def _signature_payload(data: dict) -> str:
-    json_str = json.dumps(_sort_dict(data), separators=(",", ":"), ensure_ascii=False)
-    return json_str.replace("/", r"\/")
-
-
 def create_prodamus_signature(data: dict, secret_key: str) -> str:
-    return hmac.new(
-        secret_key.encode("utf-8"),
-        _signature_payload(data).encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    return _create_prodamus_signature(data, secret_key)
 
 
 def verify_prodamus_signature(data: dict, secret_key: str, received_signature: str) -> bool:
-    expected = create_prodamus_signature(data, secret_key)
-    return hmac.compare_digest(expected.lower(), received_signature.lower())
-
-
-def _assign_nested(root: dict, key: str, value):
-    if "[" not in key:
-        root[key] = value
-        return
-
-    parts = []
-    buf = []
-    for ch in key:
-        if ch == "[":
-            if buf:
-                parts.append("".join(buf))
-                buf = []
-            continue
-        if ch == "]":
-            parts.append("".join(buf))
-            buf = []
-            continue
-        buf.append(ch)
-    if buf:
-        parts.append("".join(buf))
-
-    current = root
-    for part in parts[:-1]:
-        if part == "":
-            part = "0"
-        if part not in current or not isinstance(current[part], dict):
-            current[part] = {}
-        current = current[part]
-    current[parts[-1]] = value
-
-
-def _normalize_nested(value):
-    if isinstance(value, dict):
-        if value and all(str(k).isdigit() for k in value.keys()):
-            return [_normalize_nested(value[k]) for k in sorted(value.keys(), key=lambda x: int(x))]
-        return {k: _normalize_nested(v) for k, v in value.items()}
-    return value
+    return _verify_prodamus_signature(data, secret_key, received_signature)
 
 
 def _parse_customer_extra(raw_value) -> dict:
@@ -136,10 +102,10 @@ def _parse_customer_extra(raw_value) -> dict:
     return {}
 
 
-def _parse_order_context(order_id: str | None) -> dict:
-    if not order_id:
+def _parse_order_context(order_ref: str | None) -> dict:
+    if not order_ref:
         return {}
-    raw = str(order_id).strip()
+    raw = str(order_ref).strip()
     parts = raw.split("_")
     if len(parts) < 4 or parts[0] != "prod":
         return {}
@@ -155,39 +121,8 @@ def _parse_order_context(order_id: str | None) -> dict:
 
 
 def _parse_datetime(raw_value: str | None) -> datetime | None:
-    if not raw_value:
-        return None
-    raw_value = str(raw_value).strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            return datetime.strptime(raw_value, fmt).replace(tzinfo=MSK)
-        except ValueError:
-            continue
-    try:
-        dt = datetime.fromisoformat(raw_value)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=MSK)
-    return dt.astimezone(MSK)
-
-
-def _to_int(value) -> int | None:
-    if value in (None, "", "None"):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_float(value) -> float | None:
-    if value in (None, "", "None"):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    """Parse Prodamus timestamp and normalize to naive MSK datetime (matching msk_now() and DB columns)."""
+    return parse_prodamus_datetime_msk_naive(raw_value)
 
 
 def _build_payment_key(
@@ -197,109 +132,266 @@ def _build_payment_key(
     payload: dict | None = None,
     subscription_data: dict | None = None,
 ) -> str | None:
-    # 1. order_id / order_num
-    if order_id:
-        return str(order_id).strip()
-    if payload:
-        candidate_order = payload.get("order_id") or payload.get("order_num")
-        if candidate_order:
-            return str(candidate_order).strip()
-
-    # 2. Real provider payment/transaction identifier from payload or subscription_data
-    sources = []
-    if payload:
-        sources.append(payload)
-    if subscription_data:
-        sources.append(subscription_data)
-
-    id_keys = [
-        "payment_id", "transaction_id", "pay_id", "autopayment_id",
-        "paymentId", "transactionId", "auto_payment_id", "provider_payment_id",
-    ]
-    for src in sources:
-        for k in id_keys:
-            val = src.get(k)
-            if val not in (None, "", "None"):
-                if subscription_id:
-                    return f"sub-{subscription_id}-{val}"
-                return f"pmt-{val}"
-
-    # 3. Stable provider date/cycle/iteration
-    cycle_keys = [
-        "date_payment", "payment_date", "paid_at", "date", "created_at",
-        "date_current_payment", "date_last_payment", "last_payment_date",
-        "current_cycle", "cycle", "iteration", "payment_num", "period",
-    ]
-    for src in sources:
-        for k in cycle_keys:
-            val = src.get(k)
-            if val not in (None, "", "None"):
-                if subscription_id:
-                    return f"sub-{subscription_id}-{event_code}-{val}"
-                return f"pmt-{event_code}-{val}"
-
-    # 4. Payload lacks any stable provider payment identifier: fail safely
-    return None
+    """Backward-compatible wrapper around build_prodamus_payment_key."""
+    merged_payload = dict(payload or {})
+    if order_id and not merged_payload.get("order_id") and not merged_payload.get("order_num"):
+        merged_payload["order_id"] = order_id
+    sub_dict = dict(subscription_data or {})
+    if subscription_id is not None and not sub_dict.get("id"):
+        sub_dict["id"] = subscription_id
+    extra = _parse_customer_extra(merged_payload.get("customer_extra"))
+    identities = extract_prodamus_identities(merged_payload, extra, sub_dict)
+    return build_prodamus_payment_key(identities, event_code, payload=merged_payload, subscription_data=sub_dict)
 
 
-async def _resolve_plan_and_user(session, payload: dict, customer_extra: dict, subscription_data: dict):
-    order_context = _parse_order_context(payload.get("order_id") or payload.get("order_num"))
+async def _send_admin_alert(bot, text: str) -> None:
+    if bot is None:
+        return
+    for admin_id in await get_all_admin_ids():
+        try:
+            await bot.send_message(admin_id, text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def _resolve_context(
+    session,
+    payload: dict,
+    customer_extra: dict,
+    subscription_data: dict,
+    identities: dict,
+):
+    """Resolve (plan, user_id, user_sub, intent, ambiguous_subscriber) without cross-subscriber collisions."""
+    merchant_order_num = identities.get("merchant_order_num")
+    intent_token = identities.get("intent_token")
+    subscription_id = identities.get("subscription_id")
+    profile_id = identities.get("profile_id")
+
+    order_context = _parse_order_context(merchant_order_num)
     combined_extra = {**order_context, **customer_extra}
+
     plan = None
     user_id = _to_int(combined_extra.get("bot_user_id") or combined_extra.get("user_id"))
     local_plan_id = _to_int(combined_extra.get("local_plan_id") or combined_extra.get("plan_id"))
     target_plan_id = _to_int(combined_extra.get("target_plan_id"))
-    subscription_id = _to_int(subscription_data.get("id") or payload.get("subscription"))
 
-    order_id = payload.get("order_id") or payload.get("order_num")
-    if order_id and str(order_id).startswith("pi_"):
-        token = str(order_id)[3:]
-        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
-        if intent:
+    intent = None
+    if intent_token:
+        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == intent_token))
+        if intent is not None:
             if not user_id:
                 user_id = intent.user_id
             if not local_plan_id:
                 local_plan_id = intent.plan_id
 
+    user_sub = None
+    ambiguous_subscriber = False
+
+    if user_id:
+        user_sub = await session.scalar(
+            select(UserSubscription).where(UserSubscription.user_id == user_id)
+        )
+    elif profile_id:
+        if subscription_id:
+            matches = (
+                await session.scalars(
+                    select(UserSubscription).where(
+                        UserSubscription.prodamus_profile_id == profile_id,
+                        UserSubscription.prodamus_subscription_id == subscription_id,
+                    )
+                )
+            ).all()
+        else:
+            matches = []
+        if not matches:
+            matches = (
+                await session.scalars(
+                    select(UserSubscription).where(UserSubscription.prodamus_profile_id == profile_id)
+                )
+            ).all()
+        if len(matches) == 1:
+            user_sub = matches[0]
+            user_id = user_sub.user_id
+        elif len(matches) > 1:
+            ambiguous_subscriber = True
+    elif subscription_id:
+        # subscription.id is shared across all subscribers of a Prodamus subscription tariff.
+        # Only resolve directly when there is unambiguously a single matching subscriber.
+        matches = (
+            await session.scalars(
+                select(UserSubscription).where(UserSubscription.prodamus_subscription_id == subscription_id)
+            )
+        ).all()
+        if len(matches) == 1:
+            user_sub = matches[0]
+            user_id = user_sub.user_id
+        elif len(matches) > 1:
+            ambiguous_subscriber = True
+
     if target_plan_id:
         plan = await session.get(SubscriptionPlan, target_plan_id)
     if not plan and local_plan_id:
         plan = await session.get(SubscriptionPlan, local_plan_id)
+    if not plan and user_sub and user_sub.plan_id:
+        plan = await session.get(SubscriptionPlan, user_sub.plan_id)
     if not plan and subscription_id:
         plan = await session.scalar(
             select(SubscriptionPlan).where(SubscriptionPlan.prodamus_subscription_id == subscription_id)
         )
 
-    user_sub = None
-    if subscription_id:
-        user_sub = await session.scalar(
-            select(UserSubscription).where(UserSubscription.prodamus_subscription_id == subscription_id)
-        )
-        if user_sub and not user_id:
-            user_id = user_sub.user_id
-        if user_sub and not plan and user_sub.plan_id:
-            plan = await session.get(SubscriptionPlan, user_sub.plan_id)
+    return plan, user_id, user_sub, intent, ambiguous_subscriber
 
-    return plan, user_id, user_sub, subscription_id
+
+async def _resolve_plan_and_user(session, payload: dict, customer_extra: dict, subscription_data: dict):
+    """Backward-compatible wrapper returning (plan, user_id, user_sub, subscription_id)."""
+    identities = extract_prodamus_identities(payload, customer_extra, subscription_data)
+    plan, user_id, user_sub, _intent, _ambiguous = await _resolve_context(
+        session, payload, customer_extra, subscription_data, identities
+    )
+    return plan, user_id, user_sub, identities.get("subscription_id")
+
+
+async def _find_existing_prodamus_payment(
+    session,
+    *,
+    prodamus_order_id: str | None,
+    payment_key: str | None,
+    merchant_order_num: str | None = None,
+    include_merchant_pending: bool = False,
+) -> ProdamusPayment | None:
+    if prodamus_order_id:
+        existing = await session.scalar(
+            select(ProdamusPayment).where(ProdamusPayment.prodamus_order_id == prodamus_order_id)
+        )
+        if existing is not None:
+            return existing
+    if payment_key:
+        existing = await session.scalar(
+            select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key)
+        )
+        if existing is not None:
+            return existing
+    if include_merchant_pending and merchant_order_num:
+        existing = await session.scalar(
+            select(ProdamusPayment).where(
+                ProdamusPayment.merchant_order_num == merchant_order_num,
+                ProdamusPayment.status == "pending",
+            )
+        )
+        if existing is not None:
+            return existing
+        existing = await session.scalar(
+            select(ProdamusPayment).where(
+                ProdamusPayment.order_id == merchant_order_num,
+                ProdamusPayment.status == "pending",
+            )
+        )
+        if existing is not None:
+            return existing
+    return None
+
+
+async def _upsert_prodamus_payment_review(
+    session,
+    *,
+    user_id: int,
+    plan_id: int,
+    amount: float,
+    payment_key: str,
+    prodamus_order_id: str | None,
+    merchant_order_num: str | None,
+    subscription_id: int | None,
+    profile_id: int | None,
+    currency: str | None,
+    is_demo: bool,
+    attempt: int | None,
+    payment_num: int | None,
+    error_code: str | None,
+    event_code: str,
+    status: str,
+    review_reason: str,
+    payload: dict,
+    now: datetime,
+) -> ProdamusPayment:
+    redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
+    payment = await _find_existing_prodamus_payment(
+        session,
+        prodamus_order_id=prodamus_order_id,
+        payment_key=payment_key,
+        merchant_order_num=merchant_order_num,
+        include_merchant_pending=True,
+    )
+    if payment is not None:
+        if payment.status != "completed":
+            payment.status = status
+        payment.amount = amount
+        payment.plan_id = plan_id
+        payment.user_id = user_id
+        payment.prodamus_order_id = prodamus_order_id or payment.prodamus_order_id
+        payment.merchant_order_num = merchant_order_num or payment.merchant_order_num
+        payment.prodamus_subscription_id = subscription_id or payment.prodamus_subscription_id
+        payment.prodamus_profile_id = profile_id or payment.prodamus_profile_id
+        payment.currency = currency or payment.currency or "RUB"
+        payment.is_demo = bool(is_demo)
+        payment.attempt = attempt
+        payment.payment_num = payment_num
+        payment.error_code = error_code
+        payment.review_reason = review_reason
+        payment.event_type = event_code
+        payment.raw_payload = redacted_json
+        payment.processed_at = now
+        return payment
+
+    payment = ProdamusPayment(
+        user_id=user_id,
+        plan_id=plan_id,
+        amount=amount,
+        order_id=payment_key,
+        prodamus_order_id=prodamus_order_id,
+        merchant_order_num=merchant_order_num,
+        prodamus_subscription_id=subscription_id,
+        prodamus_profile_id=profile_id,
+        currency=currency or "RUB",
+        is_demo=bool(is_demo),
+        attempt=attempt,
+        payment_num=payment_num,
+        error_code=error_code,
+        review_reason=review_reason,
+        event_type=event_code,
+        raw_payload=redacted_json,
+        status=status,
+        processed_at=now,
+    )
+    try:
+        async with session.begin_nested():
+            session.add(payment)
+            await session.flush()
+    except IntegrityError:
+        existing = await _find_existing_prodamus_payment(
+            session,
+            prodamus_order_id=prodamus_order_id,
+            payment_key=payment_key,
+        )
+        if existing is not None:
+            return existing
+        raise
+    return payment
 
 
 async def _handle_reminder(bot, session, plan: SubscriptionPlan | None, user_id: int | None, subscription_data: dict):
-    if not plan or not user_id:
-        return
-
-    from crisis_safety import automatic_send_allowed
-    if not await automatic_send_allowed(session, user_id, "prodamus_subscription_reminder"):
+    if not plan or not user_id or bot is None:
         return
 
     next_payment_at = _parse_datetime(
         subscription_data.get("date_next_payment")
         or subscription_data.get("next_payment_date")
     )
-    amount = _to_float(subscription_data.get("sum") or subscription_data.get("amount")) or plan.price
-    if next_payment_at:
-        date_str = format_msk(next_payment_at)
-    else:
-        date_str = "в ближайшее время"
+    amount = _to_float(
+        subscription_data.get("cost")
+        or subscription_data.get("sum")
+        or subscription_data.get("amount")
+    ) or plan.price
+    date_str = format_msk(next_payment_at) if next_payment_at else "в ближайшее время"
 
     reminder_text = await get_notification_text(
         session,
@@ -309,198 +401,669 @@ async def _handle_reminder(bot, session, plan: SubscriptionPlan | None, user_id:
         plan_name=html.escape(plan.name or ""),
         price=f"{amount:.2f}",
     )
-    try:
-        await send_html_with_fallback(bot, user_id, reminder_text)
-    except Exception:
-        pass
+    dedup_marker = next_payment_at.strftime("%Y%m%d%H%M") if next_payment_at else msk_now().strftime("%Y%m%d")
+    sub_id = _to_int(subscription_data.get("id")) or 0
+    dedup_key = f"prodamus_renewal_reminder:{sub_id}:{dedup_marker}"
+    await send_deduplicated_notification(
+        bot,
+        user_id,
+        reminder_text,
+        dedup_key,
+        msk_now(),
+        window=None,
+        source="prodamus_subscription_reminder",
+        check_allowed=True,
+        session_maker=async_session_maker,
+        logger_obj=log,
+    )
+
+
+async def _handle_auto_payment_failed(
+    bot,
+    session,
+    config: SubscriptionConfig | None,
+    plan: SubscriptionPlan | None,
+    user_id: int | None,
+    user_sub: UserSubscription | None,
+    payload: dict,
+    subscription_data: dict,
+    identities: dict,
+    event_code: str,
+) -> None:
+    now = msk_now()
+    error_code = identities.get("error_code") or "system_error"
+    error_text = identities.get("error_text") or ""
+    last_attempt = identities.get("last_attempt") == "yes"
+    attempt = identities.get("attempt")
+    subscription_id = identities.get("subscription_id")
+    profile_id = identities.get("profile_id")
+    prodamus_order_id = identities.get("prodamus_order_id")
+    merchant_order_num = identities.get("merchant_order_num")
+
+    if user_sub is not None:
+        user_sub.payment_attempt_count = max((user_sub.payment_attempt_count or 0) + 1, attempt or 1)
+        user_sub.last_payment_attempt = now
+        if profile_id and not user_sub.prodamus_profile_id:
+            user_sub.prodamus_profile_id = profile_id
+        if last_attempt:
+            user_sub.auto_renewal = False
+
+    payment_key = build_prodamus_payment_key(
+        identities,
+        f"fail_{error_code}",
+        payload=payload,
+        subscription_data=subscription_data,
+    )
+    if user_id and plan and payment_key:
+        amount = _to_float(payload.get("sum") or subscription_data.get("cost")) or plan.price
+        await _upsert_prodamus_payment_review(
+            session,
+            user_id=user_id,
+            plan_id=plan.id,
+            amount=amount,
+            payment_key=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            subscription_id=subscription_id,
+            profile_id=profile_id,
+            currency=identities.get("currency") or "RUB",
+            is_demo=bool(identities.get("is_demo_mode")),
+            attempt=attempt,
+            payment_num=identities.get("payment_num"),
+            error_code=error_code,
+            event_code=event_code,
+            status="failed",
+            review_reason=f"auto_payment_failed:{error_code}:last={last_attempt}",
+            payload=payload,
+            now=now,
+        )
+
+    user = await session.get(User, user_id) if user_id else None
+    await session.commit()
+
+    log.warning(
+        "PRODAMUS_AUTO_PAYMENT_FAILED | user_id=%s | sub_id=%s | profile_id=%s | error_code=%s | last_attempt=%s | attempt=%s",
+        user_id,
+        subscription_id,
+        profile_id,
+        error_code,
+        last_attempt,
+        attempt,
+    )
+
+    if bot is None:
+        return
+
+    if user_id:
+        guidance = PRODAMUS_ERROR_DESCRIPTIONS.get(
+            error_code,
+            "Не удалось выполнить автоматическое продление доступа. Проверь карту или оформи продление вручную.",
+        )
+        title = (
+            "❌ <b>Автопродление остановлено после последней попытки списания</b>"
+            if last_attempt
+            else "⚠️ <b>Не удалось выполнить автосписание по подписке</b>"
+        )
+        user_msg = f"{title}\n\n{guidance}"
+        if last_attempt:
+            user_msg += "\n\nЧтобы сохранить доступ без перерыва, оформи продление вручную в меню подписки."
+        kb_markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💳 Продлить доступ к программе", callback_data="show_subscription_info_from_chat")]
+            ]
+        )
+        dedup_key = f"prodamus_fail:{subscription_id or 0}:{attempt or now.strftime('%Y%m%d%H')}:{error_code}:{int(last_attempt)}"
+        await send_deduplicated_notification(
+            bot,
+            user_id,
+            user_msg,
+            dedup_key,
+            now,
+            reply_markup=kb_markup,
+            window=None,
+            source="prodamus_auto_payment_failed",
+            check_allowed=True,
+            session_maker=async_session_maker,
+            logger_obj=log,
+        )
+
+    if config and config.notifications_enabled:
+        user_ref = _format_user_ref(user, user_id) if user_id else "не определён"
+        admin_text = (
+            f"⚠️ <b>Неудачное автосписание Prodamus</b>\n\n"
+            f"Пользователь: {user_ref}\n"
+            f"Тариф: {html.escape(plan.name) if plan else 'не определён'}\n"
+            f"Код ошибки: <code>{html.escape(error_code)}</code>\n"
+            f"Последняя попытка: <b>{'да (автопродление выключено)' if last_attempt else 'нет'}</b>"
+        )
+        if error_text:
+            admin_text += f"\nОписание: {html.escape(error_text[:200])}"
+        await _send_admin_alert(bot, admin_text)
 
 
 async def _process_successful_payment(
-        bot,
-        session,
-        payload: dict,
-        config: SubscriptionConfig,
-        plan: SubscriptionPlan,
-        user_id: int,
-        customer_extra: dict,
-        subscription_data: dict,
-        subscription_id: int | None,
+    bot,
+    session,
+    payload: dict,
+    config: SubscriptionConfig | None,
+    plan: SubscriptionPlan | None,
+    user_id: int | None,
+    customer_extra: dict,
+    subscription_data: dict,
+    subscription_id: int | None,
+    *,
+    identities: dict | None = None,
+    intent: PaymentIntent | None = None,
+    ambiguous_subscriber: bool = False,
 ):
     now = msk_now()
-    order_id = payload.get("order_id") or payload.get("order_num")
+    if identities is None:
+        identities = extract_prodamus_identities(payload, customer_extra, subscription_data)
+    if subscription_id is None:
+        subscription_id = identities.get("subscription_id")
+
+    prodamus_order_id = identities.get("prodamus_order_id")
+    merchant_order_num = identities.get("merchant_order_num")
+    intent_token = identities.get("intent_token")
+    profile_id = identities.get("profile_id")
+    is_recurring_renewal = bool(identities.get("is_recurring_renewal"))
+    is_demo_mode = bool(identities.get("is_demo_mode"))
+    currency = identities.get("currency")
+    attempt = identities.get("attempt")
+    payment_num = identities.get("payment_num")
+
     event_code = (
-        subscription_data.get("action_code")
-        or subscription_data.get("notification_code")
-        or payload.get("payment_status")
+        identities.get("action_code")
+        or identities.get("notification_code")
+        or identities.get("payment_status")
         or "payment"
     )
-    payment_key = _build_payment_key(
-        order_id,
-        subscription_id,
+    raw_sum = _to_float(payload.get("sum") or payload.get("payment_amount") or payload.get("products_total"))
+
+    # 1. Demo mode protection: never grant real paid access for demo_mode=1 test payments
+    if is_demo_mode:
+        dedup_hash = prodamus_order_id or merchant_order_num or hashlib.sha256(
+            json.dumps(redact_payment_payload(payload), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:24]
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="demo_payment_ignored",
+            event_dedup_key=f"prodamus:demo:{dedup_hash}",
+            user_id=user_id,
+            plan_id=plan.id if plan else None,
+            intent_token=intent_token,
+            provider_payment_id=prodamus_order_id or merchant_order_num,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details="Webhook marked demo_mode=1; paid access intentionally not granted",
+            payload=payload,
+        )
+        await session.commit()
+        log.warning(
+            "PRODAMUS_DEMO_PAYMENT_IGNORED | rec_id=%s | order_id=%s | order_num=%s | user_id=%s",
+            rec_event.id if rec_event else None,
+            prodamus_order_id,
+            merchant_order_num,
+            user_id,
+        )
+        await _send_admin_alert(
+            bot,
+            f"🧪 <b>Демо-платёж Prodamus проигнорирован</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
+            f"• Order num: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+            f"Передан флаг <code>demo_mode=1</code>, доступ не выдавался.",
+        )
+        return
+
+    # 2. Stable provider payment identity check
+    payment_key = build_prodamus_payment_key(
+        identities,
         event_code,
         payload=payload,
         subscription_data=subscription_data,
     )
     if not payment_key:
-        log.critical(f"PRODAMUS_PAYMENT_KEY_ERROR: Payload lacks stable provider payment identity: {payload}")
-        for admin_id in await get_all_admin_ids():
-            try:
-                await bot.send_message(
-                    admin_id,
-                    f"🚨 <b>Security Alert: Prodamus Missing Payment Identity</b>\n\n"
-                    f"Вебхук не содержит стабильного идентификатора платежа (order_id, payment_id, date, cycle). "
-                    f"Платёж не может быть надёжно дедуплицирован и отклонён от автоматической обработки.\n"
-                    f"Payload: <code>{json.dumps(payload, ensure_ascii=False)[:300]}</code>",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-        return
-
-    existing = await session.scalar(
-        select(ProdamusPayment).where(
-            ProdamusPayment.order_id == payment_key,
-            ProdamusPayment.status == "completed",
+        redacted = redact_payment_payload(payload)
+        payload_hash = hashlib.sha256(
+            json.dumps(redacted, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:24]
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="missing_identity_review",
+            event_dedup_key=f"prodamus:missing_identity:{payload_hash}",
+            user_id=user_id,
+            plan_id=plan.id if plan else None,
+            intent_token=intent_token,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details="Prodamus webhook lacks stable payment identity (order_id, payment_id, date, cycle)",
+            payload=payload,
         )
-    )
-    if existing:
+        await session.commit()
+        log.critical(
+            "PRODAMUS_PAYMENT_KEY_ERROR: Payload lacks stable provider payment identity (rec_id=%s): %s",
+            rec_event.id if rec_event else None,
+            redacted,
+        )
+        await _send_admin_alert(
+            bot,
+            f"🚨 <b>Security Alert: Prodamus Missing Payment Identity</b>\n\n"
+            f"Вебхук не содержит стабильного идентификатора платежа (order_id, payment_id, date, cycle). "
+            f"Платёж не может быть надёжно дедуплицирован и отклонён от автоматической обработки.\n"
+            f"Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"Payload (redacted): <code>{html.escape(json.dumps(redacted, ensure_ascii=False)[:300])}</code>",
+        )
         return
 
-    amount = _to_float(payload.get("sum") or payload.get("payment_amount") or payload.get("products_total")) or plan.price
+    # 3. Fast idempotency check for already-completed transaction
+    existing_completed = await _find_existing_prodamus_payment(
+        session,
+        prodamus_order_id=prodamus_order_id,
+        payment_key=payment_key,
+        include_merchant_pending=False,
+    )
+    if existing_completed is not None and existing_completed.status == "completed":
+        return
 
-    # End-to-end integration with PaymentIntent for orders prefixed with 'pi_'
-    if order_id and str(order_id).startswith("pi_"):
-        token = str(order_id)[3:]
+    # 4. Ambiguous subscriber protection (shared subscription.id without profile_id/user_id)
+    if ambiguous_subscriber:
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="ambiguous_subscriber_review",
+            event_dedup_key=f"prodamus:ambiguous:{payment_key}",
+            plan_id=plan.id if plan else None,
+            intent_token=intent_token,
+            provider_payment_id=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details=f"Multiple subscribers share prodamus_subscription_id={subscription_id} and profile_id/user_id did not uniquely resolve subscriber",
+            payload=payload,
+        )
+        await session.commit()
+        log.error(
+            "PRODAMUS_AMBIGUOUS_SUBSCRIBER | rec_id=%s | sub_id=%s | profile_id=%s | key=%s",
+            rec_event.id if rec_event else None,
+            subscription_id,
+            profile_id,
+            payment_key,
+        )
+        await _send_admin_alert(
+            bot,
+            f"🚨 <b>Сверка платежей: неоднозначный подписчик Prodamus</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Subscription ID: <code>{subscription_id}</code>\n"
+            f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+            f"Найдено несколько подписчиков с одинаковым кодом подписки Prodamus без однозначного profile_id. "
+            f"Платёж сохранён в сверку.",
+        )
+        return
+
+    # 5. Unmatched user or plan -> ALWAYS persist reconciliation record (never silently drop paid money!)
+    if not plan or not user_id:
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="unmatched_review",
+            event_dedup_key=f"prodamus:unmatched:{payment_key}",
+            user_id=user_id,
+            plan_id=plan.id if plan else None,
+            intent_token=intent_token,
+            provider_payment_id=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details=f"Could not resolve user_id={user_id} or plan_id={plan.id if plan else None}",
+            payload=payload,
+        )
+        await session.commit()
+        log.warning(
+            "PRODAMUS_UNMATCHED_PAYMENT | rec_id=%s | key=%s | order_id=%s | order_num=%s | payload=%s",
+            rec_event.id if rec_event else None,
+            payment_key,
+            prodamus_order_id,
+            merchant_order_num,
+            redact_payment_payload(payload),
+        )
+        await _send_admin_alert(
+            bot,
+            f"🚨 <b>Сверка платежей: несопоставленная оплата Prodamus</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or '-'))}</code>\n"
+            f"• Order num: <code>{html.escape(str(merchant_order_num or '-'))}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n"
+            f"• User ID: <code>{user_id or 'не определён'}</code>\n"
+            f"• Plan ID: <code>{plan.id if plan else 'не определён'}</code>\n\n"
+            f"Платёж сохранён в очередь сверки, доступ не выдан автоматически.",
+        )
+        return
+
+    amount = raw_sum if raw_sum is not None else plan.price
+
+    # 6. Currency validation (when provider sends currency, only RUB is accepted for RUB plans)
+    if currency and currency != "RUB":
+        await _upsert_prodamus_payment_review(
+            session,
+            user_id=user_id,
+            plan_id=plan.id,
+            amount=amount,
+            payment_key=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            subscription_id=subscription_id,
+            profile_id=profile_id,
+            currency=currency,
+            is_demo=False,
+            attempt=attempt,
+            payment_num=payment_num,
+            error_code=None,
+            event_code=event_code,
+            status="currency_mismatch_review",
+            review_reason=f"Expected RUB, received {currency}",
+            payload=payload,
+            now=now,
+        )
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="currency_mismatch_review",
+            event_dedup_key=f"prodamus:currency_mismatch:{payment_key}",
+            user_id=user_id,
+            plan_id=plan.id,
+            intent_token=intent_token,
+            provider_payment_id=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=amount,
+            currency=currency,
+            details=f"Expected RUB, received {currency}",
+            payload=payload,
+        )
+        await session.commit()
+        log.error(
+            "PRODAMUS_CURRENCY_MISMATCH | rec_id=%s | key=%s | currency=%s | expected=RUB",
+            rec_event.id if rec_event else None,
+            payment_key,
+            currency,
+        )
+        await _send_admin_alert(
+            bot,
+            f"🚨 <b>Security Alert: Prodamus Currency Mismatch</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
+            f"• User ID: <code>{user_id}</code>\n"
+            f"• Expected: <b>RUB</b>, Received: <b>{html.escape(currency)}</b> ({amount:.2f})\n\n"
+            f"Платёж сохранён в сверку без выдачи доступа.",
+        )
+        return
+
+    # 7. PaymentIntent-backed initial payment path
+    if intent is None and intent_token:
+        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == intent_token))
+
+    should_use_intent_path = intent is not None
+    if intent is not None and (intent.status == "paid" or intent.paid_at is not None):
+        # Determine whether this is:
+        # (a) Duplicate retry of the initial payment -> idempotent no-op
+        # (b) Distinct recurring renewal sharing the original order_num -> fall through to recurring path!
+        # (c) Second distinct Prodamus transaction paying an already-paid one-time order -> anomaly review!
+        same_as_initial = bool(
+            (intent.provider_payment_id and payment_key == intent.provider_payment_id)
+            or (prodamus_order_id and intent.provider_payment_id and prodamus_order_id == intent.provider_payment_id)
+            or (merchant_order_num and payment_key == merchant_order_num and not prodamus_order_id)
+        )
+        if same_as_initial:
+            return
+        if is_recurring_renewal or (subscription_id and (payment_num or 0) > 1):
+            # Legitimate recurring renewal for an already-settled initial intent:
+            # process as recurring subscription renewal using its own transaction payment_key!
+            should_use_intent_path = False
+        else:
+            rec_event, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="duplicate_order_paid_review",
+                event_dedup_key=f"prodamus:dup_order_paid:{payment_key}",
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                intent_token=intent.token,
+                provider_payment_id=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num,
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=amount,
+                currency=currency or "RUB",
+                details=f"New Prodamus transaction {payment_key} arrived for already-paid non-recurring intent {intent.token} (original={intent.provider_payment_id})",
+                payload=payload,
+            )
+            await session.commit()
+            await _send_admin_alert(
+                bot,
+                f"🚨 <b>Сверка платежей: повторная оплата уже оплаченного заказа</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Intent token: <code>{intent.token}</code>\n"
+                f"• Новая транзакция Prodamus: <code>{html.escape(payment_key)}</code>\n"
+                f"• Сумма: <b>{amount:.2f} RUB</b>\n\n"
+                f"Заказ уже оплачен ранее (<code>{html.escape(str(intent.provider_payment_id or '-'))}</code>). "
+                f"Платёж зафиксирован в сверку для проверки/возврата.",
+            )
+            return
+
+    if should_use_intent_path and intent is not None:
         from handlers import settle_payment_intent
 
-        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
-        if intent:
-            if existing or intent.status == "paid" or intent.paid_at:
-                return
+        # Wrong provider enforcement
+        if intent.provider != "prodamus":
+            log.critical(
+                "WRONG_PROVIDER_ALERT: token=%s intent_provider=%s user_id=%s received_on=prodamus",
+                intent.token,
+                intent.provider,
+                intent.user_id,
+            )
+            await _upsert_prodamus_payment_review(
+                session,
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                amount=amount or intent.final_amount,
+                payment_key=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                subscription_id=subscription_id,
+                profile_id=profile_id,
+                currency=currency or "RUB",
+                is_demo=False,
+                attempt=attempt,
+                payment_num=payment_num,
+                error_code=None,
+                event_code=event_code,
+                status="wrong_provider_review",
+                review_reason=f"Expected provider {intent.provider}, received on prodamus",
+                payload=payload,
+                now=now,
+            )
+            rec_event, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="wrong_provider_review",
+                event_dedup_key=f"prodamus:wrong_provider:{payment_key}",
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                intent_token=intent.token,
+                provider_payment_id=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=amount or intent.final_amount,
+                currency=currency or "RUB",
+                details=f"Intent assigned to provider={intent.provider}, paid on prodamus",
+                payload=payload,
+            )
+            await session.commit()
 
-            # Wrong Provider enforcement:
-            if intent.provider != "prodamus":
-                log.critical(
-                    f"WRONG_PROVIDER_ALERT: token={intent.token} "
-                    f"intent_provider={intent.provider} user_id={intent.user_id} "
-                    f"received_on=prodamus"
-                )
-                payment = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key))
-                if payment:
-                    payment.status = "wrong_provider_review"
-                    payment.amount = amount or intent.final_amount
-                    payment.plan_id = intent.plan_id
-                    payment.user_id = intent.user_id
-                    payment.prodamus_subscription_id = subscription_id
-                    payment.event_type = event_code
-                    payment.raw_payload = json.dumps(payload, ensure_ascii=False)
-                    payment.processed_at = now
-                else:
-                    session.add(ProdamusPayment(
-                        user_id=intent.user_id,
-                        plan_id=intent.plan_id,
-                        amount=amount or intent.final_amount,
-                        order_id=payment_key,
-                        prodamus_subscription_id=subscription_id,
-                        event_type=event_code,
-                        raw_payload=json.dumps(payload, ensure_ascii=False),
-                        status="wrong_provider_review",
-                        processed_at=now,
-                    ))
-                await session.commit()
+            await _send_admin_alert(
+                bot,
+                f"🚨 <b>Внимание: Оплата через Prodamus для заказа другого провайдера!</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Intent token: <code>{intent.token}</code>\n"
+                f"• Intent provider: <code>{intent.provider}</code>\n"
+                f"• Provider order id: <code>{html.escape(payment_key)}</code>\n"
+                f"• User id: <code>{intent.user_id}</code>\n"
+                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n\n"
+                f"Платёж зафиксирован со статусом <code>wrong_provider_review</code>. "
+                f"Заказ назначен на <code>{intent.provider}</code>, поэтому автоматическое списание "
+                f"и продление доступа не производились. Требуется ручная проверка администратором.",
+            )
+            return
 
-                admin_alert_text = (
-                    f"🚨 <b>Внимание: Оплата через Prodamus для заказа другого провайдера!</b>\n\n"
-                    f"• Intent token: <code>{intent.token}</code>\n"
-                    f"• Intent provider: <code>{intent.provider}</code>\n"
-                    f"• Provider order id: <code>{payment_key}</code>\n"
-                    f"• User id: <code>{intent.user_id}</code>\n"
-                    f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n\n"
-                    f"Платёж зафиксирован со статусом <code>wrong_provider_review</code>. "
-                    f"Заказ назначен на <code>{intent.provider}</code>, поэтому автоматическое списание "
-                    f"и продление доступа не производились. Требуется ручная проверка администратором."
-                )
-                for admin_id in await get_all_admin_ids():
-                    try:
-                        await bot.send_message(admin_id, admin_alert_text, parse_mode="HTML")
-                    except Exception:
-                        pass
-                return
+        # Amount mismatch enforcement (ALWAYS persisted for reconciliation!)
+        if raw_sum is None or abs(round(raw_sum, 2) - round(intent.final_amount, 2)) > 0.01:
+            log.error(
+                "Prodamus: amount mismatch for intent %s: webhook amount=%s, intent.final_amount=%s",
+                intent.token,
+                raw_sum,
+                intent.final_amount,
+            )
+            await _upsert_prodamus_payment_review(
+                session,
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                amount=raw_sum if raw_sum is not None else 0.0,
+                payment_key=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                subscription_id=subscription_id,
+                profile_id=profile_id,
+                currency=currency or "RUB",
+                is_demo=False,
+                attempt=attempt,
+                payment_num=payment_num,
+                error_code=None,
+                event_code=event_code,
+                status="amount_mismatch_review",
+                review_reason=f"Expected {intent.final_amount:.2f} RUB, received {raw_sum}",
+                payload=payload,
+                now=now,
+            )
+            rec_event, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="amount_mismatch_review",
+                event_dedup_key=f"prodamus:amount_mismatch:{payment_key}",
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                intent_token=intent.token,
+                provider_payment_id=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=raw_sum,
+                currency=currency or "RUB",
+                details=f"Expected {intent.final_amount:.2f} RUB, received {raw_sum}",
+                payload=payload,
+            )
+            await session.commit()
+            await _send_admin_alert(
+                bot,
+                f"🚨 <b>Security Alert: Prodamus Amount Mismatch</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Intent token: <code>{intent.token}</code>\n"
+                f"• User ID: <code>{intent.user_id}</code>\n"
+                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
+                f"• Webhook amount: <b>{raw_sum} RUB</b>\n\n"
+                f"Платёж отклонён без финансовых изменений и сохранён в сверку. "
+                f"Провайдеру возвращён HTTP 200 для предотвращения повторов.",
+            )
+            return
 
-            raw_sum = _to_float(payload.get("sum") or payload.get("payment_amount") or payload.get("products_total"))
-            if raw_sum is None or abs(round(raw_sum, 2) - round(intent.final_amount, 2)) > 0.01:
-                log.error(
-                    f"Prodamus: amount mismatch for intent {intent.token}: "
-                    f"webhook amount={raw_sum}, intent.final_amount={intent.final_amount}"
-                )
-                for admin_id in await get_all_admin_ids():
-                    try:
-                        await bot.send_message(
-                            admin_id,
-                            f"🚨 <b>Security Alert: Prodamus Amount Mismatch</b>\n\n"
-                            f"• Intent token: <code>{intent.token}</code>\n"
-                            f"• User ID: <code>{intent.user_id}</code>\n"
-                            f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
-                            f"• Webhook amount: <b>{raw_sum} RUB</b>\n\n"
-                            f"Платёж отклонён без финансовых изменений. "
-                            f"Провайдеру возвращён HTTP 200 для предотвращения повторов.",
-                            parse_mode="HTML",
-                        )
-                    except Exception:
-                        pass
-                return
+        # Late success after cancelled / expired / failed
+        if intent.status in ("cancelled", "expired", "failed"):
+            received_status = payload.get("payment_status") or event_code
+            log.critical(
+                "LATE_SUCCESS_ALERT: token=%s provider_order_id=%s user_id=%s expected_amount=%s received_status=%s",
+                intent.token,
+                payment_key,
+                intent.user_id,
+                intent.final_amount,
+                received_status,
+            )
+            await _upsert_prodamus_payment_review(
+                session,
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                amount=amount or intent.final_amount,
+                payment_key=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                subscription_id=subscription_id,
+                profile_id=profile_id,
+                currency=currency or "RUB",
+                is_demo=False,
+                attempt=attempt,
+                payment_num=payment_num,
+                error_code=None,
+                event_code=event_code,
+                status="late_success_review",
+                review_reason=f"Intent status was {intent.status} when {received_status} arrived",
+                payload=payload,
+                now=now,
+            )
+            rec_event, _ = await record_reconciliation_event(
+                session,
+                provider="prodamus",
+                issue_type="late_success_review",
+                event_dedup_key=f"prodamus:late_success:{payment_key}",
+                user_id=intent.user_id,
+                plan_id=intent.plan_id,
+                intent_token=intent.token,
+                provider_payment_id=payment_key,
+                prodamus_order_id=prodamus_order_id,
+                merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                amount=amount or intent.final_amount,
+                currency=currency or "RUB",
+                details=f"Late success ({received_status}) for {intent.status} intent {intent.token}",
+                payload=payload,
+            )
+            await session.commit()
 
-            # Impossible / Late Provider State contract:
-            # definitive failed/cancelled/expired -> later success:
-            # do NOT silently accept money and return 200 while granting no access.
-            if intent.status in ("cancelled", "expired", "failed"):
-                received_status = payload.get("payment_status") or event_code
-                log.critical(
-                    f"LATE_SUCCESS_ALERT: token={intent.token} "
-                    f"provider_order_id={payment_key} user_id={intent.user_id} "
-                    f"expected_amount={intent.final_amount} received_status={received_status}"
-                )
-                payment = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key))
-                if payment:
-                    payment.status = "late_success_review"
-                    payment.amount = amount or intent.final_amount
-                    payment.plan_id = intent.plan_id
-                    payment.user_id = intent.user_id
-                    payment.prodamus_subscription_id = subscription_id
-                    payment.event_type = event_code
-                    payment.raw_payload = json.dumps(payload, ensure_ascii=False)
-                    payment.processed_at = now
-                else:
-                    session.add(ProdamusPayment(
-                        user_id=intent.user_id,
-                        plan_id=intent.plan_id,
-                        amount=amount or intent.final_amount,
-                        order_id=payment_key,
-                        prodamus_subscription_id=subscription_id,
-                        event_type=event_code,
-                        raw_payload=json.dumps(payload, ensure_ascii=False),
-                        status="late_success_review",
-                        processed_at=now,
-                    ))
-                await session.commit()
-
-                admin_alert_text = (
-                    f"🚨 <b>Внимание: Поздняя успешная оплата отменённого/истёкшего заказа!</b>\n\n"
-                    f"• Intent token: <code>{intent.token}</code>\n"
-                    f"• Provider order id: <code>{payment_key}</code>\n"
-                    f"• User id: <code>{intent.user_id}</code>\n"
-                    f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
-                    f"• Received status: <b>{received_status}</b>\n\n"
-                    f"Платёж зафиксирован со статусом <code>late_success_review</code>. "
-                    f"Заказ находился в статусе <code>{intent.status}</code>, поэтому автоматическое списание "
-                    f"и продление доступа не производились. Требуется ручная проверка администратором."
-                )
-                for admin_id in await get_all_admin_ids():
-                    try:
-                        await bot.send_message(admin_id, admin_alert_text, parse_mode="HTML")
-                    except Exception:
-                        pass
-
+            await _send_admin_alert(
+                bot,
+                f"🚨 <b>Внимание: Поздняя успешная оплата отменённого/истёкшего заказа!</b>\n\n"
+                f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+                f"• Intent token: <code>{intent.token}</code>\n"
+                f"• Provider order id: <code>{html.escape(payment_key)}</code>\n"
+                f"• User id: <code>{intent.user_id}</code>\n"
+                f"• Expected amount: <b>{intent.final_amount:.2f} RUB</b>\n"
+                f"• Received status: <b>{html.escape(str(received_status))}</b>\n\n"
+                f"Платёж зафиксирован со статусом <code>late_success_review</code>. "
+                f"Заказ находился в статусе <code>{intent.status}</code>, поэтому автоматическое списание "
+                f"и продление доступа не производились. Требуется ручная проверка администратором.",
+            )
+            if bot is not None:
                 try:
                     await bot.send_message(
                         intent.user_id,
@@ -509,87 +1072,238 @@ async def _process_successful_payment(
                     )
                 except Exception:
                     pass
+            return
+
+        # Valid initial PaymentIntent settlement:
+        # Claim/update ProdamusPayment atomically inside savepoint, then settle intent atomically.
+        redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
+        existing_pmt = await _find_existing_prodamus_payment(
+            session,
+            prodamus_order_id=prodamus_order_id,
+            payment_key=payment_key,
+            merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+            include_merchant_pending=True,
+        )
+        if existing_pmt is not None:
+            cas_res = await session.execute(
+                update(ProdamusPayment)
+                .where(
+                    ProdamusPayment.id == existing_pmt.id,
+                    ProdamusPayment.status != "completed",
+                )
+                .values(
+                    status="completed",
+                    amount=amount or intent.final_amount,
+                    plan_id=intent.plan_id,
+                    user_id=intent.user_id,
+                    prodamus_order_id=prodamus_order_id or existing_pmt.prodamus_order_id,
+                    merchant_order_num=merchant_order_num or existing_pmt.merchant_order_num or f"pi_{intent.token}",
+                    prodamus_subscription_id=subscription_id,
+                    prodamus_profile_id=profile_id,
+                    currency=currency or "RUB",
+                    attempt=attempt,
+                    payment_num=payment_num,
+                    event_type=event_code,
+                    raw_payload=redacted_json,
+                    processed_at=now,
+                )
+            )
+            if cas_res.rowcount == 0:
+                return
+        else:
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        ProdamusPayment(
+                            user_id=intent.user_id,
+                            plan_id=intent.plan_id,
+                            amount=amount or intent.final_amount,
+                            order_id=payment_key,
+                            prodamus_order_id=prodamus_order_id,
+                            merchant_order_num=merchant_order_num or f"pi_{intent.token}",
+                            prodamus_subscription_id=subscription_id,
+                            prodamus_profile_id=profile_id,
+                            currency=currency or "RUB",
+                            is_demo=False,
+                            attempt=attempt,
+                            payment_num=payment_num,
+                            event_type=event_code,
+                            raw_payload=redacted_json,
+                            status="completed",
+                            processed_at=now,
+                        )
+                    )
+                    await session.flush()
+            except IntegrityError:
                 return
 
-            payment = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key))
-            if payment:
-                payment.status = "completed"
-                payment.amount = amount or intent.final_amount
-                payment.plan_id = intent.plan_id
-                payment.user_id = intent.user_id
-                payment.prodamus_subscription_id = subscription_id
-                payment.event_type = event_code
-                payment.raw_payload = json.dumps(payload, ensure_ascii=False)
-                payment.processed_at = now
-            else:
-                session.add(ProdamusPayment(
-                    user_id=intent.user_id,
-                    plan_id=intent.plan_id,
-                    amount=amount or intent.final_amount,
-                    order_id=payment_key,
-                    prodamus_subscription_id=subscription_id,
-                    event_type=event_code,
-                    raw_payload=json.dumps(payload, ensure_ascii=False),
-                    status="completed",
-                    processed_at=now,
-                ))
+        provider_payment_id = str(
+            prodamus_order_id or payload.get("payment_id") or payload.get("id") or payment_key
+        )
+        next_payment_at = _parse_datetime(
+            subscription_data.get("date_next_payment")
+            or subscription_data.get("next_payment_date")
+        )
+        await settle_payment_intent(
+            session,
+            bot,
+            intent,
+            payment_charge_id=provider_payment_id,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            provider_next_payment_at=next_payment_at,
+        )
+        return
 
-            provider_payment_id = str(payload.get("payment_id") or payload.get("id") or payment_key)
-            profile_id = _to_int(subscription_data.get("profile") or payload.get("profile"))
-            await settle_payment_intent(
-                session,
-                bot,
-                intent,
-                payment_charge_id=provider_payment_id,
-                prodamus_subscription_id=subscription_id,
-                prodamus_profile_id=profile_id,
-            )
-            return
+    # 8. Recurring renewal / legacy direct Prodamus payment path
+    if raw_sum is not None and raw_sum < 0:
+        await _upsert_prodamus_payment_review(
+            session,
+            user_id=user_id,
+            plan_id=plan.id,
+            amount=raw_sum,
+            payment_key=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            subscription_id=subscription_id,
+            profile_id=profile_id,
+            currency=currency or "RUB",
+            is_demo=False,
+            attempt=attempt,
+            payment_num=payment_num,
+            error_code=None,
+            event_code=event_code,
+            status="amount_mismatch_review",
+            review_reason=f"Negative amount received: {raw_sum}",
+            payload=payload,
+            now=now,
+        )
+        await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="amount_mismatch_review",
+            event_dedup_key=f"prodamus:neg_amount:{payment_key}",
+            user_id=user_id,
+            plan_id=plan.id,
+            provider_payment_id=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details=f"Negative payment amount received: {raw_sum}",
+            payload=payload,
+        )
+        await session.commit()
+        return
+
     next_payment_at = _parse_datetime(
         subscription_data.get("date_next_payment")
         or subscription_data.get("next_payment_date")
     )
-    profile_id = _to_int(subscription_data.get("profile") or payload.get("profile"))
     saved_discount = _to_int(customer_extra.get("discount_percent")) or 0
+    redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
 
-    payment = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key))
-    if payment:
-        payment.status = "completed"
-        payment.amount = amount
-        payment.plan_id = plan.id
-        payment.user_id = user_id
-        payment.prodamus_subscription_id = subscription_id
-        payment.event_type = event_code
-        payment.raw_payload = json.dumps(payload, ensure_ascii=False)
-        payment.processed_at = now
-    else:
-        session.add(ProdamusPayment(
-            user_id=user_id,
-            plan_id=plan.id,
-            amount=amount,
-            order_id=payment_key,
-            prodamus_subscription_id=subscription_id,
-            event_type=event_code,
-            raw_payload=json.dumps(payload, ensure_ascii=False),
-            status="completed",
-            processed_at=now,
-        ))
-
-    user_sub = await session.scalar(
-        select(UserSubscription).where(UserSubscription.user_id == user_id).with_for_update()
+    # Atomic claim of ProdamusPayment row BEFORE mutating subscription/referrals!
+    # Prevents double extension under concurrent webhook retries on both SQLite and PostgreSQL.
+    existing_pmt = await _find_existing_prodamus_payment(
+        session,
+        prodamus_order_id=prodamus_order_id,
+        payment_key=payment_key,
+        include_merchant_pending=False,
     )
-
-    if next_payment_at:
-        end_date = next_payment_at
+    if existing_pmt is not None:
+        cas_res = await session.execute(
+            update(ProdamusPayment)
+            .where(
+                ProdamusPayment.id == existing_pmt.id,
+                ProdamusPayment.status != "completed",
+            )
+            .values(
+                status="completed",
+                amount=amount,
+                plan_id=plan.id,
+                user_id=user_id,
+                prodamus_order_id=prodamus_order_id or existing_pmt.prodamus_order_id,
+                merchant_order_num=merchant_order_num or existing_pmt.merchant_order_num,
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=profile_id,
+                currency=currency or "RUB",
+                attempt=attempt,
+                payment_num=payment_num,
+                event_type=event_code,
+                raw_payload=redacted_json,
+                processed_at=now,
+            )
+        )
+        if cas_res.rowcount == 0:
+            return
     else:
-        base_end = user_sub.end_date if user_sub and user_sub.end_date > now else now
-        if plan.duration_unit == "months":
-            end_date = base_end + relativedelta(months=plan.duration_value)
-        else:
-            end_date = base_end + timedelta(days=plan.duration_value)
+        try:
+            async with session.begin_nested():
+                session.add(
+                    ProdamusPayment(
+                        user_id=user_id,
+                        plan_id=plan.id,
+                        amount=amount,
+                        order_id=payment_key,
+                        prodamus_order_id=prodamus_order_id,
+                        merchant_order_num=merchant_order_num,
+                        prodamus_subscription_id=subscription_id,
+                        prodamus_profile_id=profile_id,
+                        currency=currency or "RUB",
+                        is_demo=False,
+                        attempt=attempt,
+                        payment_num=payment_num,
+                        event_type=event_code,
+                        raw_payload=redacted_json,
+                        status="completed",
+                        processed_at=now,
+                    )
+                )
+                await session.flush()
+        except IntegrityError:
+            return
 
-    start_date = user_sub.start_date if user_sub else now
-    if user_sub:
+    # Lock User row first (consistent lock ordering User -> UserSubscription)
+    # to serialize concurrent distinct payments for the same user on both PostgreSQL & SQLite.
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind else ""
+    if dialect_name == "sqlite":
+        await session.execute(
+            update(User).where(User.id == user_id).values(subscription_end=User.subscription_end)
+        )
+        paying_user = await session.get(User, user_id)
+        user_sub = await session.scalar(
+            select(UserSubscription).where(UserSubscription.user_id == user_id)
+        )
+    else:
+        paying_user = await session.scalar(
+            select(User).where(User.id == user_id).with_for_update()
+        )
+        user_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user_id)
+            .with_for_update()
+        )
+
+    existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
+    base_end = existing_end if (existing_end and existing_end > now) else now
+    if plan.duration_unit == "months":
+        calculated_end = base_end + relativedelta(months=plan.duration_value)
+    else:
+        calculated_end = base_end + timedelta(days=plan.duration_value)
+
+    if next_payment_at and next_payment_at > now:
+        # Never shorten an already-longer prepaid subscription period.
+        end_date = next_payment_at if (existing_end is None or next_payment_at > existing_end) else calculated_end
+    else:
+        end_date = calculated_end
+
+    start_date = user_sub.start_date if (user_sub and existing_end and existing_end > now) else now
+    effective_profile_id = profile_id or (user_sub.prodamus_profile_id if user_sub else None)
+    if user_sub is not None:
         user_sub.plan_id = plan.id
         user_sub.start_date = start_date
         user_sub.end_date = end_date
@@ -599,183 +1313,335 @@ async def _process_successful_payment(
         user_sub.last_payment_attempt = None
         user_sub.discount_percent = user_sub.discount_percent or saved_discount
         user_sub.prodamus_subscription_id = subscription_id
-        user_sub.prodamus_profile_id = profile_id
+        user_sub.prodamus_profile_id = effective_profile_id
     else:
-        session.add(UserSubscription(
-            user_id=user_id,
-            plan_id=plan.id,
-            start_date=start_date,
-            end_date=end_date,
-            auto_renewal=bool(subscription_id and plan.allow_auto_renewal),
-            payment_provider="Prodamus",
-            payment_attempt_count=0,
-            discount_percent=saved_discount,
-            prodamus_subscription_id=subscription_id,
-            prodamus_profile_id=profile_id,
-        ))
+        session.add(
+            UserSubscription(
+                user_id=user_id,
+                plan_id=plan.id,
+                start_date=start_date,
+                end_date=end_date,
+                auto_renewal=bool(subscription_id and plan.allow_auto_renewal),
+                payment_provider="Prodamus",
+                payment_attempt_count=0,
+                discount_percent=saved_discount,
+                prodamus_subscription_id=subscription_id,
+                prodamus_profile_id=effective_profile_id,
+            )
+        )
 
     if plan.is_trial:
         session.add(TrialUsageHistory(user_id=user_id, plan_id=plan.id, used_at=now))
 
-    paying_user = await session.get(User, user_id)
-    if paying_user:
+    if paying_user is not None:
         paying_user.subscription_end = end_date
 
     from handlers import grant_referral_payment_reward
-    await grant_referral_payment_reward(
+
+    ref_notif = await grant_referral_payment_reward(
         session,
         bot,
         paying_user_id=user_id,
         amount=amount,
         source_payment_key=payment_key,
+        send_notification=False,
     )
 
+    # Commit ALL financial mutations BEFORE sending any Telegram notifications!
     await session.commit()
 
     user_ref = _format_user_ref(paying_user, user_id)
-    end_date_str = end_date.astimezone(MSK).strftime("%d.%m.%Y %H:%M")
+    end_date_str = format_msk(end_date, "%d.%m.%Y %H:%M")
 
-    try:
-        await bot.send_message(
-            user_id,
-            f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен!\n"
-            f"Действует до: {end_date_str} МСК."
-        )
-    except Exception as exc:
-        log.error(f"Prodamus: не удалось уведомить пользователя {user_id}: {exc}")
+    if bot is not None:
+        try:
+            await bot.send_message(
+                user_id,
+                f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен!\n"
+                f"Действует до: {end_date_str} МСК.",
+            )
+        except Exception as exc:
+            log.error("Prodamus: не удалось уведомить пользователя %s: %s", user_id, exc)
 
-
-    if config.notifications_enabled:
-        for admin_id in await get_all_admin_ids():
+        if ref_notif:
             try:
-                await bot.send_message(
-                    admin_id,
-                    f"🔔 Новый платеж (Prodamus)!\n\n"
-                    f"Пользователь: {user_ref}\n"
-                    f"Тариф программы: {plan.name}\n"
-                    f"Сумма: {amount:.2f} руб.\n"
-                    f"OrderId: {payment_key}",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+                await bot.send_message(ref_notif["referrer_id"], ref_notif["text"], parse_mode="HTML")
+            except Exception as exc:
+                log.error("Prodamus: не удалось уведомить реферера %s: %s", ref_notif["referrer_id"], exc)
 
-    log.info(f"ОПЛАТА | Prodamus | {user_ref} | {plan.name} | {amount:.2f} руб | order={payment_key}")
+        if config and config.notifications_enabled:
+            await _send_admin_alert(
+                bot,
+                f"🔔 Новый платеж (Prodamus)!\n\n"
+                f"Пользователь: {user_ref}\n"
+                f"Тариф программы: {html.escape(plan.name or '')}\n"
+                f"Сумма: {amount:.2f} руб.\n"
+                f"OrderId: {html.escape(payment_key)}",
+            )
+
+    log.info("ОПЛАТА | Prodamus | %s | %s | %.2f руб | order=%s", user_ref, plan.name, amount, payment_key)
+
+
+async def _dispatch_prodamus_event(bot, session, data: dict, config: SubscriptionConfig | None) -> web.Response:
+    customer_extra = _parse_customer_extra(data.get("customer_extra"))
+    subscription_data = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
+    identities = extract_prodamus_identities(data, customer_extra, subscription_data)
+    event_kind = classify_prodamus_event(identities)
+    event_code = (
+        identities.get("action_code")
+        or identities.get("notification_code")
+        or identities.get("payment_status")
+        or "unknown"
+    )
+
+    plan, user_id, user_sub, intent, ambiguous_subscriber = await _resolve_context(
+        session, data, customer_extra, subscription_data, identities
+    )
+    subscription_id = identities.get("subscription_id")
+    profile_id = identities.get("profile_id")
+    prodamus_order_id = identities.get("prodamus_order_id")
+    merchant_order_num = identities.get("merchant_order_num")
+    now = msk_now()
+
+    if event_kind == "auto_payment_reminder":
+        await _handle_reminder(bot, session, plan, user_id, subscription_data)
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "subscription_deactivation":
+        if user_sub is not None:
+            user_sub.auto_renewal = False
+            if profile_id and not user_sub.prodamus_profile_id:
+                user_sub.prodamus_profile_id = profile_id
+            await session.commit()
+            initiator = identities.get("initiator") or "system"
+            log.info(
+                "PRODAMUS_DEACTIVATION | user_id=%s | sub_id=%s | initiator=%s",
+                user_sub.user_id,
+                subscription_id,
+                initiator,
+            )
+            if bot is not None and config and config.notifications_enabled:
+                user = await session.get(User, user_sub.user_id)
+                await _send_admin_alert(
+                    bot,
+                    f"🔕 Автопродление Prodamus отключено ({html.escape(initiator)})\n"
+                    f"Пользователь: {_format_user_ref(user, user_sub.user_id)}\n"
+                    f"Доступ сохраняется до: {format_msk(user_sub.end_date)} МСК",
+                )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "subscription_activation":
+        if user_sub is not None:
+            user_sub.auto_renewal = True
+            if profile_id and not user_sub.prodamus_profile_id:
+                user_sub.prodamus_profile_id = profile_id
+            if subscription_id and not user_sub.prodamus_subscription_id:
+                user_sub.prodamus_subscription_id = subscription_id
+            await session.commit()
+            initiator = identities.get("initiator") or "system"
+            log.info(
+                "PRODAMUS_ACTIVATION | user_id=%s | sub_id=%s | initiator=%s",
+                user_sub.user_id,
+                subscription_id,
+                initiator,
+            )
+            if bot is not None and config and config.notifications_enabled:
+                user = await session.get(User, user_sub.user_id)
+                await _send_admin_alert(
+                    bot,
+                    f"🔔 Автопродление Prodamus возобновлено ({html.escape(initiator)})\n"
+                    f"Пользователь: {_format_user_ref(user, user_sub.user_id)}",
+                )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "subscription_finish":
+        if user_sub is not None:
+            user_sub.auto_renewal = False
+            user = await session.get(User, user_sub.user_id)
+            if user is not None and user_sub.end_date:
+                user.subscription_end = user_sub.end_date
+            await session.commit()
+            reason = identities.get("action_reason") or "completed"
+            log.info(
+                "PRODAMUS_FINISH | user_id=%s | sub_id=%s | reason=%s",
+                user_sub.user_id,
+                subscription_id,
+                reason,
+            )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "auto_payment_failed":
+        await _handle_auto_payment_failed(
+            bot,
+            session,
+            config,
+            plan,
+            user_id,
+            user_sub,
+            data,
+            subscription_data,
+            identities,
+            event_code,
+        )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "refund":
+        payment_key = build_prodamus_payment_key(
+            identities,
+            "refund",
+            payload=data,
+            subscription_data=subscription_data,
+        ) or prodamus_order_id or merchant_order_num or hashlib.sha256(
+            json.dumps(redact_payment_payload(data), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:24]
+        raw_sum = _to_float(data.get("sum") or data.get("payment_amount"))
+        refund_result = await process_payment_refund(
+            session,
+            provider="prodamus",
+            payment_key=payment_key,
+            user_id=user_id,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            intent_token=identities.get("intent_token"),
+            amount=raw_sum,
+            currency=identities.get("currency") or "RUB",
+            reason=f"prodamus_webhook_refund:{event_code}",
+            revoke_access=True,
+            payload=data,
+        )
+        await session.commit()
+        if not refund_result.get("already_processed"):
+            await _send_admin_alert(
+                bot,
+                f"↩️ <b>Возврат платежа Prodamus</b>\n\n"
+                f"• Reconciliation ID: <code>{refund_result.get('reconciliation_id') or '-'}</code>\n"
+                f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
+                f"• User ID: <code>{refund_result.get('user_id') or 'не определён'}</code>\n"
+                f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(identities.get('currency') or 'RUB')}</b>\n"
+                f"• Доступ отозван: <b>{'да' if refund_result.get('access_revoked') else 'нет'}</b>\n"
+                f"• Реферальное начисление сторнировано: <b>{'да' if refund_result.get('referral_reversed') else 'нет'}</b>",
+            )
+        return web.Response(status=200, text="OK")
+
+    if event_kind == "payment_failed":
+        if intent is not None and intent.status == "pending":
+            await session.execute(
+                update(PaymentIntent)
+                .where(PaymentIntent.id == intent.id, PaymentIntent.status == "pending")
+                .values(status="cancelled")
+            )
+            intent.status = "cancelled"
+
+        payment_key = build_prodamus_payment_key(
+            identities,
+            event_code,
+            payload=data,
+            subscription_data=subscription_data,
+        )
+        pmt = await _find_existing_prodamus_payment(
+            session,
+            prodamus_order_id=prodamus_order_id,
+            payment_key=payment_key,
+            merchant_order_num=merchant_order_num,
+            include_merchant_pending=True,
+        )
+        if pmt is not None and pmt.status != "completed":
+            pmt.status = "failed"
+            pmt.prodamus_order_id = prodamus_order_id or pmt.prodamus_order_id
+            pmt.merchant_order_num = merchant_order_num or pmt.merchant_order_num
+            pmt.event_type = event_code
+            pmt.error_code = identities.get("error_code") or identities.get("payment_status")
+            pmt.review_reason = identities.get("error_text")
+            pmt.raw_payload = json.dumps(redact_payment_payload(data), ensure_ascii=False)
+            pmt.processed_at = now
+
+        user = await session.get(User, user_id) if user_id else None
+        await session.commit()
+
+        log.info(
+            "PRODAMUS_PAYMENT_FAILED | status=%s | order_id=%s | order_num=%s | user_id=%s | desc=%s",
+            event_code,
+            prodamus_order_id,
+            merchant_order_num,
+            user_id,
+            identities.get("error_text") or "-",
+        )
+
+        if config and config.notifications_enabled and user_id:
+            desc_line = f"\nПричина: {html.escape(identities['error_text'][:200])}" if identities.get("error_text") else ""
+            await _send_admin_alert(
+                bot,
+                f"⏹ Платёж прерван (Prodamus)\n"
+                f"Пользователь: {_format_user_ref(user, user_id)}\n"
+                f"Тариф программы: {html.escape(plan.name) if plan else 'не определён'}\n"
+                f"OrderId: {html.escape(str(payment_key or merchant_order_num or '-'))}{desc_line}",
+            )
+        return web.Response(status=200, text="OK")
+
+    # event_kind == "payment_success"
+    await _process_successful_payment(
+        bot,
+        session,
+        data,
+        config,
+        plan,
+        user_id,
+        customer_extra,
+        subscription_data,
+        subscription_id,
+        identities=identities,
+        intent=intent,
+        ambiguous_subscriber=ambiguous_subscriber,
+    )
+    return web.Response(status=200, text="OK")
 
 
 async def handle_prodamus_webhook(request: web.Request):
     bot = request.app["bot"]
 
+    content_type = (request.content_type or "").lower()
     try:
-        raw_json = await request.json()
-        data = raw_json if isinstance(raw_json, dict) else {}
+        if "json" in content_type:
+            raw_json = await request.json()
+            data = raw_json if isinstance(raw_json, dict) else {}
+        else:
+            try:
+                raw_json = await request.json()
+                data = raw_json if isinstance(raw_json, dict) else {}
+            except Exception:
+                post_data = await request.post()
+                flat_pairs = [(k, v if isinstance(v, str) else str(v)) for k, v in post_data.items()]
+                data = parse_prodamus_bracket_form(flat_pairs)
     except Exception:
-        try:
-            post_data = await request.post()
-            data = {}
-            for key, value in post_data.items():
-                _assign_nested(data, key, value)
-            data = _normalize_nested(data)
-        except Exception:
-            log.error("Prodamus webhook: не удалось прочитать тело запроса")
-            return web.Response(status=400, text="Bad request")
+        log.error("Prodamus webhook: не удалось прочитать тело запроса")
+        return web.Response(status=400, text="Bad request")
 
-    received_signature = data.pop("signature", "") or request.headers.get("Sign", "")
+    if not data:
+        log.warning("Prodamus webhook: пустое тело запроса")
+        return web.Response(status=400, text="Empty payload")
+
+    body_signature = data.pop("signature", "")
+    received_signature = request.headers.get("Sign", "") or body_signature
     if not received_signature:
         log.warning("Prodamus webhook: отсутствует подпись")
         return web.Response(status=400, text="Missing signature")
 
-    async with async_session_maker() as session:
-        config = await session.get(SubscriptionConfig, 1)
-        if not config or not config.prodamus_secret_key:
-            log.error("Prodamus webhook: секретный ключ не настроен")
-            return web.Response(status=503, text="Not configured")
+    try:
+        async with async_session_maker() as session:
+            config = await session.get(SubscriptionConfig, 1)
+            if not config or not config.prodamus_secret_key:
+                log.error("Prodamus webhook: секретный ключ не настроен")
+                return web.Response(status=503, text="Not configured")
 
-        if not verify_prodamus_signature(data, config.prodamus_secret_key, received_signature):
-            log.warning("Prodamus webhook: неверная подпись")
-            return web.Response(status=400, text="Invalid signature")
+            if not verify_prodamus_signature(data, config.prodamus_secret_key, received_signature):
+                log.warning("Prodamus webhook: неверная подпись")
+                return web.Response(status=400, text="Invalid signature")
 
-        customer_extra = _parse_customer_extra(data.get("customer_extra"))
-        subscription_data = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
-        plan, user_id, user_sub, subscription_id = await _resolve_plan_and_user(session, data, customer_extra, subscription_data)
-
-        payment_status = str(data.get("payment_status", "")).lower()
-        action_type = str(subscription_data.get("type", "")).lower()
-        action_code = str(subscription_data.get("action_code", "")).lower()
-        notification_code = str(subscription_data.get("notification_code", "")).lower()
-        event_code = action_code or notification_code or payment_status or "unknown"
-
-        if notification_code == "auto_payment_reminder":
-            await _handle_reminder(bot, session, plan, user_id, subscription_data)
-            return web.Response(status=200, text="OK")
-
-        if action_type == "action" and action_code in {"deactivation", "finish"}:
-            if user_sub:
-                user_sub.auto_renewal = False
-                if action_code == "finish" and user_sub.end_date < msk_now():
-                    user_sub.end_date = msk_now()
-                await session.commit()
-            return web.Response(status=200, text="OK")
-
-        success_markers = {"success", "paid", "completed"}
-        is_success = payment_status in success_markers or action_code == "auto_payment"
-        if not is_success:
-            order_id = data.get("order_id") or data.get("order_num")
-            if order_id and str(order_id).startswith("pi_"):
-                token = str(order_id)[3:]
-                intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
-                if intent and intent.status == "pending":
-                    intent.status = "cancelled"
-                    await session.commit()
-
-            payment_key = _build_payment_key(
-                data.get("order_id") or data.get("order_num"),
-                subscription_id,
-                event_code,
-                payload=data,
-                subscription_data=subscription_data,
-            )
-            if payment_key:
-                payment = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.order_id == payment_key))
-                if payment and payment.status != "completed":
-                    payment.status = "failed"
-                    payment.event_type = event_code
-                    payment.raw_payload = json.dumps(data, ensure_ascii=False)
-                    payment.processed_at = msk_now()
-                    await session.commit()
-
-            if config.notifications_enabled and user_id:
-                user = await session.get(User, user_id)
-                user_ref = _format_user_ref(user, user_id)
-                for admin_id in await get_all_admin_ids():
-                    try:
-                        await bot.send_message(
-                            admin_id,
-                            f"⏹ Платёж прерван (Prodamus)\nПользователь: {user_ref}\n"
-                            f"Тариф программы: {plan.name if plan else 'не определён'}\nOrderId: {payment_key}",
-                            parse_mode="HTML",
-                        )
-                    except Exception:
-                        pass
-            return web.Response(status=200, text="OK")
-
-        if not plan or not user_id:
-            log.warning(f"Prodamus webhook: не удалось сопоставить пользователя/тариф: {data}")
-            return web.Response(status=200, text="OK")
-
-        await _process_successful_payment(
-            bot,
-            session,
-            data,
-            config,
-            plan,
-            user_id,
-            customer_extra,
-            subscription_data,
-            subscription_id,
-        )
-
-    return web.Response(status=200, text="OK")
+            return await _dispatch_prodamus_event(bot, session, data, config)
+    except Exception:
+        # Return HTTP 500 on unexpected DB/runtime failures so Prodamus retries delivery!
+        log.exception("Prodamus webhook: внутренняя ошибка обработки")
+        return web.Response(status=500, text="Internal error")
 
 
 def setup_prodamus_webhooks(app: web.Application, bot):
@@ -784,42 +1650,8 @@ def setup_prodamus_webhooks(app: web.Application, bot):
 
 
 async def process_prodamus_payment(payload: dict, bot=None) -> web.Response:
+    """Direct programmatic entrypoint sharing the exact same processor as HTTP webhook."""
     data = dict(payload)
     async with async_session_maker() as session:
         config = await session.get(SubscriptionConfig, 1)
-        customer_extra = _parse_customer_extra(data.get("customer_extra"))
-        subscription_data = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
-        plan, user_id, user_sub, subscription_id = await _resolve_plan_and_user(session, data, customer_extra, subscription_data)
-
-        payment_status = str(data.get("payment_status", "")).lower()
-        action_code = str(subscription_data.get("action_code", "")).lower()
-        success_markers = {"success", "paid", "completed"}
-        is_success = payment_status in success_markers or action_code == "auto_payment"
-
-        if not is_success:
-            order_id = data.get("order_id") or data.get("order_num")
-            if order_id and str(order_id).startswith("pi_"):
-                token = str(order_id)[3:]
-                intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == token))
-                if intent and intent.status == "pending":
-                    intent.status = "cancelled"
-                    await session.commit()
-            return web.Response(status=200, text="Payment not successful")
-
-        if not plan or not user_id:
-            log.warning(f"process_prodamus_payment: could not resolve user/plan: {data}")
-            return web.Response(status=400, text="Unresolved plan/user")
-
-        await _process_successful_payment(
-            bot,
-            session,
-            data,
-            config,
-            plan,
-            user_id,
-            customer_extra,
-            subscription_data,
-            subscription_id,
-        )
-        await session.commit()
-    return web.Response(status=200, text="OK")
+        return await _dispatch_prodamus_event(bot, session, data, config)

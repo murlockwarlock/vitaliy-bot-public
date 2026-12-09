@@ -202,17 +202,22 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                             plan_to_charge = sub.plan.upgrades_to_plan if (
                                     sub.plan.is_trial and sub.plan.upgrades_to_plan) else sub.plan
                             if should_send_upcoming_charge_notification(sub.auto_renewal, sub.plan):
-                                user_promos = user.promo_codes if user else []
+                                active_promos = [p for p in user_promos if getattr(p, "is_active", True)]
                                 current_discount = sub.discount_percent
 
-                                best_promo = next((p for p in user_promos if not p.applies_to_all_plans and any(
-                                    ap.id == plan_to_charge.id for ap in p.applicable_plans)), None)
-                                if best_promo and best_promo.discount_percent > current_discount:
-                                    current_discount = best_promo.discount_percent
-                                elif not best_promo:
-                                    global_promo = next((p for p in user_promos if p.applies_to_all_plans), None)
-                                    if global_promo and global_promo.discount_percent > current_discount:
-                                        current_discount = global_promo.discount_percent
+                                plan_promos = [
+                                    p for p in active_promos
+                                    if not p.applies_to_all_plans
+                                    and any(ap.id == plan_to_charge.id for ap in p.applicable_plans)
+                                ]
+                                best_plan_promo = max(plan_promos, key=lambda p: p.discount_percent, default=None)
+                                if best_plan_promo and best_plan_promo.discount_percent > current_discount:
+                                    current_discount = best_plan_promo.discount_percent
+
+                                global_promos = [p for p in active_promos if p.applies_to_all_plans]
+                                best_global_promo = max(global_promos, key=lambda p: p.discount_percent, default=None)
+                                if best_global_promo and best_global_promo.discount_percent > current_discount:
+                                    current_discount = best_global_promo.discount_percent
 
                                 price = plan_to_charge.price * (1 - current_discount / 100)
                                 message_text = await get_notification_text(

@@ -358,11 +358,31 @@ class SubscriptionPlan(Base):
 
 class Transaction(Base):
     __tablename__ = 'transactions'
+    __table_args__ = (
+        Index(
+            'uq_transactions_payment_key',
+            'payment_key',
+            unique=True,
+            sqlite_where=text('payment_key IS NOT NULL'),
+            postgresql_where=text('payment_key IS NOT NULL'),
+        ),
+        Index(
+            'uq_transactions_tg_charge_id',
+            'telegram_payment_charge_id',
+            unique=True,
+            sqlite_where=text('telegram_payment_charge_id IS NOT NULL'),
+            postgresql_where=text('telegram_payment_charge_id IS NOT NULL'),
+        ),
+    )
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey('users.id'))
     amount = Column(Integer)
     currency = Column(String)
     provider = Column(String)
+    payment_source = Column(String(32), nullable=True)
+    payment_key = Column(String(255), nullable=True)
+    telegram_payment_charge_id = Column(String(255), nullable=True)
+    provider_payment_charge_id = Column(String(255), nullable=True)
     status = Column(String)
     created_at = Column(DateTime, default=msk_now)
 
@@ -424,18 +444,38 @@ class SubscriptionConfig(Base):
 
 class ProdamusPayment(Base):
     __tablename__ = 'prodamus_payments'
+    __table_args__ = (
+        Index(
+            'uq_prodamus_payments_prodamus_order_id',
+            'prodamus_order_id',
+            unique=True,
+            sqlite_where=text('prodamus_order_id IS NOT NULL'),
+            postgresql_where=text('prodamus_order_id IS NOT NULL'),
+        ),
+    )
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey('users.id'), nullable=False)
     plan_id = Column(Integer, ForeignKey('subscription_plans.id'), nullable=False)
     amount = Column(Float, nullable=False)
     order_id = Column(String, nullable=True, unique=True)
+    prodamus_order_id = Column(String(128), nullable=True)
+    merchant_order_num = Column(String(128), nullable=True, index=True)
     prodamus_subscription_id = Column(Integer, nullable=True, index=True)
+    prodamus_profile_id = Column(Integer, nullable=True, index=True)
+    currency = Column(String(16), nullable=True)
+    is_demo = Column(Boolean, default=False, nullable=False)
+    attempt = Column(Integer, nullable=True)
+    payment_num = Column(Integer, nullable=True)
+    error_code = Column(String(64), nullable=True)
+    review_reason = Column(Text, nullable=True)
     event_type = Column(String, nullable=True)
     raw_payload = Column(Text, nullable=True)
-    status = Column(String, default='pending', nullable=False)  # pending, completed, failed, canceled
+    status = Column(String, default='pending', nullable=False)  # pending, completed, failed, canceled, refunded, *_review
     promo_code = Column(String, nullable=True)
     created_at = Column(DateTime, default=msk_now)
     processed_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_by_admin_id = Column(BigInteger, nullable=True)
 
 
 class TrialUsageHistory(Base):
@@ -472,6 +512,15 @@ class SubscriptionNotificationLog(Base):
 
 class PaymentIntent(Base):
     __tablename__ = 'payment_intents'
+    __table_args__ = (
+        Index(
+            'uq_payment_intents_tg_charge_id',
+            'telegram_payment_charge_id',
+            unique=True,
+            sqlite_where=text('telegram_payment_charge_id IS NOT NULL'),
+            postgresql_where=text('telegram_payment_charge_id IS NOT NULL'),
+        ),
+    )
     id = Column(Integer, primary_key=True, autoincrement=True)
     token = Column(String, unique=True, index=True, nullable=False)
     user_id = Column(BigInteger, ForeignKey('users.id'), nullable=False, index=True)
@@ -481,13 +530,48 @@ class PaymentIntent(Base):
     promo_discount_rub = Column(Float, default=0.0, nullable=False)
     points_reserved = Column(Integer, default=0, nullable=False)
     final_amount = Column(Float, nullable=False)
+    currency = Column(String(16), default='RUB', nullable=False)
+    plan_name_snapshot = Column(String, nullable=True)
+    duration_value_snapshot = Column(Integer, nullable=True)
+    duration_unit_snapshot = Column(String(16), nullable=True)
+    is_trial_snapshot = Column(Boolean, nullable=True)
+    allow_auto_renewal_snapshot = Column(Boolean, nullable=True)
+    prodamus_subscription_id_snapshot = Column(Integer, nullable=True)
+    prodamus_autopayments_limit_snapshot = Column(Integer, nullable=True)
     provider = Column(String, nullable=False)  # 'telegram_pay', 'prodamus', 'balance'
     provider_payment_id = Column(String, nullable=True)
-    status = Column(String, default='pending', nullable=False)  # pending, authorized, paid, cancelled, expired
+    telegram_payment_charge_id = Column(String(255), nullable=True)
+    status = Column(String, default='pending', nullable=False)  # pending, authorized, paid, cancelled, expired, refunded
     created_at = Column(DateTime, default=msk_now, nullable=False)
     expires_at = Column(DateTime, nullable=True)
     pre_checkout_approved_at = Column(DateTime, nullable=True)
     paid_at = Column(DateTime, nullable=True)
+
+
+class PaymentReconciliationEvent(Base):
+    """Persistent reconciliation ledger for unmatched, mismatched, late, or refunded payments."""
+    __tablename__ = 'payment_reconciliation_events'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_dedup_key = Column(String(255), unique=True, nullable=False, index=True)
+    provider = Column(String(32), nullable=False, index=True)  # 'prodamus', 'telegram_pay', 'landing'
+    issue_type = Column(String(64), nullable=False, index=True)
+    status = Column(String(32), default='open', nullable=False, index=True)  # open, recovering, resolved_recovered, resolved_refunded, resolved_ignored, resolved_duplicate
+    user_id = Column(BigInteger, nullable=True, index=True)
+    plan_id = Column(Integer, nullable=True, index=True)
+    intent_token = Column(String(64), nullable=True, index=True)
+    provider_payment_id = Column(String(255), nullable=True)
+    prodamus_order_id = Column(String(128), nullable=True, index=True)
+    merchant_order_num = Column(String(128), nullable=True, index=True)
+    prodamus_subscription_id = Column(Integer, nullable=True)
+    prodamus_profile_id = Column(Integer, nullable=True)
+    amount = Column(Float, nullable=True)
+    currency = Column(String(16), nullable=True)
+    details = Column(Text, nullable=True)
+    redacted_payload = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=msk_now, nullable=False, index=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_by_admin_id = Column(BigInteger, nullable=True)
+    resolution_note = Column(Text, nullable=True)
 
 
 class Book(Base):
@@ -1389,6 +1473,98 @@ async def _ensure_postgresql_compat_schema(conn):
     ))
     await conn.execute(text(
         'ALTER TABLE "subscription_notification_logs" ADD COLUMN IF NOT EXISTS "claim_token" VARCHAR(64) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "payment_source" VARCHAR(32) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "payment_key" VARCHAR(255) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "telegram_payment_charge_id" VARCHAR(255) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "provider_payment_charge_id" VARCHAR(255) NULL'
+    ))
+    await conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_transactions_payment_key" '
+        'ON "transactions" ("payment_key") WHERE "payment_key" IS NOT NULL'
+    ))
+    await conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_transactions_tg_charge_id" '
+        'ON "transactions" ("telegram_payment_charge_id") WHERE "telegram_payment_charge_id" IS NOT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "prodamus_order_id" VARCHAR(128) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "merchant_order_num" VARCHAR(128) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "prodamus_profile_id" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "currency" VARCHAR(16) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "is_demo" BOOLEAN NOT NULL DEFAULT FALSE'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "attempt" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "payment_num" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "error_code" VARCHAR(64) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "review_reason" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "resolved_at" TIMESTAMP NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "prodamus_payments" ADD COLUMN IF NOT EXISTS "resolved_by_admin_id" BIGINT NULL'
+    ))
+    await conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_prodamus_payments_prodamus_order_id" '
+        'ON "prodamus_payments" ("prodamus_order_id") WHERE "prodamus_order_id" IS NOT NULL'
+    ))
+    await conn.execute(text(
+        'CREATE INDEX IF NOT EXISTS "ix_prodamus_payments_merchant_order_num" '
+        'ON "prodamus_payments" ("merchant_order_num")'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "currency" VARCHAR(16) NOT NULL DEFAULT \'RUB\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "plan_name_snapshot" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "duration_value_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "duration_unit_snapshot" VARCHAR(16) NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "is_trial_snapshot" BOOLEAN NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "allow_auto_renewal_snapshot" BOOLEAN NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "prodamus_subscription_id_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "prodamus_autopayments_limit_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "telegram_payment_charge_id" VARCHAR(255) NULL'
+    ))
+    await conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_payment_intents_tg_charge_id" '
+        'ON "payment_intents" ("telegram_payment_charge_id") WHERE "telegram_payment_charge_id" IS NOT NULL'
     ))
     await conn.execute(text(
         'UPDATE "funnel_config" '
