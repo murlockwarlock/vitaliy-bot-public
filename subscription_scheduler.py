@@ -202,7 +202,7 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                             plan_to_charge = sub.plan.upgrades_to_plan if (
                                     sub.plan.is_trial and sub.plan.upgrades_to_plan) else sub.plan
                             if should_send_upcoming_charge_notification(sub.auto_renewal, sub.plan):
-                                active_promos = [p for p in user_promos if getattr(p, "is_active", True)]
+                                active_promos = [p for p in (user.promo_codes or []) if getattr(p, "is_active", True)]
                                 current_discount = sub.discount_percent
 
                                 plan_promos = [

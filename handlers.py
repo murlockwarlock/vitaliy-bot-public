@@ -10073,6 +10073,9 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
                 if intent.provider == "telegram_pay":
                     await callback.answer("Счет на оплату уже выставлен в чате.", show_alert=False)
                     return
+                elif intent.provider == "prodamus":
+                    await callback.answer("Для этого заказа уже выбран Prodamus. Сформируй новый заказ.", show_alert=True)
+                    return
                 elif intent.provider in ("pending_choice", "checkout"):
                     claim_res = await session.execute(
                         update(PaymentIntent)

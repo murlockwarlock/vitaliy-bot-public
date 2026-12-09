@@ -1433,6 +1433,8 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
     if event_kind == "subscription_activation":
         if user_sub is not None:
             user_sub.auto_renewal = True
+            user_sub.payment_attempt_count = 0
+            user_sub.last_payment_attempt = None
             if profile_id and not user_sub.prodamus_profile_id:
                 user_sub.prodamus_profile_id = profile_id
             if subscription_id and not user_sub.prodamus_subscription_id:

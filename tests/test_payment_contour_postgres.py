@@ -92,7 +92,6 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
             "handlers",
             "prodamus_webhooks",
             "landing_webhook",
-            "subscription_notifications",
         ):
             self._stack.enter_context(patch(f"{mod_name}.async_session_maker", self.session_maker))
         self.addCleanup(self._stack.close)
