@@ -134,6 +134,31 @@ async def require_permission(
     return False
 
 
+def _permission_for_content_edit_callback(data: str) -> AdminPermission:
+    payload = data.removeprefix("edit_cont_")
+    source_callback = ""
+    if "__" in payload:
+        payload, source_callback = payload.rsplit("__", 1)
+    elif payload.count(":") >= 2:
+        _, _, source_callback = payload.split(":", 2)
+
+    if source_callback in {
+        "admin_sub_notifs_auto",
+        "admin_sub_notifs_rem",
+        "admin_reminders_settings",
+        "admin_habit_reminders",
+        "admin_journal_reminders",
+    }:
+        return AdminPermission.SYSTEM
+    if source_callback in {
+        "admin_sub_notifs",
+        "admin_prodamus_settings",
+        "admin_payment_settings",
+    } or payload.startswith(("pay:", "sub:")):
+        return AdminPermission.PAYMENTS
+    return AdminPermission.CONTENT
+
+
 def permission_for_callback(callback_data: str | None) -> AdminPermission | None:
     data = str(callback_data or "")
     if not data:
@@ -252,9 +277,20 @@ def permission_for_callback(callback_data: str | None) -> AdminPermission | None
             return AdminPermission.CLIENTS
         return AdminPermission.SYSTEM
 
-    if data == "admin_sub_notifs_rem":
+    if data.startswith("edit_cont_"):
+        return _permission_for_content_edit_callback(data)
+    if data in {
+        "admin_sub_notifs_rem",
+        "admin_sub_notifs_auto",
+        "admin_habit_reminders",
+        "admin_journal_reminders",
+        "admin_toggle_sub_notifs__admin_sub_notifs_auto",
+        "admin_toggle_sub_notifs__admin_sub_notifs_rem",
+        "set_game_window:admin_habit_reminders",
+        "set_game_broken_msg:admin_habit_reminders",
+    }:
         return AdminPermission.SYSTEM
-    if data == "admin_sub_notifs":
+    if data in {"admin_sub_notifs", "admin_toggle_sub_notifs__admin_sub_notifs"}:
         return AdminPermission.PAYMENTS
     if data.startswith((
         "admin_payment",

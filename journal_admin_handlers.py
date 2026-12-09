@@ -223,10 +223,11 @@ async def _ensure_admin(event: CallbackQuery | Message) -> bool:
 
 
 @router.callback_query(F.data == "admin_journal_menu")
-async def admin_journal_menu_handler(callback: CallbackQuery, state: FSMContext):
+async def admin_journal_menu_handler(callback: CallbackQuery | Message, state: FSMContext | None = None):
     if not await _ensure_admin(callback):
         return
-    await state.clear()
+    if state is not None:
+        await state.clear()
     async with async_session_maker() as session:
         cfg = await get_or_create_journal_config(session)
         total_q = (await session.scalar(select(func.count(JournalQuestion.id)))) or 0
@@ -243,7 +244,8 @@ async def admin_journal_menu_handler(callback: CallbackQuery, state: FSMContext)
         "• Рекомендуемый формат: 6–7 шагов\n"
     )
     await send_smart_content(callback, text, None, journal_admin_menu_keyboard())
-    await callback.answer()
+    if isinstance(callback, CallbackQuery) or hasattr(callback, "data"):
+        await callback.answer()
 
 
 @router.callback_query(F.data == "j_adm_q_list")

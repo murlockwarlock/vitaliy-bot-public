@@ -87,8 +87,8 @@ async def admin_followup_list(callback: CallbackQuery, state: FSMContext | None 
 
         kb = InlineKeyboardBuilder()
         text_lines = [
-            "💬 <b>Напоминания неактивным</b>\n",
-            "Цепочки сообщений для пользователей, которые надолго прервали диалог.\n",
+            "⏱ <b>Напоминания по цепочке</b>\n",
+            "Пошаговые цепочки сообщений для пользователей, которые надолго прервали диалог.\n",
             f"Страница {page + 1} из {total_pages}.\n",
         ]
 

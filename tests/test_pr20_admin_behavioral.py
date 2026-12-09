@@ -296,7 +296,7 @@ async def test_reminder_editor_real_cycle_returns_to_automation_section():
     with patch("handlers.send_smart_content", new_callable=AsyncMock) as render:
         await handlers.admin_reminders_settings(settings_callback, state)
     settings_markup = render.call_args.args[3]
-    editor_callback_data = "edit_cont_main:main_reminder_first"
+    editor_callback_data = "edit_cont_main:main_reminder_first:admin_reminders_settings"
     assert editor_callback_data in _callbacks(settings_markup)
 
     editor_callback = _callback(ADMIN_ID, editor_callback_data)
