@@ -5,7 +5,7 @@ import pytest
 
 import handlers
 import keyboards as kb
-from database import AdminNavigationContext, BotConfig, PaymentConfig, async_session_maker, init_db
+from database import AdminNavigationContext, BotConfig, PaymentConfig, SubscriptionConfig, async_session_maker, init_db
 from tests.test_pr20_admin_behavioral import _callback as mock_callback
 from tests.test_pr20_admin_behavioral import _callbacks, _cleanup_users, _ensure_admin, _state
 
@@ -242,30 +242,43 @@ async def test_payment_toggles_return_to_payment_menu_after_rerender():
     await init_db()
     await _ensure_admin(ADMIN_ID)
 
-    for callback_prefix, handler in (
-        ("admin_toggle_sub_notifs", handlers.admin_toggle_sub_notifs),
-        ("admin_toggle_subscriptions", handlers.admin_toggle_subscriptions),
-    ):
-        state = _state(ADMIN_ID)
-        settings = _callback("admin_prodamus_settings")
-        await handlers.admin_prodamus_settings(settings, state)
-        toggle_data = next(
-            button.callback_data
-            for row in settings.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
-            for button in row
-            if button.callback_data and button.callback_data.startswith(f"{callback_prefix}__")
-        )
+    async with async_session_maker() as session:
+        sub_cfg = await session.get(SubscriptionConfig, 1)
+        prev_notifs = sub_cfg.notifications_enabled if sub_cfg else True
+        prev_enabled = sub_cfg.subscriptions_enabled if sub_cfg else True
 
-        toggle = _callback(toggle_data)
-        await handler(toggle, state)
-        rerendered = toggle.message.edit_reply_markup.call_args.kwargs["reply_markup"]
-        back_data = rerendered.inline_keyboard[-1][0].callback_data
-        assert back_data == "admin_payment_settings"
+    try:
+        for callback_prefix, handler in (
+            ("admin_toggle_sub_notifs", handlers.admin_toggle_sub_notifs),
+            ("admin_toggle_subscriptions", handlers.admin_toggle_subscriptions),
+        ):
+            state = _state(ADMIN_ID)
+            settings = _callback("admin_prodamus_settings")
+            await handlers.admin_prodamus_settings(settings, state)
+            toggle_data = next(
+                button.callback_data
+                for row in settings.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
+                for button in row
+                if button.callback_data and button.callback_data.startswith(f"{callback_prefix}__")
+            )
 
-        back = _callback(back_data)
-        with patch("handlers.send_smart_content", new_callable=AsyncMock) as payment_render:
-            await handlers.admin_payment_settings(back, state)
-        assert "Подписки и оплата" in payment_render.call_args.args[1]
+            toggle = _callback(toggle_data)
+            await handler(toggle, state)
+            rerendered = toggle.message.edit_reply_markup.call_args.kwargs["reply_markup"]
+            back_data = rerendered.inline_keyboard[-1][0].callback_data
+            assert back_data == "admin_payment_settings"
+
+            back = _callback(back_data)
+            with patch("handlers.send_smart_content", new_callable=AsyncMock) as payment_render:
+                await handlers.admin_payment_settings(back, state)
+            assert "Подписки и оплата" in payment_render.call_args.args[1]
+    finally:
+        async with async_session_maker() as session:
+            sub_cfg = await session.get(SubscriptionConfig, 1)
+            if sub_cfg is not None:
+                sub_cfg.notifications_enabled = prev_notifs
+                sub_cfg.subscriptions_enabled = prev_enabled
+                await session.commit()
 
 
 @pytest.mark.asyncio
