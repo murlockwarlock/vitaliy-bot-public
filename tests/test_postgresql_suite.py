@@ -90,6 +90,7 @@ class PostgreSQLConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(text("ALTER TABLE followup_deliveries ADD COLUMN IF NOT EXISTS claim_token VARCHAR(64);"))
                 await conn.execute(text("ALTER TABLE bot_config ADD COLUMN IF NOT EXISTS content_em_dash_normalized BOOLEAN NOT NULL DEFAULT FALSE;"))
                 await conn.execute(text("ALTER TABLE funnel_meditations ADD COLUMN IF NOT EXISTS audio_title_synced_for VARCHAR;"))
+                await conn.execute(text("ALTER TABLE habit_config ADD COLUMN IF NOT EXISTS broken_streak_message TEXT;"))
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_followup_run ON followup_runs (campaign_id, user_id, dialogue_id) WHERE status = 'active';"))
             self.session_maker = async_sessionmaker(
                 bind=self.engine, class_=AsyncSession, expire_on_commit=False
@@ -1883,3 +1884,241 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 f"@{prefix}_older",
             ],
         )
+
+    async def test_notification_dedup_two_workers_concurrent_and_restart_postgres(self):
+        """PostgreSQL 18 MVCC: concurrent scheduler + payment_monitor and post-restart dedup send strictly once."""
+        from unittest.mock import AsyncMock, patch
+        import background_worker
+        import database as db_mod
+        import subscription_scheduler
+        from database import (
+            PaymentConfig,
+            SubscriptionConfig,
+            SubscriptionNotificationLog,
+            UserSubscription,
+        )
+
+        uid = self._unique_id(4400000)
+        end_dt = datetime(2026, 11, 23, 19, 54)
+        warn_time = datetime(2026, 11, 21, 19, 0)
+        exp_time = end_dt + timedelta(minutes=10)
+        end_marker = end_dt.strftime("%Y%m%d%H%M")
+
+        orig_pay_mode = None
+        orig_sub_notifs = None
+        restart_engine = None
+
+        async with self.session_maker() as session:
+            p_cfg = await session.get(PaymentConfig, 1)
+            if p_cfg:
+                orig_pay_mode = p_cfg.mode
+                p_cfg.mode = "subscription"
+            else:
+                session.add(PaymentConfig(id=1, mode="subscription"))
+
+            s_cfg = await session.get(SubscriptionConfig, 1)
+            if s_cfg:
+                orig_sub_notifs = s_cfg.notifications_enabled
+                s_cfg.notifications_enabled = False
+            else:
+                session.add(SubscriptionConfig(id=1, notifications_enabled=False, subscriptions_enabled=True))
+
+            session.add(User(id=uid, first_name="PgRaceUser", username=f"pg_race_{uid}", subscription_end=end_dt))
+            session.add(
+                UserSubscription(
+                    user_id=uid,
+                    plan_id=None,
+                    start_date=datetime(2026, 11, 16, 19, 54),
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Trial Welcome",
+                    discount_percent=0,
+                )
+            )
+            await session.commit()
+
+        try:
+            bot = AsyncMock()
+            with patch.object(subscription_scheduler, "async_session_maker", self.session_maker), \
+                 patch.object(background_worker, "async_session_maker", self.session_maker), \
+                 patch.object(db_mod, "async_session_maker", self.session_maker), \
+                 patch.object(subscription_scheduler, "get_all_admin_ids", new=AsyncMock(return_value=set())):
+                # 1. Repeated concurrent scheduler runs on 2d warning + payment_monitor -> strictly 1 send for uid
+                await asyncio.gather(
+                    *(subscription_scheduler.check_subscriptions(bot, now=warn_time) for _ in range(4))
+                )
+                await background_worker.process_payment_monitor(bot, now=end_dt - timedelta(hours=47, minutes=30))
+                warn_sends = [c for c in bot.send_message.await_args_list if c.args and c.args[0] == uid]
+                self.assertEqual(len(warn_sends), 1)
+
+                # 2. Two distinct workers racing concurrently on expiry under real PostgreSQL 18 MVCC -> strictly 1 send
+                bot.send_message.reset_mock()
+                await asyncio.gather(
+                    subscription_scheduler.check_subscriptions(bot, now=exp_time),
+                    background_worker.process_payment_monitor(bot, now=exp_time),
+                )
+                exp_sends = [c for c in bot.send_message.await_args_list if c.args and c.args[0] == uid]
+                self.assertEqual(len(exp_sends), 1)
+
+            # 3. Simulated process restart with a fresh PostgreSQL engine/pool -> 0 duplicate sends
+            async with self.session_maker() as session:
+                user = await session.get(User, uid)
+                user.subscription_end = end_dt
+                await session.commit()
+
+            restart_engine = create_async_engine(POSTGRES_URL, connect_args={"timeout": 5})
+            restart_sessions = async_sessionmaker(bind=restart_engine, class_=AsyncSession, expire_on_commit=False)
+            bot_restarted = AsyncMock()
+            with patch.object(subscription_scheduler, "async_session_maker", restart_sessions), \
+                 patch.object(background_worker, "async_session_maker", restart_sessions), \
+                 patch.object(db_mod, "async_session_maker", restart_sessions), \
+                 patch.object(subscription_scheduler, "get_all_admin_ids", new=AsyncMock(return_value=set())):
+                await subscription_scheduler.check_subscriptions(bot_restarted, now=warn_time + timedelta(minutes=15))
+                await subscription_scheduler.check_subscriptions(bot_restarted, now=exp_time + timedelta(minutes=15))
+                await background_worker.process_payment_monitor(bot_restarted, now=exp_time + timedelta(minutes=20))
+            restarted_sends = [c for c in bot_restarted.send_message.await_args_list if c.args and c.args[0] == uid]
+            self.assertEqual(len(restarted_sends), 0)
+
+            async with self.session_maker() as session:
+                logs = (
+                    await session.execute(
+                        select(SubscriptionNotificationLog).where(
+                            SubscriptionNotificationLog.recipient_id == uid,
+                            SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                        )
+                    )
+                ).scalars().all()
+                self.assertEqual(len(logs), 1)
+        finally:
+            if restart_engine is not None:
+                await restart_engine.dispose()
+            async with self.session_maker() as session:
+                await session.execute(
+                    delete(SubscriptionNotificationLog).where(SubscriptionNotificationLog.recipient_id == uid)
+                )
+                await session.execute(delete(UserSubscription).where(UserSubscription.user_id == uid))
+                await session.execute(delete(User).where(User.id == uid))
+                if orig_pay_mode is not None:
+                    p_cfg = await session.get(PaymentConfig, 1)
+                    if p_cfg:
+                        p_cfg.mode = orig_pay_mode
+                if orig_sub_notifs is not None:
+                    s_cfg = await session.get(SubscriptionConfig, 1)
+                    if s_cfg:
+                        s_cfg.notifications_enabled = orig_sub_notifs
+                await session.commit()
+
+    async def test_postgresql_compat_migration_preserves_existing_data(self):
+        """PostgreSQL 18 schema + data migration restores broken_streak_message and seeds notif_* without losing data."""
+        from database import (
+            Content,
+            DEFAULT_HABIT_BROKEN_STREAK_MESSAGE,
+            DEFAULT_NOTIF_TRIAL_DISCOUNT,
+            HabitConfig,
+            run_data_migrations,
+        )
+
+        orig_habit_snapshot = None
+        orig_trial_expiring = None
+        orig_trial_discount = None
+
+        async with self.session_maker() as session:
+            h_cfg = await session.get(HabitConfig, 1)
+            if h_cfg:
+                orig_habit_snapshot = (
+                    h_cfg.mode,
+                    h_cfg.is_paid,
+                    h_cfg.streak_days,
+                    h_cfg.reward_sequence,
+                    h_cfg.time_window_minutes,
+                    h_cfg.final_message,
+                    h_cfg.broken_streak_message,
+                )
+            else:
+                h_cfg = HabitConfig(id=1)
+                session.add(h_cfg)
+            h_cfg.mode = "custom"
+            h_cfg.is_paid = False
+            h_cfg.streak_days = 10
+            h_cfg.reward_sequence = "П,О,Б,Е,Д,А,!,!,!,!"
+            h_cfg.time_window_minutes = 45
+            h_cfg.final_message = "Победа PG!"
+
+            c_exp = await session.get(Content, "notif_trial_expiring")
+            if c_exp:
+                orig_trial_expiring = c_exp.text_content
+                c_exp.text_content = "PG кастомный текст до {date}"
+            else:
+                session.add(Content(key="notif_trial_expiring", text_content="PG кастомный текст до {date}"))
+
+            c_disc = await session.get(Content, "notif_trial_discount")
+            if c_disc:
+                orig_trial_discount = c_disc.text_content
+                await session.delete(c_disc)
+
+            await session.commit()
+
+        try:
+            # Drop broken_streak_message to simulate a pre-migration PostgreSQL table, then migrate
+            async with self.engine.begin() as conn:
+                await conn.execute(text('ALTER TABLE "habit_config" DROP COLUMN IF EXISTS "broken_streak_message"'))
+                await _ensure_postgresql_compat_schema(conn)
+                col_check = await conn.execute(text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'habit_config' AND column_name = 'broken_streak_message'"
+                ))
+                self.assertEqual(col_check.scalar(), "broken_streak_message")
+
+                constraint_check = await conn.execute(text(
+                    "SELECT constraint_name FROM information_schema.table_constraints "
+                    "WHERE table_name = 'subscription_notification_logs' "
+                    "  AND constraint_name = 'uq_sub_notif_recipient_key'"
+                ))
+                self.assertEqual(constraint_check.scalar(), "uq_sub_notif_recipient_key")
+
+            async with self.session_maker() as session:
+                await run_data_migrations(session)
+
+            async with self.session_maker() as session:
+                migrated = await session.get(HabitConfig, 1)
+                self.assertEqual(migrated.mode, "custom")
+                self.assertFalse(migrated.is_paid)
+                self.assertEqual(migrated.streak_days, 10)
+                self.assertEqual(migrated.reward_sequence, "П,О,Б,Е,Д,А,!,!,!,!")
+                self.assertEqual(migrated.time_window_minutes, 45)
+                self.assertEqual(migrated.final_message, "Победа PG!")
+                self.assertEqual(migrated.broken_streak_message, DEFAULT_HABIT_BROKEN_STREAK_MESSAGE)
+
+                self.assertEqual((await session.get(Content, "notif_trial_expiring")).text_content, "PG кастомный текст до {date}")
+                self.assertEqual((await session.get(Content, "notif_trial_discount")).text_content, DEFAULT_NOTIF_TRIAL_DISCOUNT)
+
+                # Idempotency check: custom broken_streak_message survives a repeated migration run
+                migrated.broken_streak_message = "PG кастомный срыв {reward}"
+                await session.commit()
+
+            async with self.engine.begin() as conn:
+                await _ensure_postgresql_compat_schema(conn)
+            async with self.session_maker() as session:
+                await run_data_migrations(session)
+                self.assertEqual((await session.get(HabitConfig, 1)).broken_streak_message, "PG кастомный срыв {reward}")
+        finally:
+            async with self.session_maker() as session:
+                h_cfg = await session.get(HabitConfig, 1)
+                if h_cfg and orig_habit_snapshot is not None:
+                    (
+                        h_cfg.mode,
+                        h_cfg.is_paid,
+                        h_cfg.streak_days,
+                        h_cfg.reward_sequence,
+                        h_cfg.time_window_minutes,
+                        h_cfg.final_message,
+                        h_cfg.broken_streak_message,
+                    ) = orig_habit_snapshot
+                c_exp = await session.get(Content, "notif_trial_expiring")
+                if c_exp and orig_trial_expiring is not None:
+                    c_exp.text_content = orig_trial_expiring
+                if orig_trial_discount is not None:
+                    c_disc = await session.get(Content, "notif_trial_discount")
+                    if c_disc:
+                        c_disc.text_content = orig_trial_discount
+                await session.commit()

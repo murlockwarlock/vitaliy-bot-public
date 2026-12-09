@@ -59,7 +59,7 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     UserSubscription, PromoCode, ProdamusPayment, TrialUsageHistory, get_all_admin_ids, \
     PaymentIntent, ReferralPaymentLog, AiDisclaimerClaim, TopicDialogueConfig, PendingAiFlow, SessionSummary, SummaryClaim, \
     UserTopicSession, PreTestClaim, TopicPrerecordedDelivery, TestSession, TestAttempt, MenuSection, MenuButton, \
-    AdminNavigationContext, JournalEntry, QuickNote, sync_book_menu_buttons
+    AdminNavigationContext, JournalEntry, QuickNote, sync_book_menu_buttons, DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
 import keyboards as kb
 from menu_service import classify_menu_action, is_menu_section_enabled, validate_menu_url
 from ai_dialogue_service import (
@@ -529,6 +529,7 @@ class AdminStates(StatesGroup):
     set_game_rewards = State()
     set_game_window = State()
     set_game_msg = State()
+    set_game_broken_msg = State()
     add_book_title = State()
     add_book_url = State()
     plan_name = State()
@@ -3763,6 +3764,14 @@ async def habit_cancel_delete(callback: CallbackQuery, bot: Bot):
     await habit_my_list(callback, bot)
 
 
+def build_habit_broken_streak_text(reward: str | None, custom_template: str | None = None) -> str:
+    safe_reward = html.escape(reward or "⭐")
+    template = (custom_template or "").strip() or DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
+    if "{reward}" in template:
+        return template.replace("{reward}", safe_reward)
+    return f"{template}\n\nНаграда: <b>{safe_reward}</b>"
+
+
 @router.callback_query(F.data.startswith("habit_done_track"))
 async def habit_track_done(callback: CallbackQuery):
     # Пытаемся достать ID привычки из callback (если мы его туда положили, если нет - надо искать по контексту)
@@ -3838,8 +3847,11 @@ async def habit_track_done(callback: CallbackQuery):
 
             if reset_needed:
                 habit.current_streak = 1  # Начинаем заново с 1 (так как текущее действие засчитываем)
-                safe_reward = html.escape(rewards_list[0]) if rewards_list else "⭐"
-                message_text = f"😔 <b>Серия прервана!</b> (Ты не успел(а) вовремя или пропустил(а) день).\nНачинаем сначала!\n\nНаграда: <b>{safe_reward}</b>"
+                first_reward = rewards_list[0] if rewards_list else "⭐"
+                message_text = build_habit_broken_streak_text(
+                    first_reward,
+                    getattr(config, "broken_streak_message", None),
+                )
             else:
                 habit.current_streak += 1
                 # Защита от выхода за пределы массива
@@ -3875,10 +3887,15 @@ async def habit_track_done(callback: CallbackQuery):
 
             else:
                 # Просто обновление сообщения
-                await callback.message.edit_text(
-                    f"{callback.message.html_text}\n\n{message_text}",
-                    parse_mode='HTML'
-                )
+                updated_text = f"{callback.message.html_text}\n\n{message_text}"
+                try:
+                    await callback.message.edit_text(updated_text, parse_mode='HTML')
+                except TelegramBadRequest as exc:
+                    err = str(exc).lower()
+                    if "parse entities" in err or "entity" in err or "can't parse" in err:
+                        await callback.message.edit_text(updated_text, parse_mode=None)
+                    else:
+                        raise
 
             await session.commit()
 
@@ -4786,7 +4803,7 @@ async def cmd_help(message: Message):
             "ставит время, бот каждый день присылает напоминание. "
             "Можно настроить серии дней и награды.\n\n"
             "В админке: шаблоны привычек, геймификация (дни цикла, "
-            "награды, окно выполнения, текст победы), платность.\n\n"
+            "награды, окно выполнения, текст победы и прерванной серии), платность.\n\n"
 
             "━━━━━━━━━━━━━━━━━━━━\n"
             "🤝 <b>РЕФЕРАЛЬНАЯ ПРОГРАММА</b>\n"
@@ -5676,6 +5693,46 @@ async def admin_manage_buttons(event, state: FSMContext | None = None):
         await event.answer("Откройте раздел «Контент», чтобы управлять кнопками.")
     return
 
+SUBSCRIPTION_NOTIFICATION_ITEMS = (
+    ("notif_trial_expiring", "🔔 Окончание пробного периода"),
+    ("notif_trial_discount", "🔔 Пробный период (со скидкой)"),
+    ("notif_trial_finished", "🔔 Пробный период завершён"),
+    ("notif_sub_renewal", "🔔 Напоминание об автопродлении"),
+    ("notif_sub_expiring", "🔔 Окончание подписки"),
+    ("notif_sub_expired", "🔔 Подписка истекла"),
+    ("notif_low_balance", "🔔 Низкий баланс токенов"),
+)
+
+NOTIFICATION_PLACEHOLDER_HINTS = {
+    "habit_reminder_text": "Используйте <code>{habit_name}</code> для автоматической подстановки названия привычки.",
+    "notif_trial_expiring": (
+        "Доступные переменные: <code>{date}</code> — дата окончания (МСК), "
+        "<code>{time_left}</code> — сколько осталось (например: «2 дн.», «2 ч.»)."
+    ),
+    "notif_trial_discount": (
+        "Доступные переменные: <code>{date}</code> — дата окончания (МСК), "
+        "<code>{time_left}</code> — сколько осталось, <code>{discount}</code> — скидка в %."
+    ),
+    "notif_trial_finished": (
+        "Доступная переменная: <code>{date}</code> — дата окончания пробного периода (необязательно)."
+    ),
+    "notif_sub_renewal": (
+        "Доступные переменные: <code>{date}</code> — дата продления (МСК), "
+        "<code>{plan_name}</code> — название тарифа, <code>{price}</code> — сумма к оплате (руб.)."
+    ),
+    "notif_sub_expiring": (
+        "Доступные переменные: <code>{time_left}</code> — сколько осталось (например: «48 часов», «24 часа», «2 часа»), "
+        "<code>{date}</code> — дата окончания (МСК)."
+    ),
+    "notif_sub_expired": (
+        "Доступные переменные: <code>{plan_name}</code> — название тарифа, "
+        "<code>{date}</code> — дата окончания (необязательно)."
+    ),
+    "notif_low_balance": (
+        "Доступная переменная: <code>{threshold}</code> — порог низкого баланса."
+    ),
+}
+
 CATEGORIES = {
     "main": {
         "welcome_msg": "Приветственное сообщение",
@@ -5736,6 +5793,7 @@ CATEGORIES = {
     },
     "subscription": {
         "subscription_info": "Экран подписки",
+        **dict(SUBSCRIPTION_NOTIFICATION_ITEMS),
     },
     "extended": {
         "extended_menu_intro": "Вступление расширенного меню",
@@ -5791,11 +5849,19 @@ HUMAN_NAMES = {
     "habit_reminder_text": "Напоминание о привычке",
     "extended_menu_intro": "Вступление расширенного меню",
     "thematic_sessions_intro": "Страница тематических сессий",
+    "notif_trial_expiring": "Уведомление: окончание пробного периода",
+    "notif_trial_discount": "Уведомление: пробный период со скидкой",
+    "notif_trial_finished": "Уведомление: пробный период завершён",
+    "notif_sub_renewal": "Уведомление: напоминание об автопродлении",
+    "notif_sub_expiring": "Уведомление: окончание подписки",
+    "notif_sub_expired": "Уведомление: подписка истекла",
+    "notif_low_balance": "Уведомление: низкий баланс токенов",
 }
 
 
 _CONTENT_EDITOR_DEFAULT_BACK = {
     "pay": "admin_payment_settings",
+    "sub": "admin_sub_notifs",
     "buttons": "admin_manage_buttons",
 }
 _CONTENT_EDITOR_ALLOWED_BACK = {
@@ -5803,6 +5869,8 @@ _CONTENT_EDITOR_ALLOWED_BACK = {
     "admin_manage_buttons",
     "admin_payment_settings",
     "admin_prodamus_settings",
+    "admin_sub_notifs",
+    "admin_sub_notifs_rem",
     "admin_reminders_settings",
     "admin_cat_books",
 }
@@ -5843,6 +5911,15 @@ async def _return_from_content_editor(
         role = await get_admin_role(getattr(event.from_user, "id", None))
         if role_has_permission(role, AdminPermission.PAYMENTS):
             await admin_prodamus_settings(event, state=state)
+        else:
+            await admin_content_list(event, state=state)
+        return
+    if callback_data in {"admin_sub_notifs", "admin_sub_notifs_rem"}:
+        from_reminders = callback_data == "admin_sub_notifs_rem"
+        needed = AdminPermission.SYSTEM if from_reminders else AdminPermission.PAYMENTS
+        role = await get_admin_role(getattr(event.from_user, "id", None))
+        if role_has_permission(role, needed):
+            await admin_sub_notifs(event, state=state, from_reminders=from_reminders)
         else:
             await admin_content_list(event, state=state)
         return
@@ -5963,8 +6040,9 @@ async def edit_content_start(callback: CallbackQuery, state: FSMContext):
         if content_obj.media:
             media_types = ", ".join(m.file_type for m in content_obj.media)
             info_parts.append(f"<b>Текущее медиа:</b> {media_types}")
-    if key == "habit_reminder_text":
-        info_parts.append("\n💡 <i>Используйте <code>{habit_name}</code> для автоматической подстановки названия привычки.</i>")
+    placeholder_hint = NOTIFICATION_PLACEHOLDER_HINTS.get(key)
+    if placeholder_hint:
+        info_parts.append(f"\n💡 <i>{placeholder_hint}</i>")
     info_parts.append("\nОтправьте новое значение (текст, фото или видео) или нажмите «Назад»:")
     text = "\n".join(info_parts)
 
@@ -8424,12 +8502,15 @@ async def admin_habit_game(event, state: FSMContext | None = None):
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
 
+    final_msg = conf.final_message or ""
+    broken_msg = conf.broken_streak_message or DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
     text = (
         f"🏆 <b>Настройки геймификации</b>\n\n"
         f"🗓 <b>Дней в цикле:</b> {conf.streak_days}\n"
         f"🎁 <b>Награды:</b> {html.escape(conf.reward_sequence or '')}\n"
         f"⏳ <b>Окно выполнения:</b> {conf.time_window_minutes} мин.\n"
-        f"🎉 <b>Сообщение победы:</b>\n<i>{html.escape(conf.final_message or '')[:100]}...</i>"
+        f"🎉 <b>Сообщение победы:</b>\n<i>{html.escape(final_msg[:100])}...</i>\n"
+        f"💔 <b>Сообщение прерванной серии:</b>\n<i>{html.escape(broken_msg[:100])}...</i>"
     )
 
     builder = InlineKeyboardBuilder()
@@ -8437,6 +8518,7 @@ async def admin_habit_game(event, state: FSMContext | None = None):
     builder.button(text="✏️ Изменить награды (буквы)", callback_data="set_game_rewards")
     builder.button(text="✏️ Изменить время (минуты)", callback_data="set_game_window")
     builder.button(text="✏️ Изменить текст победы", callback_data="set_game_msg")
+    builder.button(text="✏️ Изменить текст прерванной серии", callback_data="set_game_broken_msg")
     builder.button(text="⬅️ Назад", callback_data="admin_habit_settings")
     builder.adjust(1)
 
@@ -8530,9 +8612,16 @@ async def set_game_window_save(message: Message, state: FSMContext, bot: Bot):
 async def set_game_msg_start(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(AdminStates.set_game_msg)
+    async with async_session_maker() as session:
+        conf = await session.get(HabitConfig, 1)
+        current_text = (conf.final_message or "") if conf else ""
+    prompt = "Введите текст поздравления при завершении цикла."
+    if current_text:
+        prompt = f"<b>Текущий текст победы:</b>\n{truncate_html_preview(current_text, max_length=1200)}\n\n{prompt}"
     await callback.message.answer(
-        "Введите текст поздравления при завершении цикла.",
+        prompt,
         reply_markup=kb.back_to_previous_menu("admin_habit_game"),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -8546,6 +8635,39 @@ async def set_game_msg_save(message: Message, state: FSMContext, bot: Bot):
     async with async_session_maker() as session:
         conf = await session.get(HabitConfig, 1)
         conf.final_message = message.html_text or message.text
+        await session.commit()
+    await state.clear()
+    await admin_habit_game(message)
+
+
+@router.callback_query(F.data == "set_game_broken_msg")
+async def set_game_broken_msg_start(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(AdminStates.set_game_broken_msg)
+    async with async_session_maker() as session:
+        conf = await session.get(HabitConfig, 1)
+        current_text = (conf.broken_streak_message if conf and conf.broken_streak_message else DEFAULT_HABIT_BROKEN_STREAK_MESSAGE)
+    await callback.message.answer(
+        f"<b>Текущий текст прерванной серии:</b>\n"
+        f"{truncate_html_preview(current_text, max_length=1200)}\n\n"
+        f"Введите новый текст сообщения при прерванной серии.\n"
+        f"💡 <i>Используйте <code>{{reward}}</code> для подстановки первой награды нового цикла "
+        f"(если не указать — награда добавится в конце автоматически).</i>",
+        reply_markup=kb.back_to_previous_menu("admin_habit_game"),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.set_game_broken_msg, ~F.text.startswith('/'))
+async def set_game_broken_msg_save(message: Message, state: FSMContext, bot: Bot):
+    await clean_chat_after_input(message, state)
+    if not (message.html_text or message.text or "").strip():
+        await message.answer("Текст не может быть пустым. Попробуйте ещё раз:")
+        return
+    async with async_session_maker() as session:
+        conf = await session.get(HabitConfig, 1)
+        conf.broken_streak_message = message.html_text or message.text
         await session.commit()
     await state.clear()
     await admin_habit_game(message)
@@ -10020,6 +10142,37 @@ async def admin_prodamus_settings(callback: CallbackQuery, state: FSMContext | N
         parse_mode="HTML",
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.in_({"admin_sub_notifs", "admin_sub_notifs_rem"}))
+async def admin_sub_notifs(event, state: FSMContext | None = None, from_reminders: bool | None = None):
+    is_from_reminders = (
+        from_reminders
+        if from_reminders is not None
+        else (getattr(event, "data", "") == "admin_sub_notifs_rem")
+    )
+    required_perm = AdminPermission.SYSTEM if is_from_reminders else AdminPermission.PAYMENTS
+    if not await require_permission(event, required_perm, state=state):
+        return
+    await _clear_admin_navigation_state(state)
+
+    self_callback = "admin_sub_notifs_rem" if is_from_reminders else "admin_sub_notifs"
+    back_callback = "admin_reminders_settings" if is_from_reminders else "admin_prodamus_settings"
+    if state is not None:
+        await state.update_data(return_callback=self_callback)
+
+    builder = InlineKeyboardBuilder()
+    for key, label in SUBSCRIPTION_NOTIFICATION_ITEMS:
+        builder.button(text=label, callback_data=f"edit_cont_sub:{key}:{self_callback}")
+    builder.button(text="⬅️ Назад", callback_data=back_callback)
+    builder.adjust(1)
+
+    text = (
+        "🔔 <b>Тексты уведомлений о подписке и оплате</b>\n\n"
+        "Выберите уведомление, чтобы посмотреть текущий текст и изменить его.\n"
+        "Изменения применяются сразу без перезапуска бота."
+    )
+    await send_smart_content(event, text, None, builder.as_markup())
 
 
 @router.callback_query(F.data.startswith("admin_prodamus_keys"))
@@ -12699,6 +12852,10 @@ async def admin_reminders_settings(event, state: FSMContext | None = None):
     builder.button(
         text="✏️ Напоминание о дневнике",
         callback_data="edit_cont_journal:journal_reminder_text",
+    )
+    builder.button(
+        text="🔔 Уведомления о подписке и оплате",
+        callback_data="admin_sub_notifs_rem",
     )
     builder.button(text="⬅️ Назад", callback_data="admin_section_automation")
     builder.adjust(1)

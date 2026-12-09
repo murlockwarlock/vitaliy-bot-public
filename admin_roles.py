@@ -252,6 +252,10 @@ def permission_for_callback(callback_data: str | None) -> AdminPermission | None
             return AdminPermission.CLIENTS
         return AdminPermission.SYSTEM
 
+    if data == "admin_sub_notifs_rem":
+        return AdminPermission.SYSTEM
+    if data == "admin_sub_notifs":
+        return AdminPermission.PAYMENTS
     if data.startswith((
         "admin_payment",
         "admin_pay",

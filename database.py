@@ -274,6 +274,13 @@ class Mailing(Base):
     failure_count = Column(Integer, default=0)
 
 
+DEFAULT_HABIT_BROKEN_STREAK_MESSAGE = (
+    "😔 <b>Серия прервана!</b> Время вышло или был пропущен день.\n"
+    "Начинаем сначала!\n\n"
+    "Награда: <b>{reward}</b>"
+)
+
+
 class HabitConfig(Base):
     __tablename__ = 'habit_config'
     id = Column(Integer, primary_key=True, default=1)
@@ -285,6 +292,7 @@ class HabitConfig(Base):
     reward_sequence = Column(String, default="М,О,Л,О,Д,Е,Ц")  # Символы через запятую
     time_window_minutes = Column(Integer, default=60)  # Время на выполнение (минуты)
     final_message = Column(Text, default="Поздравляем! Ты прошёл(ла) путь героя и закрепил(а) привычку! 🏆")
+    broken_streak_message = Column(Text, default=DEFAULT_HABIT_BROKEN_STREAK_MESSAGE)
 
 
 class Habit(Base):
@@ -446,6 +454,18 @@ class ReferralPaymentLog(Base):
     amount = Column(Float, nullable=False)
     paid_at = Column(DateTime, default=msk_now)
     source_payment_key = Column(String, nullable=True, unique=True, index=True)
+
+
+class SubscriptionNotificationLog(Base):
+    """DB-backed deduplication log for subscription/trial/balance notifications."""
+    __tablename__ = 'subscription_notification_logs'
+    __table_args__ = (
+        UniqueConstraint('recipient_id', 'notification_key', name='uq_sub_notif_recipient_key'),
+    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    recipient_id = Column(BigInteger, nullable=False, index=True)
+    notification_key = Column(String(255), nullable=False, index=True)
+    sent_at = Column(DateTime, default=msk_now, nullable=False, index=True)
 
 
 class PaymentIntent(Base):
@@ -1360,6 +1380,9 @@ async def _ensure_postgresql_compat_schema(conn):
         'ALTER TABLE "habits" ADD COLUMN IF NOT EXISTS "last_reminder_at" TIMESTAMP NULL'
     ))
     await conn.execute(text(
+        'ALTER TABLE "habit_config" ADD COLUMN IF NOT EXISTS "broken_streak_message" TEXT NULL'
+    ))
+    await conn.execute(text(
         'UPDATE "funnel_config" '
         'SET "meditation_timeouts_enabled" = COALESCE("meditation_timeouts_enabled", TRUE), '
         '"nurture_enabled" = COALESCE("nurture_enabled", TRUE), '
@@ -1392,6 +1415,30 @@ DEFAULT_HABIT_REMINDER_TEXT = (
 DEFAULT_JOURNAL_REMINDER_TEXT = (
     "🔔 <b>Время вечерней рефлексии!</b>\n\n"
     "Выдели несколько минут, чтобы подвести итоги дня в Дневнике."
+)
+DEFAULT_NOTIF_TRIAL_EXPIRING = (
+    "Твой пробный период истекает {date} (через {time_left}).\n\n"
+    "Оформи доступ к образовательной программе для продолжения работы."
+)
+DEFAULT_NOTIF_TRIAL_DISCOUNT = (
+    "Твой пробный период истекает {date} (через {time_left}).\n\n"
+    "Оформи доступ к образовательной программе, чтобы сохранить скидку {discount}%!"
+)
+DEFAULT_NOTIF_TRIAL_FINISHED = (
+    "Пробный период завершен. Выбери тариф образовательной программы для продолжения."
+)
+DEFAULT_NOTIF_SUB_RENEWAL = (
+    "Напоминаем: {date} продление доступа к образовательной программе "
+    "по тарифу «{plan_name}» на сумму {price} руб."
+)
+DEFAULT_NOTIF_SUB_EXPIRING = (
+    "⚠️ Твой доступ к образовательной программе истекает через {time_left}!"
+)
+DEFAULT_NOTIF_SUB_EXPIRED = (
+    "Доступ к образовательной программе истёк. Продли его в меню."
+)
+DEFAULT_NOTIF_LOW_BALANCE = (
+    "⚠️ Твой баланс ниже {threshold}. Пополни для продолжения образовательной программы!"
 )
 
 JOURNAL_NOTE_DEFAULT_PROMPT = (
@@ -1832,6 +1879,13 @@ async def init_db():
             ("habit_reminder_text", DEFAULT_HABIT_REMINDER_TEXT, None),
             ("journal_reminder_text", DEFAULT_JOURNAL_REMINDER_TEXT, None),
             ("journal_video", "Видеоурок по саморефлексии", None),
+            ("notif_trial_expiring", DEFAULT_NOTIF_TRIAL_EXPIRING, None),
+            ("notif_trial_discount", DEFAULT_NOTIF_TRIAL_DISCOUNT, None),
+            ("notif_trial_finished", DEFAULT_NOTIF_TRIAL_FINISHED, None),
+            ("notif_sub_renewal", DEFAULT_NOTIF_SUB_RENEWAL, None),
+            ("notif_sub_expiring", DEFAULT_NOTIF_SUB_EXPIRING, None),
+            ("notif_sub_expired", DEFAULT_NOTIF_SUB_EXPIRED, None),
+            ("notif_low_balance", DEFAULT_NOTIF_LOW_BALANCE, None),
         ]
 
         for key, content_text, url in default_content:
@@ -2266,6 +2320,8 @@ async def run_data_migrations(session: AsyncSession):
             habit_conf.reward_sequence = "М,О,Л,О,Д,Е,Ц"
         if "Вы" in (habit_conf.final_message or ""):
             habit_conf.final_message = "Поздравляем! Ты прошёл(ла) путь героя и закрепил(а) привычку! 🏆"
+        if not (habit_conf.broken_streak_message or "").strip():
+            habit_conf.broken_streak_message = DEFAULT_HABIT_BROKEN_STREAK_MESSAGE
 
     # 3. Tone of voice migration (safely update ONLY known legacy defaults)
     diag = await session.get(Content, "diagnostics_questions")
@@ -2373,6 +2429,13 @@ async def run_data_migrations(session: AsyncSession):
         ), None),
         ("habit_reminder_text", DEFAULT_HABIT_REMINDER_TEXT, None),
         ("journal_reminder_text", DEFAULT_JOURNAL_REMINDER_TEXT, None),
+        ("notif_trial_expiring", DEFAULT_NOTIF_TRIAL_EXPIRING, None),
+        ("notif_trial_discount", DEFAULT_NOTIF_TRIAL_DISCOUNT, None),
+        ("notif_trial_finished", DEFAULT_NOTIF_TRIAL_FINISHED, None),
+        ("notif_sub_renewal", DEFAULT_NOTIF_SUB_RENEWAL, None),
+        ("notif_sub_expiring", DEFAULT_NOTIF_SUB_EXPIRING, None),
+        ("notif_sub_expired", DEFAULT_NOTIF_SUB_EXPIRED, None),
+        ("notif_low_balance", DEFAULT_NOTIF_LOW_BALANCE, None),
     ]
 
     for key, text_content, url in new_defaults:
@@ -2407,6 +2470,15 @@ async def run_data_migrations(session: AsyncSession):
         diag_set.expected_question_count = 7
     if diag_set.title == "Первичная диагностика":
         diag_set.title = "Диагностическая ИИ-сессия"
+
+    conn = await session.connection()
+    if conn.dialect.name == "postgresql":
+        await session.execute(
+            text(
+                "SELECT setval(pg_get_serial_sequence('test_sets', 'id'), "
+                "COALESCE((SELECT MAX(id) FROM test_sets), 1), true)"
+            )
+        )
 
     profile_set = (await session.execute(
         select(TestSet).where(TestSet.slug == PSYCHOLOGICAL_PROFILE_SET_SLUG)

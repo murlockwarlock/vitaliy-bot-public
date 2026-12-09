@@ -4,8 +4,8 @@ Subscription scheduler - проверка подписок, уведомлени
 Запускается каждые 15 минут.
 """
 import asyncio
+import html
 import logging
-import os
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -13,14 +13,27 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import (
-    async_session_maker, UserSubscription, SubscriptionPlan, SubscriptionConfig,
-    User, PromoCode, get_all_admin_ids
+    async_session_maker,
+    UserSubscription,
+    SubscriptionPlan,
+    SubscriptionConfig,
+    User,
+    PromoCode,
+    get_all_admin_ids,
+    DEFAULT_NOTIF_TRIAL_EXPIRING,
+    DEFAULT_NOTIF_TRIAL_DISCOUNT,
+    DEFAULT_NOTIF_TRIAL_FINISHED,
+    DEFAULT_NOTIF_SUB_RENEWAL,
+    DEFAULT_NOTIF_SUB_EXPIRED,
 )
-from config import OWNER_IDS
 from time_utils import msk_now, format_msk
-from subscription_notifications import should_send_upcoming_charge_notification
-from subscription_retry_policy import can_retry_now, get_next_retry_at
-from crisis_safety import automatic_send_allowed
+from subscription_notifications import (
+    get_notification_text,
+    normalize_msk_naive,
+    send_deduplicated_notification,
+    should_send_upcoming_charge_notification,
+    was_notification_sent,
+)
 
 log = logging.getLogger("subscriptions")
 plog = logging.getLogger("payments")
@@ -30,7 +43,7 @@ MSK = timezone(timedelta(hours=3))
 
 def _to_msk(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return dt.replace(tzinfo=MSK)
     return dt.astimezone(MSK)
 
 
@@ -38,43 +51,27 @@ def _format_msk(dt: datetime, fmt: str = "%d.%m.%Y %H:%M МСК") -> str:
     return _to_msk(dt).strftime(fmt)
 
 
-def _payment_log_path() -> str:
-    return os.path.join(os.path.dirname(__file__), "logs", "payment_events.log")
-
-
 def _format_user_ref(user: User, user_id: int) -> str:
-    user_ref = user.first_name or ""
+    user_ref = html.escape(user.first_name or "")
     if user.username:
-        user_ref += f" (@{user.username})"
+        user_ref += f" (@{html.escape(user.username)})"
     user_ref += f" [id=<code>{user_id}</code>]"
     return user_ref
 
 
-def _was_recent_notification_logged(recipient_id: int, key: str, now: datetime, window: timedelta) -> bool:
-    log_path = _payment_log_path()
-    if not os.path.exists(log_path):
-        return False
-
-    event_suffix = f"NOTIFY_SENT | recipient_id={recipient_id} | key={key}"
-    try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            recent_lines = f.readlines()[-500:]
-    except OSError:
-        return False
-
-    now_local = _to_msk(now).replace(tzinfo=None)
-    for line in reversed(recent_lines):
-        line = line.strip()
-        if event_suffix not in line:
-            continue
-        timestamp_raw = line.split(" | ", 1)[0]
-        try:
-            logged_at = datetime.strptime(timestamp_raw, "%d.%m.%Y %H:%M:%S")
-        except ValueError:
-            continue
-        if now_local - logged_at <= window:
-            return True
-    return False
+async def _was_recent_notification_logged(
+        recipient_id: int,
+        key: str,
+        now: datetime,
+        window: timedelta | None = None,
+) -> bool:
+    return await was_notification_sent(
+        recipient_id,
+        key,
+        now,
+        window,
+        session_maker=async_session_maker,
+    )
 
 
 async def _send_deduplicated_notification(
@@ -85,25 +82,28 @@ async def _send_deduplicated_notification(
         now: datetime,
         *,
         reply_markup=None,
-        window: timedelta = EXPIRATION_DEDUP_WINDOW,
+        window: timedelta | None = None,
+        check_allowed: bool = True,
 ) -> bool:
-    if _was_recent_notification_logged(recipient_id, key, now, window):
-        return False
-    async with async_session_maker() as session:
-        if not await automatic_send_allowed(session, recipient_id, "subscription_scheduler"):
-            return False
-    try:
-        await bot.send_message(recipient_id, text, reply_markup=reply_markup)
-    except Exception:
-        return False
-    plog.info(f"NOTIFY_SENT | recipient_id={recipient_id} | key={key}")
-    return True
+    return await send_deduplicated_notification(
+        bot,
+        recipient_id,
+        text,
+        key,
+        now,
+        reply_markup=reply_markup,
+        window=window,
+        source="subscription_scheduler",
+        check_allowed=check_allowed,
+        session_maker=async_session_maker,
+        logger_obj=plog,
+    )
 
 
-async def check_subscriptions(bot: Bot):
+async def check_subscriptions(bot: Bot, now: datetime | None = None):
     """Основная функция проверки подписок."""
     log.info("Running subscription check...")
-    now = msk_now()
+    now = normalize_msk_naive(now)
     two_hours_later = now + timedelta(hours=2)
     lookback_cutoff = now - timedelta(days=30)
     notification_threshold = now - timedelta(hours=1, minutes=15)
@@ -136,10 +136,12 @@ async def check_subscriptions(bot: Bot):
                     continue
 
                 user_ref = _format_user_ref(user, sub.user_id)
+                sub_end = normalize_msk_naive(sub.end_date)
+                end_marker = sub_end.strftime("%Y%m%d%H%M")
 
                 message_text = None
                 is_trial_promo = sub.plan_id is None and sub.payment_provider in ['Trial Promo', 'Trial Welcome']
-                time_left = sub.end_date - now
+                time_left = sub_end - now
 
                 two_day_window_start = timedelta(days=2)
                 two_day_window_end = timedelta(days=2, hours=1)
@@ -160,7 +162,7 @@ async def check_subscriptions(bot: Bot):
                     should_send = True
                     reminder_bucket = "2h"
 
-                date_str = format_msk(sub.end_date)
+                date_str = format_msk(sub_end)
 
                 if should_send:
                     if is_trial_promo:
@@ -175,11 +177,23 @@ async def check_subscriptions(bot: Bot):
                         else:
                             time_display = "менее часа"
 
-                        message_text = f"Твой пробный период истекает {date_str} (через {time_display})."
                         if discount > 0:
-                            message_text += f"\n\nОформи доступ к образовательной программе, чтобы сохранить скидку {discount}%!"
+                            message_text = await get_notification_text(
+                                session,
+                                "notif_trial_discount",
+                                DEFAULT_NOTIF_TRIAL_DISCOUNT,
+                                date=date_str,
+                                time_left=time_display,
+                                discount=discount,
+                            )
                         else:
-                            message_text += "\n\nОформи доступ к образовательной программе для продолжения работы."
+                            message_text = await get_notification_text(
+                                session,
+                                "notif_trial_expiring",
+                                DEFAULT_NOTIF_TRIAL_EXPIRING,
+                                date=date_str,
+                                time_left=time_display,
+                            )
 
                     elif sub.auto_renewal and sub.plan:
                         if sub.payment_provider == "Prodamus" and sub.prodamus_subscription_id:
@@ -202,17 +216,19 @@ async def check_subscriptions(bot: Bot):
                                         current_discount = global_promo.discount_percent
 
                                 price = plan_to_charge.price * (1 - current_discount / 100)
-                                message_text = (
-                                    f"Напоминаем: {date_str} продление доступа к образовательной программе "
-                                    f"по тарифу «{plan_to_charge.name}» на сумму {price:.2f} руб."
+                                message_text = await get_notification_text(
+                                    session,
+                                    "notif_sub_renewal",
+                                    DEFAULT_NOTIF_SUB_RENEWAL,
+                                    date=date_str,
+                                    plan_name=html.escape(plan_to_charge.name or ""),
+                                    price=f"{price:.2f}",
                                 )
 
-                if message_text:
+                if message_text and reminder_bucket:
                     try:
                         reply_markup = subscribe_kb if is_trial_promo else None
-                        plan_marker = sub.plan.id if sub.plan else "trial"
-                        reminder_kind = "trial_reminder" if is_trial_promo else "renewal_reminder"
-                        reminder_key = f"{reminder_kind}:{sub.id}:{plan_marker}:{reminder_bucket}"
+                        reminder_key = f"sub_expiry_warn:{end_marker}:{reminder_bucket}"
                         await _send_deduplicated_notification(
                             bot,
                             sub.user_id,
@@ -220,62 +236,86 @@ async def check_subscriptions(bot: Bot):
                             reminder_key,
                             now,
                             reply_markup=reply_markup,
-                            window=timedelta(hours=3),
+                            window=None,
                         )
                     except Exception:
                         pass
 
-                if sub.end_date <= two_hours_later:
+                if sub_end <= two_hours_later:
                     if is_trial_promo:
+                        should_notify_trial_finished = False
                         if sub.discount_percent > 0:
                             sub.discount_percent = 0
                             await session.commit()
-                            if sub.end_date > notification_threshold:
-                                try:
-                                    await _send_deduplicated_notification(
-                                        bot,
-                                        sub.user_id,
-                                        "Пробный период завершен. Выбери тариф образовательной программы для продолжения.",
-                                        f"trial_finished:{sub.id}",
-                                        now,
-                                        reply_markup=subscribe_kb,
-                                        window=timedelta(hours=6),
-                                    )
-                                except Exception:
-                                    pass
+                            if sub_end > notification_threshold:
+                                should_notify_trial_finished = True
+                        elif sub_end <= now and sub_end > notification_threshold:
+                            should_notify_trial_finished = True
+
+                        if should_notify_trial_finished:
+                            try:
+                                finished_text = await get_notification_text(
+                                    session,
+                                    "notif_trial_finished",
+                                    DEFAULT_NOTIF_TRIAL_FINISHED,
+                                    date=date_str,
+                                )
+                                await _send_deduplicated_notification(
+                                    bot,
+                                    sub.user_id,
+                                    finished_text,
+                                    f"sub_expired:{end_marker}",
+                                    now,
+                                    reply_markup=subscribe_kb,
+                                    window=None,
+                                )
+                            except Exception:
+                                pass
                         continue
 
                     if not sub.auto_renewal:
-                        if sub.end_date <= now and sub.end_date > notification_threshold:
+                        if sub_end <= now and sub_end > notification_threshold:
                             plan_name_exp = sub.plan.name if sub.plan else (sub.payment_provider or "Trial")
-                            if not _was_recent_notification_logged(
+                            expired_text = await get_notification_text(
+                                session,
+                                "notif_sub_expired",
+                                DEFAULT_NOTIF_SUB_EXPIRED,
+                                plan_name=html.escape(plan_name_exp),
+                                date=date_str,
+                            )
+                            try:
+                                sent_to_user = await _send_deduplicated_notification(
+                                    bot,
                                     sub.user_id,
-                                    f"expired:{sub.id}:{plan_name_exp}",
+                                    expired_text,
+                                    f"sub_expired:{end_marker}",
                                     now,
-                                    EXPIRATION_DEDUP_WINDOW,
-                            ):
-                                plog.info(f"ИСТЕЧЕНИЕ | {user_ref} | {plan_name_exp}")
-                                try:
-                                    await _send_deduplicated_notification(
-                                        bot,
-                                        sub.user_id,
-                                        "Доступ к образовательной программе истек. Продлите его в меню.",
-                                        f"expired:{sub.id}:{plan_name_exp}",
-                                        now,
-                                        reply_markup=subscribe_kb,
-                                    )
-                                except Exception:
-                                    pass
-                                if config and config.notifications_enabled:
-                                    for admin_id in all_admin_ids:
-                                        try:
-                                            await bot.send_message(
-                                                admin_id,
-                                                f"⏰ Доступ к образовательной программе истек\nПользователь: {user_ref}\nТариф программы: {plan_name_exp}",
-                                                parse_mode="HTML"
-                                            )
-                                        except Exception:
-                                            pass
+                                    reply_markup=subscribe_kb,
+                                    window=None,
+                                )
+                                if sent_to_user:
+                                    plog.info(f"ИСТЕЧЕНИЕ | {user_ref} | {plan_name_exp}")
+                            except Exception:
+                                pass
+                            if config and config.notifications_enabled:
+                                admin_text = (
+                                    f"⏰ Доступ к образовательной программе истек\n"
+                                    f"Пользователь: {user_ref}\n"
+                                    f"Тариф программы: {html.escape(plan_name_exp)}"
+                                )
+                                for admin_id in all_admin_ids:
+                                    try:
+                                        await _send_deduplicated_notification(
+                                            bot,
+                                            admin_id,
+                                            admin_text,
+                                            f"sub_expired_admin:{sub.id}:{end_marker}",
+                                            now,
+                                            window=None,
+                                            check_allowed=False,
+                                        )
+                                    except Exception:
+                                        pass
                         continue
 
             except Exception as e:
