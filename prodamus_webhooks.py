@@ -1185,6 +1185,11 @@ async def _process_successful_payment(
             return
 
         # Valid initial PaymentIntent settlement:
+        # Lock User FIRST before inserting child ProdamusPayment (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
+        bind_init = session.get_bind()
+        if bind_init and bind_init.dialect.name != "sqlite":
+            await session.execute(select(User.id).where(User.id == intent.user_id).with_for_update())
+
         # Claim/update ProdamusPayment atomically inside savepoint, then settle intent atomically.
         redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
         existing_pmt = await _find_existing_prodamus_payment(
@@ -1318,7 +1323,38 @@ async def _process_successful_payment(
     redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
     canon_key = canonical_payment_key("prodamus", external_id=prodamus_order_id or payment_key) or f"prodamus:{payment_key}"
 
-    # Legacy + unified Transaction replay check BEFORE any mutation
+    # Lock User -> UserSubscription FIRST BEFORE inserting ANY child FK rows (ProdamusPayment/Transaction/Grant)!
+    # Prevents PostgreSQL FOR KEY SHARE -> FOR UPDATE lock-upgrade deadlocks under concurrent distinct renewals
+    # and guarantees fresh post-commit UserSubscription.end_date via populate_existing=True.
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind else ""
+    if dialect_name == "sqlite":
+        await session.execute(
+            update(User).where(User.id == user_id).values(subscription_end=User.subscription_end)
+        )
+        paying_user = await session.scalar(
+            select(User).where(User.id == user_id).execution_options(populate_existing=True)
+        )
+        user_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user_id)
+            .execution_options(populate_existing=True)
+        )
+    else:
+        paying_user = await session.scalar(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        user_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    # Legacy + unified Transaction replay check BEFORE any mutation (now serialized under User lock)
     tx_dedup_conds = [Transaction.payment_key == canon_key]
     if prodamus_order_id:
         tx_dedup_conds.append(Transaction.provider_payment_charge_id == str(prodamus_order_id))
@@ -1386,6 +1422,7 @@ async def _process_successful_payment(
                 )
                 await session.flush()
         except IntegrityError:
+            await session.rollback()
             return
 
     # Atomically claim canonical Transaction BEFORE mutating subscription/referrals!
@@ -1408,36 +1445,6 @@ async def _process_successful_payment(
     except IntegrityError:
         await session.rollback()
         return
-
-    # Lock User row first (consistent lock ordering User -> UserSubscription)
-    # to serialize concurrent distinct payments for the same user on both PostgreSQL & SQLite.
-    bind = session.get_bind()
-    dialect_name = bind.dialect.name if bind else ""
-    if dialect_name == "sqlite":
-        await session.execute(
-            update(User).where(User.id == user_id).values(subscription_end=User.subscription_end)
-        )
-        paying_user = await session.scalar(
-            select(User).where(User.id == user_id).execution_options(populate_existing=True)
-        )
-        user_sub = await session.scalar(
-            select(UserSubscription)
-            .where(UserSubscription.user_id == user_id)
-            .execution_options(populate_existing=True)
-        )
-    else:
-        paying_user = await session.scalar(
-            select(User)
-            .where(User.id == user_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        user_sub = await session.scalar(
-            select(UserSubscription)
-            .where(UserSubscription.user_id == user_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
 
     # Preserve immutable target plan duration snapshot from the original order when present
     eff_duration_value = plan.duration_value

@@ -1966,7 +1966,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
 
         async with async_session_maker() as session:
             session.add(User(id=user_id, first_name="CrashClient", username="crash_u", balance=0.0))
-            session.add(User(id=admin_id, first_name="RecAdmin", is_admin=True, admin_role=AdminRole.SUPER_ADMIN.value))
+            session.add(User(id=admin_id, first_name="RecAdmin", is_admin=True, admin_role=AdminRole.FULL_ADMIN.value))
             await session.merge(SubscriptionPlan(
                 id=plan_id, name="Надёжный Тариф", price=600.0, duration_value=30, duration_unit="days", is_active=True,
             ))

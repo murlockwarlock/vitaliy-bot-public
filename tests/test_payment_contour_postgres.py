@@ -812,6 +812,7 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
                 id=plan_id, name="PG Legacy", price=500.0, duration_value=30, duration_unit="days",
                 allow_auto_renewal=False, is_active=True,
             ))
+            await session.flush()
             # 1. Legacy ruble Telegram payment matched via PaymentIntent -> 500 RUB (NOT 5 RUB!)
             session.add(PaymentIntent(
                 token=f"pg_mix_{secrets.token_hex(6)}", user_id=user_id, plan_id=plan_id,
@@ -950,6 +951,20 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
             tp = await session.get(SubscriptionPlan, trial_plan_id)
             tp.upgrades_to_plan_id = None
             await session.commit()
+
+        # Claim Prodamus & verify link still uses snapshotted target price (1500 -> discount 1400), orig_sub_id, demo 7d!
+        cb_tr = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_tr, first_name="PgTrial", username="pgtr"),
+            data=f"pay_prodamus_{tok_tr}", bot=bot,
+            message=SimpleNamespace(chat=SimpleNamespace(id=user_tr), message_id=2, edit_text=AsyncMock(), delete=AsyncMock()),
+            answer=AsyncMock(),
+        )
+        await handlers.pay_prodamus(cb_tr)
+        parsed_tr = _pg_parse_url_query_nested(cb_tr.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].url)
+        self.assertEqual(parsed_tr["subscription"], str(orig_sub_id))
+        self.assertEqual(parsed_tr["discount_value"], "1400.00")
+        self.assertEqual(parsed_tr["subscription_demo_period"], "7")
+        self.assertIn(f"target_plan_id={paid_plan_id}", parsed_tr["customer_extra"])
 
         await prodamus_webhooks.process_prodamus_payment({
             "order_id": f"pg_tr1_{secrets.token_hex(4)}", "order_num": f"pi_{tok_tr}",

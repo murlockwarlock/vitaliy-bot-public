@@ -914,7 +914,7 @@ def recompute_end_date_after_refund(
     )
     remaining_active = [
         g for g in ordered_all
-        if g.status == "active" and g.id != refunded_grant.id
+        if g.status in ("active", "partially_refunded") and g.id != refunded_grant.id
     ]
 
     # Preserve pre-existing untracked access (e.g. welcome bonus or legacy subscription prior to first grant)
@@ -1196,7 +1196,7 @@ async def process_payment_refund(
             await session.scalar(
                 select(func.count(SubscriptionGrant.id)).where(
                     SubscriptionGrant.user_id == user_id,
-                    SubscriptionGrant.status == "active",
+                    SubscriptionGrant.status.in_(["active", "partially_refunded"]),
                 )
             )
             or 0
@@ -1300,7 +1300,9 @@ async def process_payment_refund(
             ).all()
             new_end = recompute_end_date_after_refund(all_grants, grant, cur_end, now)
             has_other_active_grants = any(
-                g.status == "active" and g.id != grant.id and normalize_msk_naive(g.granted_end_at) > now
+                g.status in ("active", "partially_refunded")
+                and g.id != grant.id
+                and normalize_msk_naive(g.granted_end_at) > now
                 for g in all_grants
             )
             preserved_other_paid = bool(has_other_active_grants and new_end > now)
@@ -1522,6 +1524,11 @@ async def recover_reconciliation_event(
                 await session.commit()
                 return False, "Заказ уже был оплачен и активирован ранее."
 
+            # Lock User row FIRST before inserting child ProdamusPayment (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
+            bind_p1 = session.get_bind()
+            if bind_p1 and bind_p1.dialect.name != "sqlite":
+                await session.execute(select(User.id).where(User.id == intent.user_id).with_for_update())
+
             # For Prodamus, atomically claim the exact same ProdamusPayment row as webhooks!
             charge_id = event.prodamus_order_id or raw_ext_id or f"pi_{intent.token}"
             if event.provider == "prodamus":
@@ -1707,6 +1714,26 @@ async def recover_reconciliation_event(
     amount_rub = round(float(event.amount if event.amount is not None else plan.price), 2)
     amount_minor = int(round(amount_rub * 100))
 
+    # Lock User -> UserSubscription FIRST before inserting child FK rows (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind else ""
+    if dialect_name == "sqlite":
+        await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
+        user = await session.scalar(select(User).where(User.id == user.id).execution_options(populate_existing=True))
+        user_sub = await session.scalar(
+            select(UserSubscription).where(UserSubscription.user_id == user.id).execution_options(populate_existing=True)
+        )
+    else:
+        user = await session.scalar(
+            select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
+        )
+        user_sub = await session.scalar(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
     # Atomically claim ProdamusPayment (if Prodamus) using the EXACT same unique key as prodamus_webhooks!
     if event.provider == "prodamus":
         pmt_conds = []
@@ -1806,26 +1833,6 @@ async def recover_reconciliation_event(
             fresh_ev.resolution_note = "Транзакция с этим каноническим ключом уже существует"
             await session.commit()
         return False, "Платёж уже был проведён ранее."
-
-    # Lock User -> UserSubscription with populate_existing=True
-    bind = session.get_bind()
-    dialect_name = bind.dialect.name if bind else ""
-    if dialect_name == "sqlite":
-        await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
-        user = await session.scalar(select(User).where(User.id == user.id).execution_options(populate_existing=True))
-        user_sub = await session.scalar(
-            select(UserSubscription).where(UserSubscription.user_id == user.id).execution_options(populate_existing=True)
-        )
-    else:
-        user = await session.scalar(
-            select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
-        )
-        user_sub = await session.scalar(
-            select(UserSubscription)
-            .where(UserSubscription.user_id == user.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
 
     existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
     grant_start = existing_end if (existing_end and existing_end > now) else now

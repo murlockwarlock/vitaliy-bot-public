@@ -10840,6 +10840,11 @@ async def _execute_telegram_payment_event(
 
             tokens = round_tokens(rub_amount * (conf.currency_ratio if conf else 1.0))
 
+            # Lock User row FIRST before inserting child Transaction (prevents PG FOR KEY SHARE -> FOR UPDATE deadlock)
+            bind_tok = session.get_bind()
+            if bind_tok and bind_tok.dialect.name != "sqlite":
+                await session.execute(select(User.id).where(User.id == payload_uid).with_for_update())
+
             # Atomic DB-level deduplication BEFORE crediting balance!
             try:
                 async with session.begin_nested():
@@ -10944,6 +10949,26 @@ async def _execute_telegram_payment_event(
                 )
                 return "reconciliation"
 
+            now = msk_now()
+            # Lock User -> UserSubscription FIRST before inserting child FK rows (prevents PG deadlock)
+            bind = session.get_bind()
+            dialect_name = bind.dialect.name if bind else ""
+            if dialect_name != "sqlite":
+                await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+                user_sub = await session.scalar(
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == user.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            else:
+                await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
+                user_sub = await session.scalar(
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == user.id)
+                    .execution_options(populate_existing=True)
+                )
+
             # Atomic DB-level dedup BEFORE granting access (and do NOT drain referral points!)
             try:
                 async with session.begin_nested():
@@ -10964,25 +10989,6 @@ async def _execute_telegram_payment_event(
                 await session.rollback()
                 payments_logger.info("Duplicate legacy sub payment blocked by DB unique key: %s", charge_dedup_key)
                 return "duplicate"
-
-            now = msk_now()
-            bind = session.get_bind()
-            dialect_name = bind.dialect.name if bind else ""
-            if dialect_name != "sqlite":
-                await session.execute(select(User.id).where(User.id == user.id).with_for_update())
-                user_sub = await session.scalar(
-                    select(UserSubscription)
-                    .where(UserSubscription.user_id == user.id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            else:
-                await session.execute(update(User).where(User.id == user.id).values(subscription_end=User.subscription_end))
-                user_sub = await session.scalar(
-                    select(UserSubscription)
-                    .where(UserSubscription.user_id == user.id)
-                    .execution_options(populate_existing=True)
-                )
 
             existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
             grant_start = existing_end if (existing_end and existing_end > now) else now
