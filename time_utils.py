@@ -17,8 +17,20 @@ HABIT_TIMEZONE_OPTIONS = (
 HABIT_TIMEZONE_LABELS = dict(HABIT_TIMEZONE_OPTIONS)
 
 
+MSK_TZ = timezone(timedelta(hours=MSK_OFFSET_HOURS))
+
+
 def msk_now() -> datetime:
     return datetime.utcnow() + timedelta(hours=MSK_OFFSET_HOURS)
+
+
+def normalize_msk_naive(dt: datetime | None) -> datetime:
+    """Normalize datetimes to naive Moscow time without double-shifting naive MSK values."""
+    if dt is None:
+        return msk_now()
+    if dt.tzinfo is not None:
+        return dt.astimezone(MSK_TZ).replace(tzinfo=None)
+    return dt
 
 
 def format_msk(dt: datetime | None, fmt: str = "%d.%m.%Y %H:%M", fallback: str = "-") -> str:
