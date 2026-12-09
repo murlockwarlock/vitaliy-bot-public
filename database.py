@@ -377,12 +377,13 @@ class Transaction(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey('users.id'))
     amount = Column(Integer)
+    amount_unit = Column(String(16), nullable=True)  # 'minor' (kopecks), 'rub' (legacy rubles), None (unclassified legacy)
     currency = Column(String)
     provider = Column(String)
     payment_source = Column(String(32), nullable=True)
     payment_key = Column(String(255), nullable=True)
     telegram_payment_charge_id = Column(String(255), nullable=True)
-    provider_payment_charge_id = Column(String(255), nullable=True)
+    provider_payment_charge_id = Column(String(255), nullable=True, index=True)
     status = Column(String)
     created_at = Column(DateTime, default=msk_now)
 
@@ -538,6 +539,11 @@ class PaymentIntent(Base):
     allow_auto_renewal_snapshot = Column(Boolean, nullable=True)
     prodamus_subscription_id_snapshot = Column(Integer, nullable=True)
     prodamus_autopayments_limit_snapshot = Column(Integer, nullable=True)
+    target_plan_id_snapshot = Column(Integer, nullable=True)
+    target_plan_name_snapshot = Column(String, nullable=True)
+    target_plan_price_snapshot = Column(Float, nullable=True)
+    target_duration_value_snapshot = Column(Integer, nullable=True)
+    target_duration_unit_snapshot = Column(String(16), nullable=True)
     provider = Column(String, nullable=False)  # 'telegram_pay', 'prodamus', 'balance'
     provider_payment_id = Column(String, nullable=True)
     telegram_payment_charge_id = Column(String(255), nullable=True)
@@ -572,6 +578,48 @@ class PaymentReconciliationEvent(Base):
     resolved_at = Column(DateTime, nullable=True)
     resolved_by_admin_id = Column(BigInteger, nullable=True)
     resolution_note = Column(Text, nullable=True)
+
+
+class SubscriptionGrant(Base):
+    """Per-payment immutable subscription grant ledger for exact refund accounting and unified idempotency."""
+    __tablename__ = 'subscription_grants'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey('users.id'), nullable=False, index=True)
+    plan_id = Column(Integer, nullable=True, index=True)
+    payment_key = Column(String(255), unique=True, nullable=False, index=True)
+    provider = Column(String(32), nullable=False, index=True)
+    prodamus_order_id = Column(String(128), nullable=True, index=True)
+    merchant_order_num = Column(String(128), nullable=True, index=True)
+    intent_token = Column(String(64), nullable=True, index=True)
+    amount = Column(Float, default=0.0, nullable=False)
+    currency = Column(String(16), default='RUB', nullable=False)
+    granted_start_at = Column(DateTime, nullable=False)
+    granted_end_at = Column(DateTime, nullable=False)
+    granted_seconds = Column(Integer, default=0, nullable=False)
+    status = Column(String(32), default='active', nullable=False, index=True)  # active, refunded, partially_refunded
+    refunded_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=msk_now, nullable=False, index=True)
+
+
+class TelegramPaymentInbox(Base):
+    """Durable crash-safe inbox for Telegram successful_payment updates persisted before polling offset ack."""
+    __tablename__ = 'telegram_payment_inbox'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    dedup_key = Column(String(255), unique=True, nullable=False, index=True)
+    update_id = Column(BigInteger, nullable=True, index=True)
+    user_id = Column(BigInteger, nullable=True, index=True)
+    chat_id = Column(BigInteger, nullable=True)
+    invoice_payload = Column(String(255), nullable=False)
+    currency = Column(String(16), nullable=False)
+    total_amount = Column(Integer, nullable=False)
+    telegram_payment_charge_id = Column(String(255), nullable=True, index=True)
+    provider_payment_charge_id = Column(String(255), nullable=True, index=True)
+    status = Column(String(32), default='received', nullable=False, index=True)  # received, processing, processed, reconciliation, failed
+    attempt_count = Column(Integer, default=0, nullable=False)
+    last_error = Column(Text, nullable=True)
+    claimed_at = Column(DateTime, nullable=True)
+    processed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=msk_now, nullable=False, index=True)
 
 
 class Book(Base):
@@ -1475,6 +1523,9 @@ async def _ensure_postgresql_compat_schema(conn):
         'ALTER TABLE "subscription_notification_logs" ADD COLUMN IF NOT EXISTS "claim_token" VARCHAR(64) NULL'
     ))
     await conn.execute(text(
+        'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "amount_unit" VARCHAR(16) NULL'
+    ))
+    await conn.execute(text(
         'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "payment_source" VARCHAR(32) NULL'
     ))
     await conn.execute(text(
@@ -1485,6 +1536,10 @@ async def _ensure_postgresql_compat_schema(conn):
     ))
     await conn.execute(text(
         'ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "provider_payment_charge_id" VARCHAR(255) NULL'
+    ))
+    await conn.execute(text(
+        'CREATE INDEX IF NOT EXISTS "ix_transactions_provider_payment_charge_id" '
+        'ON "transactions" ("provider_payment_charge_id")'
     ))
     await conn.execute(text(
         'CREATE UNIQUE INDEX IF NOT EXISTS "uq_transactions_payment_key" '
@@ -1558,6 +1613,21 @@ async def _ensure_postgresql_compat_schema(conn):
     ))
     await conn.execute(text(
         'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "prodamus_autopayments_limit_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "target_plan_id_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "target_plan_name_snapshot" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "target_plan_price_snapshot" DOUBLE PRECISION NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "target_duration_value_snapshot" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "target_duration_unit_snapshot" VARCHAR(16) NULL'
     ))
     await conn.execute(text(
         'ALTER TABLE "payment_intents" ADD COLUMN IF NOT EXISTS "telegram_payment_charge_id" VARCHAR(255) NULL'
@@ -2805,6 +2875,8 @@ async def run_data_migrations(session: AsyncSession):
     if bot_conf and not bot_conf.content_em_dash_normalized:
         await normalize_content_em_dashes(session)
         bot_conf.content_em_dash_normalized = True
+    from payment_integrity import migrate_legacy_payment_records
+    await migrate_legacy_payment_records(session)
     await session.commit()
 
 

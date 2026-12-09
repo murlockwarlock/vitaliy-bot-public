@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from database import (
@@ -22,7 +22,9 @@ from database import (
     PaymentIntent,
     ProdamusPayment,
     SubscriptionConfig,
+    SubscriptionGrant,
     SubscriptionPlan,
+    Transaction,
     TrialUsageHistory,
     User,
     UserSubscription,
@@ -32,13 +34,16 @@ from database import (
 from payment_integrity import (
     PRODAMUS_ERROR_DESCRIPTIONS,
     build_prodamus_payment_key,
+    canonical_payment_key,
     classify_prodamus_event,
     create_prodamus_signature as _create_prodamus_signature,
     extract_prodamus_identities,
+    is_payment_refunded,
     parse_prodamus_bracket_form,
     parse_prodamus_datetime_msk_naive,
     process_payment_refund,
     record_reconciliation_event,
+    record_subscription_grant,
     redact_payment_payload,
     to_float as _to_float,
     to_int as _to_int,
@@ -228,16 +233,56 @@ async def _resolve_context(
         elif len(matches) > 1:
             ambiguous_subscriber = True
 
-    if target_plan_id:
-        plan = await session.get(SubscriptionPlan, target_plan_id)
-    if not plan and local_plan_id:
-        plan = await session.get(SubscriptionPlan, local_plan_id)
-    if not plan and user_sub and user_sub.plan_id:
-        plan = await session.get(SubscriptionPlan, user_sub.plan_id)
-    if not plan and subscription_id:
-        plan = await session.scalar(
-            select(SubscriptionPlan).where(SubscriptionPlan.prodamus_subscription_id == subscription_id)
-        )
+    is_recurring_renewal = bool(
+        identities.get("is_recurring_renewal")
+        or (subscription_id and (identities.get("payment_num") or 0) > 1)
+    )
+
+    if is_recurring_renewal:
+        # On recurring renewals, resolve the target paid plan (NEVER reuse initial trial terms!).
+        if intent is not None and intent.target_plan_id_snapshot:
+            plan = await session.get(SubscriptionPlan, intent.target_plan_id_snapshot)
+        if not plan and target_plan_id:
+            plan = await session.get(SubscriptionPlan, target_plan_id)
+        if not plan and local_plan_id:
+            plan = await session.get(SubscriptionPlan, local_plan_id)
+        if not plan and user_sub and user_sub.plan_id:
+            plan = await session.get(SubscriptionPlan, user_sub.plan_id)
+        if not plan and subscription_id:
+            plan = await session.scalar(
+                select(SubscriptionPlan)
+                .where(SubscriptionPlan.prodamus_subscription_id == subscription_id)
+                .order_by(SubscriptionPlan.is_trial.asc(), SubscriptionPlan.id.asc())
+            )
+        # Upgrade off trial plan if customer_extra/intent still pointed to the initial trial plan
+        if plan is not None and plan.is_trial:
+            upgraded_plan = None
+            if intent is not None and intent.target_plan_id_snapshot and intent.target_plan_id_snapshot != plan.id:
+                upgraded_plan = await session.get(SubscriptionPlan, intent.target_plan_id_snapshot)
+            if upgraded_plan is None and target_plan_id and target_plan_id != plan.id:
+                upgraded_plan = await session.get(SubscriptionPlan, target_plan_id)
+            if upgraded_plan is None and plan.upgrades_to_plan_id:
+                upgraded_plan = await session.get(SubscriptionPlan, plan.upgrades_to_plan_id)
+            if upgraded_plan is None and subscription_id:
+                upgraded_plan = await session.scalar(
+                    select(SubscriptionPlan).where(
+                        SubscriptionPlan.prodamus_subscription_id == subscription_id,
+                        SubscriptionPlan.is_trial == False,
+                    )
+                )
+            if upgraded_plan is not None:
+                plan = upgraded_plan
+    else:
+        if local_plan_id:
+            plan = await session.get(SubscriptionPlan, local_plan_id)
+        if not plan and target_plan_id:
+            plan = await session.get(SubscriptionPlan, target_plan_id)
+        if not plan and user_sub and user_sub.plan_id:
+            plan = await session.get(SubscriptionPlan, user_sub.plan_id)
+        if not plan and subscription_id:
+            plan = await session.scalar(
+                select(SubscriptionPlan).where(SubscriptionPlan.prodamus_subscription_id == subscription_id)
+            )
 
     return plan, user_id, user_sub, intent, ambiguous_subscriber
 
@@ -261,7 +306,12 @@ async def _find_existing_prodamus_payment(
 ) -> ProdamusPayment | None:
     if prodamus_order_id:
         existing = await session.scalar(
-            select(ProdamusPayment).where(ProdamusPayment.prodamus_order_id == prodamus_order_id)
+            select(ProdamusPayment).where(
+                or_(
+                    ProdamusPayment.prodamus_order_id == prodamus_order_id,
+                    ProdamusPayment.order_id == prodamus_order_id,
+                )
+            )
         )
         if existing is not None:
             return existing
@@ -665,7 +715,16 @@ async def _process_successful_payment(
         )
         return
 
-    # 3. Fast idempotency check for already-completed transaction
+    # 3. Fast idempotency & refund-tombstone checks for THIS specific transaction
+    if intent is None and intent_token:
+        intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == intent_token))
+
+    is_initial_intent_candidate = bool(
+        intent is not None
+        and not is_recurring_renewal
+        and not (subscription_id and (payment_num or 0) > 1)
+    )
+
     existing_completed = await _find_existing_prodamus_payment(
         session,
         prodamus_order_id=prodamus_order_id,
@@ -673,6 +732,57 @@ async def _process_successful_payment(
         include_merchant_pending=False,
     )
     if existing_completed is not None and existing_completed.status == "completed":
+        return
+
+    if (
+        (existing_completed is not None and existing_completed.status == "refunded")
+        or await is_payment_refunded(
+            session,
+            provider="prodamus",
+            payment_key=payment_key,
+            prodamus_order_id=prodamus_order_id,
+            intent_token=intent.token if intent else intent_token,
+            is_initial_intent=is_initial_intent_candidate,
+        )
+    ):
+        rec_event, _ = await record_reconciliation_event(
+            session,
+            provider="prodamus",
+            issue_type="late_success_after_refund_review",
+            event_dedup_key=f"prodamus:late_after_refund:{prodamus_order_id or payment_key}",
+            user_id=user_id or (intent.user_id if intent else None),
+            plan_id=plan.id if plan else (intent.plan_id if intent else None),
+            intent_token=intent.token if (intent and is_initial_intent_candidate) else None,
+            provider_payment_id=prodamus_order_id or payment_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            prodamus_subscription_id=subscription_id,
+            prodamus_profile_id=profile_id,
+            amount=raw_sum,
+            currency=currency or "RUB",
+            details=(
+                f"Запоздалый success-вебхук ({event_code}) по ранее возвращённому платежу "
+                f"{prodamus_order_id or payment_key}. Повторная активация заблокирована."
+            ),
+            payload=payload,
+        )
+        await session.commit()
+        log.warning(
+            "PRODAMUS_LATE_SUCCESS_AFTER_REFUND_BLOCKED | rec_id=%s | order_id=%s | key=%s | user_id=%s",
+            rec_event.id if rec_event else None,
+            prodamus_order_id,
+            payment_key,
+            user_id,
+        )
+        await _send_admin_alert(
+            bot,
+            f"🚫 <b>Заблокирована повторная активация возвращённого платежа Prodamus</b>\n\n"
+            f"• Reconciliation ID: <code>{rec_event.id if rec_event else '-'}</code>\n"
+            f"• Prodamus order_id: <code>{html.escape(str(prodamus_order_id or payment_key))}</code>\n"
+            f"• User ID: <code>{user_id or 'не определён'}</code>\n"
+            f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(currency or 'RUB')}</b>\n\n"
+            f"По этому платежу уже был зафиксирован возврат, поэтому запоздалый success-вебхук не выдал доступ.",
+        )
         return
 
     # 4. Ambiguous subscriber protection (shared subscription.id without profile_id/user_id)
@@ -1089,7 +1199,7 @@ async def _process_successful_payment(
                 update(ProdamusPayment)
                 .where(
                     ProdamusPayment.id == existing_pmt.id,
-                    ProdamusPayment.status != "completed",
+                    ProdamusPayment.status.notin_(["completed", "refunded"]),
                 )
                 .values(
                     status="completed",
@@ -1144,7 +1254,7 @@ async def _process_successful_payment(
             subscription_data.get("date_next_payment")
             or subscription_data.get("next_payment_date")
         )
-        await settle_payment_intent(
+        settle_res = await settle_payment_intent(
             session,
             bot,
             intent,
@@ -1153,6 +1263,8 @@ async def _process_successful_payment(
             prodamus_profile_id=profile_id,
             provider_next_payment_at=next_payment_at,
         )
+        if not (settle_res and settle_res.get("settled")):
+            await session.rollback()
         return
 
     # 8. Recurring renewal / legacy direct Prodamus payment path
@@ -1204,9 +1316,19 @@ async def _process_successful_payment(
     )
     saved_discount = _to_int(customer_extra.get("discount_percent")) or 0
     redacted_json = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
+    canon_key = canonical_payment_key("prodamus", external_id=prodamus_order_id or payment_key) or f"prodamus:{payment_key}"
+
+    # Legacy + unified Transaction replay check BEFORE any mutation
+    tx_dedup_conds = [Transaction.payment_key == canon_key]
+    if prodamus_order_id:
+        tx_dedup_conds.append(Transaction.provider_payment_charge_id == str(prodamus_order_id))
+        tx_dedup_conds.append(Transaction.provider == str(prodamus_order_id))
+    existing_tx = await session.scalar(select(Transaction).where(or_(*tx_dedup_conds)))
+    if existing_tx is not None:
+        return
 
     # Atomic claim of ProdamusPayment row BEFORE mutating subscription/referrals!
-    # Prevents double extension under concurrent webhook retries on both SQLite and PostgreSQL.
+    # Prevents double extension under concurrent webhook retries or concurrent manual recovery.
     existing_pmt = await _find_existing_prodamus_payment(
         session,
         prodamus_order_id=prodamus_order_id,
@@ -1218,7 +1340,7 @@ async def _process_successful_payment(
             update(ProdamusPayment)
             .where(
                 ProdamusPayment.id == existing_pmt.id,
-                ProdamusPayment.status != "completed",
+                ProdamusPayment.status.notin_(["completed", "refunded"]),
             )
             .values(
                 status="completed",
@@ -1266,6 +1388,27 @@ async def _process_successful_payment(
         except IntegrityError:
             return
 
+    # Atomically claim canonical Transaction BEFORE mutating subscription/referrals!
+    try:
+        async with session.begin_nested():
+            session.add(
+                Transaction(
+                    user_id=user_id,
+                    amount=int(round(float(amount) * 100)),
+                    amount_unit="minor",
+                    currency=currency or "RUB",
+                    provider=str(prodamus_order_id or payment_key),
+                    payment_source="prodamus",
+                    payment_key=canon_key,
+                    provider_payment_charge_id=str(prodamus_order_id or payment_key),
+                    status="success",
+                )
+            )
+            await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        return
+
     # Lock User row first (consistent lock ordering User -> UserSubscription)
     # to serialize concurrent distinct payments for the same user on both PostgreSQL & SQLite.
     bind = session.get_bind()
@@ -1296,18 +1439,53 @@ async def _process_successful_payment(
             .execution_options(populate_existing=True)
         )
 
+    # Preserve immutable target plan duration snapshot from the original order when present
+    eff_duration_value = plan.duration_value
+    eff_duration_unit = plan.duration_unit
+    eff_plan_name = plan.name
+    if (
+        (is_recurring_renewal or (subscription_id and (payment_num or 0) > 1))
+        and intent is not None
+        and intent.target_duration_value_snapshot
+        and intent.target_duration_unit_snapshot
+    ):
+        eff_duration_value = int(intent.target_duration_value_snapshot)
+        eff_duration_unit = str(intent.target_duration_unit_snapshot)
+        if intent.target_plan_name_snapshot:
+            eff_plan_name = intent.target_plan_name_snapshot
+
     existing_end = normalize_msk_naive(user_sub.end_date) if (user_sub and user_sub.end_date) else None
     base_end = existing_end if (existing_end and existing_end > now) else now
-    if plan.duration_unit == "months":
-        calculated_end = base_end + relativedelta(months=plan.duration_value)
+    if eff_duration_unit == "months":
+        calculated_end = base_end + relativedelta(months=eff_duration_value)
     else:
-        calculated_end = base_end + timedelta(days=plan.duration_value)
+        calculated_end = base_end + timedelta(days=eff_duration_value)
 
     if next_payment_at and next_payment_at > now:
         # Never shorten an already-longer prepaid subscription period.
         end_date = next_payment_at if (existing_end is None or next_payment_at > existing_end) else calculated_end
     else:
         end_date = calculated_end
+
+    # Atomically persist per-payment SubscriptionGrant BEFORE mutating UserSubscription!
+    grant_ok = await record_subscription_grant(
+        session,
+        user_id=user_id,
+        plan_id=plan.id,
+        payment_key=canon_key,
+        provider="prodamus",
+        granted_start_at=base_end,
+        granted_end_at=end_date,
+        amount=amount,
+        currency=currency or "RUB",
+        prodamus_order_id=prodamus_order_id,
+        merchant_order_num=merchant_order_num,
+        intent_token=None,
+        created_at=now,
+    )
+    if not grant_ok:
+        await session.rollback()
+        return
 
     start_date = user_sub.start_date if (user_sub and existing_end and existing_end > now) else now
     effective_profile_id = profile_id or (user_sub.prodamus_profile_id if user_sub else None)
@@ -1338,7 +1516,7 @@ async def _process_successful_payment(
             )
         )
 
-    if plan.is_trial:
+    if plan.is_trial and not (is_recurring_renewal or (subscription_id and (payment_num or 0) > 1)):
         session.add(TrialUsageHistory(user_id=user_id, plan_id=plan.id, used_at=now))
 
     if paying_user is not None:
@@ -1351,7 +1529,7 @@ async def _process_successful_payment(
         bot,
         paying_user_id=user_id,
         amount=amount,
-        source_payment_key=payment_key,
+        source_payment_key=str(prodamus_order_id or payment_key),
         send_notification=False,
     )
 
@@ -1365,7 +1543,7 @@ async def _process_successful_payment(
         try:
             await bot.send_message(
                 user_id,
-                f"✅ Доступ к образовательной программе по тарифу «{plan.name}» успешно оформлен!\n"
+                f"✅ Доступ к образовательной программе по тарифу «{eff_plan_name}» успешно оформлен!\n"
                 f"Действует до: {end_date_str} МСК.",
             )
         except Exception as exc:
@@ -1382,12 +1560,12 @@ async def _process_successful_payment(
                 bot,
                 f"🔔 Новый платеж (Prodamus)!\n\n"
                 f"Пользователь: {user_ref}\n"
-                f"Тариф программы: {html.escape(plan.name or '')}\n"
+                f"Тариф программы: {html.escape(eff_plan_name or '')}\n"
                 f"Сумма: {amount:.2f} руб.\n"
                 f"OrderId: {html.escape(payment_key)}",
             )
 
-    log.info("ОПЛАТА | Prodamus | %s | %s | %.2f руб | order=%s", user_ref, plan.name, amount, payment_key)
+    log.info("ОПЛАТА | Prodamus | %s | %s | %.2f руб | order=%s", user_ref, eff_plan_name, amount, payment_key)
 
 
 async def _dispatch_prodamus_event(bot, session, data: dict, config: SubscriptionConfig | None) -> web.Response:
@@ -1521,6 +1699,20 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
         )
         await session.commit()
         if not refund_result.get("already_processed"):
+            if refund_result.get("manual_review"):
+                outcome_line = (
+                    "⚠️ Направлено на ручную сверку (действующая подписка сохранена без автоматического отзыва)."
+                )
+            elif refund_result.get("other_paid_preserved"):
+                outcome_line = (
+                    "• Период этого платежа пересчитан: <b>да</b> (другие оплаченные периоды сохранены)\n"
+                    f"• Реферальное начисление сторнировано: <b>{'да' if refund_result.get('referral_reversed') else 'нет'}</b>"
+                )
+            else:
+                outcome_line = (
+                    f"• Доступ пересчитан/отозван: <b>{'да' if refund_result.get('access_revoked') else 'нет'}</b>\n"
+                    f"• Реферальное начисление сторнировано: <b>{'да' if refund_result.get('referral_reversed') else 'нет'}</b>"
+                )
             await _send_admin_alert(
                 bot,
                 f"↩️ <b>Возврат платежа Prodamus</b>\n\n"
@@ -1528,8 +1720,7 @@ async def _dispatch_prodamus_event(bot, session, data: dict, config: Subscriptio
                 f"• Payment key: <code>{html.escape(payment_key)}</code>\n"
                 f"• User ID: <code>{refund_result.get('user_id') or 'не определён'}</code>\n"
                 f"• Сумма: <b>{raw_sum if raw_sum is not None else '-'} {html.escape(identities.get('currency') or 'RUB')}</b>\n"
-                f"• Доступ отозван: <b>{'да' if refund_result.get('access_revoked') else 'нет'}</b>\n"
-                f"• Реферальное начисление сторнировано: <b>{'да' if refund_result.get('referral_reversed') else 'нет'}</b>",
+                f"{outcome_line}",
             )
         return web.Response(status=200, text="OK")
 

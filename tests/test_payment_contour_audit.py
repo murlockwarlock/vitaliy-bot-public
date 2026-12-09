@@ -47,7 +47,9 @@ from database import (
     ReferralConfig,
     ReferralPaymentLog,
     SubscriptionConfig,
+    SubscriptionGrant,
     SubscriptionPlan,
+    TelegramPaymentInbox,
     Topic,
     Transaction,
     TrialUsageHistory,
@@ -1245,3 +1247,828 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         # Short secret masking must never expose plaintext
         self.assertNotIn("abc123", payment_integrity.mask_secret("abc123"))
         self.assertEqual(payment_integrity.mask_secret(""), "не задан")
+
+    # =========================================================================
+    # 8. Review-Blocking Regression Suite (SQLite): 9 Mandatory Scenarios
+    # =========================================================================
+
+    async def test_refund_old_payment_preserves_new_renewal_and_isolates_intent(self):
+        bot = MockBot()
+        user_id = self._uid()
+        referrer_id = self._uid()
+        plan_id = 9801
+        sub_id = 99801
+        prof_id = 77801
+
+        async with async_session_maker() as session:
+            session.add(User(id=referrer_id, first_name="RefIso", referral_balance=0))
+            session.add(User(id=user_id, first_name="PayIso", referrer_id=referrer_id))
+            await session.merge(SubscriptionPlan(
+                id=plan_id,
+                name="Месячный Изоляция",
+                price=1000.0,
+                duration_value=30,
+                duration_unit="days",
+                allow_auto_renewal=True,
+                prodamus_subscription_id=sub_id,
+                is_active=True,
+            ))
+            await session.commit()
+
+        async with async_session_maker() as session:
+            intent = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            token = intent.token
+
+        order1 = f"iso_p1_{secrets.token_hex(4)}"
+        order2 = f"iso_p2_{secrets.token_hex(4)}"
+        # Payment #1 (initial, 30d, +500 referral points)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": order1,
+            "order_num": f"pi_{token}",
+            "sum": "1000.00",
+            "currency": "rub",
+            "payment_status": "success",
+            "subscription": {"id": str(sub_id), "profile_id": str(prof_id), "payment_num": "1"},
+        }, bot=bot)
+
+        # Payment #2 (recurring renewal sharing SAME merchant order_num, +30d, +150 referral points)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": order2,
+            "order_num": f"pi_{token}",
+            "sum": "1000.00",
+            "currency": "rub",
+            "payment_status": "success",
+            "subscription": {
+                "id": str(sub_id),
+                "profile_id": str(prof_id),
+                "type": "action",
+                "action_code": "auto_payment",
+                "autopayment": "1",
+                "payment_num": "2",
+            },
+        }, bot=bot)
+
+        async with async_session_maker() as session:
+            sub_before = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertGreater(sub_before.end_date, msk_now() + timedelta(days=58))
+            self.assertEqual((await session.get(User, referrer_id)).referral_balance, 650)
+
+        # 1. Partial refund on order2 -> manual review ONLY, MUST NOT destroy subscription!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": order2,
+            "order_num": f"pi_{token}",
+            "sum": "300.00",
+            "currency": "rub",
+            "payment_status": "refunded",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_partial = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertGreater(sub_after_partial.end_date, msk_now() + timedelta(days=58))
+            partial_ev = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.prodamus_order_id == order2,
+                    PaymentReconciliationEvent.issue_type == "refund_partial_review",
+                )
+            )
+            self.assertIsNotNone(partial_ev)
+
+        # 2. Unmatched refund -> manual review ONLY, MUST NOT touch subscription!
+        unmatched_oid = f"unm_ref_{secrets.token_hex(4)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": unmatched_oid,
+            "sum": "1000.00",
+            "currency": "rub",
+            "payment_status": "refunded",
+            "customer_extra": f"user_id={user_id}",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_unm = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertGreater(sub_after_unm.end_date, msk_now() + timedelta(days=58))
+
+        # 3. Refund OLD Payment #1 after new renewal Payment #2 -> preserves Payment #2's 30d access!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": order1,
+            "order_num": f"pi_{token}",
+            "sum": "1000.00",
+            "currency": "rub",
+            "payment_status": "refunded",
+        }, bot=bot)
+
+        async with async_session_maker() as session:
+            sub_after_old_ref = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            # ~30 days remain from Payment #2 (removed 30d from Payment #1, preserved 30d from Payment #2!)
+            self.assertGreater(sub_after_old_ref.end_date, msk_now() + timedelta(days=27))
+            self.assertLess(sub_after_old_ref.end_date, msk_now() + timedelta(days=33))
+            # Only Payment #1's 500 referral points reversed; Payment #2's 150 remain!
+            self.assertEqual((await session.get(User, referrer_id)).referral_balance, 150)
+
+        # 4. Separate test: refunding recurring renewal sharing merchant_order_num MUST NOT mark initial intent refunded!
+        user2 = self._uid()
+        async with async_session_maker() as session:
+            session.add(User(id=user2, first_name="IsoRec"))
+            await session.commit()
+        async with async_session_maker() as session:
+            it2 = await handlers.create_payment_intent(session, user_id=user2, plan_id=plan_id, provider="prodamus")
+            tok2 = it2.token
+        r1 = f"iso_u2_1_{secrets.token_hex(4)}"
+        r2 = f"iso_u2_2_{secrets.token_hex(4)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": r1, "order_num": f"pi_{tok2}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+            "subscription": {"id": str(sub_id), "profile_id": str(prof_id + 1), "payment_num": "1"},
+        }, bot=bot)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": r2, "order_num": f"pi_{tok2}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+            "subscription": {"id": str(sub_id), "profile_id": str(prof_id + 1), "type": "action", "action_code": "auto_payment", "autopayment": "1", "payment_num": "2"},
+        }, bot=bot)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": r2, "order_num": f"pi_{tok2}", "sum": "1000.00", "currency": "rub", "payment_status": "refunded",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            init_intent = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok2))
+            self.assertEqual(init_intent.status, "paid")  # MUST NOT become refunded!
+            sub2 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user2))
+            self.assertGreater(sub2.end_date, msk_now() + timedelta(days=27))  # r1's 30d preserved!
+
+    async def test_repeated_refund_after_next_payment_and_late_success_after_refund(self):
+        bot = MockBot()
+        user_id = self._uid()
+        plan_id = 9802
+
+        async with async_session_maker() as session:
+            session.add(User(id=user_id, first_name="LateRefUser"))
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="Месяц Повтор", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=False, is_active=True,
+            ))
+            await session.commit()
+
+        async with async_session_maker() as session:
+            it1 = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            tok1 = it1.token
+        oid1 = f"rep_ref_1_{secrets.token_hex(4)}"
+
+        # 1. Payment #1 succeeds -> 30d access
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid1, "order_num": f"pi_{tok1}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+
+        # 2. Refund #1 -> access revoked
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid1, "order_num": f"pi_{tok1}", "sum": "1000.00", "currency": "rub", "payment_status": "refunded",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertLessEqual(sub.end_date, msk_now() + timedelta(seconds=2))
+
+        # 3. User buys NEW Payment #2 -> gets fresh 30d access
+        async with async_session_maker() as session:
+            it2 = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            tok2 = it2.token
+        oid2 = f"rep_ref_2_{secrets.token_hex(4)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid2, "order_num": f"pi_{tok2}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_p2 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            p2_end = sub_after_p2.end_date
+            self.assertGreater(p2_end, msk_now() + timedelta(days=28))
+
+        # 4. Replay Refund #1 AFTER Payment #2 -> MUST NOT revoke Payment #2!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid1, "order_num": f"pi_{tok1}", "sum": "1000.00", "currency": "rub", "payment_status": "refunded",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_replay = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertEqual(sub_after_replay.end_date, p2_end)
+
+        # 5. Late success webhook for ALREADY-REFUNDED Payment #1 -> BLOCKED (no extra +30d)!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid1, "order_num": f"pi_{tok1}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_late = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertEqual(sub_after_late.end_date, p2_end)
+            late_rec = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.prodamus_order_id == oid1,
+                    PaymentReconciliationEvent.issue_type == "late_success_after_refund_review",
+                )
+            )
+            self.assertIsNotNone(late_rec)
+
+    async def test_unified_recovery_before_after_concurrent_and_atomic_rollback(self):
+        bot = MockBot()
+        admin_id = self._uid()
+        plan_id = 9803
+        sub_id = 99803
+
+        async with async_session_maker() as session:
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="Единый Ключ", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=True, prodamus_subscription_id=sub_id, is_active=True,
+            ))
+            await session.commit()
+
+        # Order A: recovery -> webhook (same canonical key -> webhook is a no-op!)
+        u_a = self._uid()
+        ref_a = self._uid()
+        oid_a = f"uni_a_{secrets.token_hex(4)}"
+        async with async_session_maker() as session:
+            session.add(User(id=ref_a, first_name="RefA", referral_balance=0))
+            session.add(User(id=u_a, first_name="UserA", referrer_id=ref_a))
+            await session.commit()
+            rec_a, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="unmatched_review",
+                event_dedup_key=f"uni_a_rec:{oid_a}", user_id=u_a, plan_id=plan_id,
+                provider_payment_id=oid_a, prodamus_order_id=oid_a, prodamus_subscription_id=sub_id,
+                amount=1000.0, currency="RUB",
+            )
+            await session.commit()
+            ok_a, _ = await payment_integrity.recover_reconciliation_event(session, bot, event_id=rec_a.id, admin_id=admin_id)
+            self.assertTrue(ok_a)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_a, "sum": "1000.00", "currency": "rub", "payment_status": "success",
+            "customer_extra": f"user_id={u_a};plan_id={plan_id}",
+            "subscription": {"id": str(sub_id), "type": "action", "action_code": "auto_payment", "autopayment": "1", "payment_num": "2"},
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub_a = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_a))
+            self.assertLess(sub_a.end_date, msk_now() + timedelta(days=33))
+            self.assertEqual(await session.scalar(select(func.count(SubscriptionGrant.id)).where(SubscriptionGrant.user_id == u_a)), 1)
+            self.assertEqual((await session.get(User, ref_a)).referral_balance, 500)
+
+        # Order B: webhook -> recovery (recovery detects duplicate -> marks resolved_duplicate, NO double grant!)
+        u_b = self._uid()
+        oid_b = f"uni_b_{secrets.token_hex(4)}"
+        async with async_session_maker() as session:
+            session.add(User(id=u_b, first_name="UserB"))
+            await session.commit()
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_b, "sum": "1000.00", "currency": "rub", "payment_status": "success",
+            "customer_extra": f"user_id={u_b};plan_id={plan_id}",
+            "subscription": {"id": str(sub_id), "type": "action", "action_code": "auto_payment", "autopayment": "1", "payment_num": "2"},
+        }, bot=bot)
+        async with async_session_maker() as session:
+            rec_b, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="unmatched_review",
+                event_dedup_key=f"uni_b_rec:{oid_b}", user_id=u_b, plan_id=plan_id,
+                provider_payment_id=oid_b, prodamus_order_id=oid_b, prodamus_subscription_id=sub_id,
+                amount=1000.0, currency="RUB",
+            )
+            await session.commit()
+            ok_b, _ = await payment_integrity.recover_reconciliation_event(session, bot, event_id=rec_b.id, admin_id=admin_id)
+            self.assertFalse(ok_b)
+            rec_b_after = await session.get(PaymentReconciliationEvent, rec_b.id)
+            self.assertEqual(rec_b_after.status, "resolved_duplicate")
+            self.assertEqual(await session.scalar(select(func.count(SubscriptionGrant.id)).where(SubscriptionGrant.user_id == u_b)), 1)
+
+        # Order C: Concurrent webhook + recovery with Barrier(2) -> exact single grant!
+        u_c = self._uid()
+        oid_c = f"uni_c_{secrets.token_hex(4)}"
+        async with async_session_maker() as session:
+            session.add(User(id=u_c, first_name="UserC"))
+            await session.commit()
+            rec_c, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="unmatched_review",
+                event_dedup_key=f"uni_c_rec:{oid_c}", user_id=u_c, plan_id=plan_id,
+                provider_payment_id=oid_c, prodamus_order_id=oid_c, prodamus_subscription_id=sub_id,
+                amount=1000.0, currency="RUB",
+            )
+            await session.commit()
+            rec_c_id = rec_c.id
+
+        barrier = asyncio.Barrier(2)
+
+        async def run_wh():
+            await barrier.wait()
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_c, "sum": "1000.00", "currency": "rub", "payment_status": "success",
+                "customer_extra": f"user_id={u_c};plan_id={plan_id}",
+                "subscription": {"id": str(sub_id), "type": "action", "action_code": "auto_payment", "autopayment": "1", "payment_num": "2"},
+            }, bot=bot)
+
+        async def run_rec():
+            await barrier.wait()
+            async with async_session_maker() as s:
+                await payment_integrity.recover_reconciliation_event(s, bot, event_id=rec_c_id, admin_id=admin_id)
+
+        await asyncio.gather(run_wh(), run_rec())
+        async with async_session_maker() as session:
+            sub_c = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_c))
+            self.assertIsNotNone(sub_c)
+            self.assertLess(sub_c.end_date, msk_now() + timedelta(days=33))
+            self.assertEqual(await session.scalar(select(func.count(SubscriptionGrant.id)).where(SubscriptionGrant.user_id == u_c)), 1)
+
+        # Mismatch event requires explicit allow_mismatch_override=True and records received amount!
+        u_m = self._uid()
+        oid_m = f"uni_m_{secrets.token_hex(4)}"
+        async with async_session_maker() as session:
+            session.add(User(id=u_m, first_name="MismatchUser"))
+            await session.commit()
+            it_m = await handlers.create_payment_intent(session, user_id=u_m, plan_id=plan_id, provider="prodamus")
+            tok_m = it_m.token
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid_m, "order_num": f"pi_{tok_m}", "sum": "850.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            ev_m = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.intent_token == tok_m,
+                    PaymentReconciliationEvent.issue_type == "amount_mismatch_review",
+                )
+            )
+            self.assertIsNotNone(ev_m)
+            ok_no_ov, _ = await payment_integrity.recover_reconciliation_event(session, bot, event_id=ev_m.id, admin_id=admin_id)
+            self.assertFalse(ok_no_ov)
+            ok_ov, _ = await payment_integrity.recover_reconciliation_event(
+                session, bot, event_id=ev_m.id, admin_id=admin_id, allow_mismatch_override=True
+            )
+            self.assertTrue(ok_ov)
+            tx_m = await session.scalar(select(Transaction).where(Transaction.payment_key == f"pi:{tok_m}"))
+            self.assertEqual(tx_m.amount, 85000)  # Recorded ACTUAL 850.00 RUB, not blindly 1000.00!
+
+        # settle_payment_intent IntegrityError rollback check: pre-existing Transaction with same payment_key
+        # MUST roll back ALL balance/subscription/referral mutations!
+        u_rb = self._uid()
+        async with async_session_maker() as session:
+            session.add(User(id=u_rb, first_name="RollbackUser", referral_balance=200))
+            await session.commit()
+            it_rb = await handlers.create_payment_intent(session, user_id=u_rb, plan_id=plan_id, provider="prodamus")
+            session.add(Transaction(
+                user_id=u_rb, amount=80000, amount_unit="minor", currency="RUB",
+                provider="pre_existing", payment_source="prodamus", payment_key=f"pi:{it_rb.token}", status="success",
+            ))
+            await session.commit()
+            res_rb = await handlers.settle_payment_intent(session, bot, it_rb, payment_charge_id="dup_rb_1")
+            self.assertFalse(res_rb["settled"])
+            self.assertEqual(res_rb["reason"], "duplicate_payment")
+        async with async_session_maker() as session:
+            # Reserved points NOT deducted, subscription NOT created!
+            self.assertEqual((await session.get(User, u_rb)).referral_balance, 200)
+            self.assertIsNone(await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_rb)))
+
+    async def test_cannot_recover_refunded_or_demo_payment(self):
+        bot = MockBot()
+        user_id = self._uid()
+        admin_id = self._uid()
+        plan_id = 9804
+
+        async with async_session_maker() as session:
+            session.add(User(id=user_id, first_name="NoRecRef"))
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="Невосстановимый", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=False, is_active=True,
+            ))
+            await session.commit()
+            it = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="prodamus")
+            tok = it.token
+
+        oid = f"norec_{secrets.token_hex(4)}"
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid, "order_num": f"pi_{tok}", "sum": "1000.00", "currency": "rub", "payment_status": "success",
+        }, bot=bot)
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": oid, "order_num": f"pi_{tok}", "sum": "1000.00", "currency": "rub", "payment_status": "refunded",
+        }, bot=bot)
+
+        # Create an open reconciliation event referencing that refunded payment & attempt recovery -> MUST FAIL!
+        async with async_session_maker() as session:
+            ev_open, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="late_success_review",
+                event_dedup_key=f"try_rec_refunded:{oid}", user_id=user_id, plan_id=plan_id,
+                intent_token=tok, provider_payment_id=oid, prodamus_order_id=oid,
+                amount=1000.0, currency="RUB",
+            )
+            ev_demo, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="demo_payment_ignored",
+                event_dedup_key=f"try_rec_demo:{oid}", user_id=user_id, plan_id=plan_id,
+                provider_payment_id=f"demo_{oid}", amount=1000.0, currency="RUB",
+            )
+            await session.commit()
+
+            ok_ref, _ = await payment_integrity.recover_reconciliation_event(session, bot, event_id=ev_open.id, admin_id=admin_id)
+            ok_demo, _ = await payment_integrity.recover_reconciliation_event(session, bot, event_id=ev_demo.id, admin_id=admin_id)
+            self.assertFalse(ok_ref)
+            self.assertFalse(ok_demo)
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertLessEqual(sub.end_date, msk_now() + timedelta(seconds=2))
+
+    async def test_legacy_payment_replay_blocked_after_idempotent_migration(self):
+        bot = MockBot()
+        user_id = self._uid()
+        plan_id = 9805
+        legacy_tg_chg = f"legacy_tg_chg_{secrets.token_hex(5)}"
+        legacy_prod_oid = str(88000000 + (self._uid() % 900000))
+
+        async with async_session_maker() as session:
+            session.add(User(id=user_id, first_name="LegacyReplay", balance=10.0))
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="Исторический", price=500.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=False, is_active=True,
+            ))
+            # Pre-upgrade Transaction: charge ID stored ONLY in legacy `provider`, new columns NULL!
+            session.add(Transaction(
+                user_id=user_id, amount=50000, currency="RUB", provider=legacy_tg_chg,
+                payment_source=None, payment_key=None, amount_unit=None,
+                telegram_payment_charge_id=None, provider_payment_charge_id=None, status="success",
+            ))
+            # Pre-upgrade ProdamusPayment: numeric ID stored ONLY in `order_id`, new columns NULL!
+            session.add(ProdamusPayment(
+                user_id=user_id, plan_id=plan_id, amount=500.0, order_id=legacy_prod_oid,
+                prodamus_order_id=None, merchant_order_num=None, status="completed",
+            ))
+            await session.commit()
+
+        # Run safe idempotent migration twice
+        async with async_session_maker() as session:
+            await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+        async with async_session_maker() as session:
+            m2 = await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+            self.assertEqual(m2["prodamus_backfilled"], 0)
+
+        # Replay historical Telegram token topup -> MUST NOT credit balance!
+        msg = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            chat=SimpleNamespace(id=user_id),
+            successful_payment=SimpleNamespace(
+                invoice_payload=f"token_{user_id}_500",
+                currency="RUB",
+                total_amount=50000,
+                telegram_payment_charge_id="",
+                provider_payment_charge_id=legacy_tg_chg,
+            ),
+            answer=AsyncMock(),
+        )
+        await handlers.process_successful_payment(msg, bot)
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(User, user_id)).balance, 10.0)
+
+        # Replay historical Prodamus webhook -> MUST NOT grant subscription!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": legacy_prod_oid,
+            "sum": "500.00",
+            "currency": "rub",
+            "payment_status": "success",
+            "customer_extra": f"user_id={user_id};plan_id={plan_id}",
+        }, bot=bot)
+        async with async_session_maker() as session:
+            self.assertIsNone(await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id)))
+
+    async def test_mixed_legacy_and_new_revenue_statistics(self):
+        user_id = self._uid()
+        plan_id = 9806
+        tg_old_id = f"tg_old_rub_{secrets.token_hex(4)}"
+        prod_old_id = f"prod_old_rub_{secrets.token_hex(4)}"
+        prod_new_id = f"prod_new_{secrets.token_hex(4)}"
+
+        async with async_session_maker() as session:
+            # Ensure any pre-existing rows from earlier tests in the shared DB are already migrated
+            await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+            before = await payment_integrity.compute_payment_revenue_stats(session)
+            session.add(User(id=user_id, first_name="MixStats"))
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="СтатТариф", price=500.0, duration_value=30, duration_unit="days", is_active=True,
+            ))
+            # 1. Legacy ruble Telegram payment matched via PaymentIntent -> 500.00 RUB (NOT 5.00 RUB!)
+            session.add(PaymentIntent(
+                token=f"mix_tg_{secrets.token_hex(6)}", user_id=user_id, plan_id=plan_id,
+                gross_amount=500.0, final_amount=500.0, provider="telegram_pay",
+                provider_payment_id=tg_old_id, status="paid", paid_at=msk_now(),
+            ))
+            session.add(Transaction(
+                user_id=user_id, amount=500, currency="RUB", provider=tg_old_id,
+                payment_source=None, amount_unit=None, status="success",
+            ))
+            # 2. Legacy Prodamus Transaction + ProdamusPayment (800 RUB) -> MUST count ONCE in Prodamus!
+            session.add(ProdamusPayment(
+                user_id=user_id, plan_id=plan_id, amount=800.0, order_id=prod_old_id, status="completed",
+            ))
+            session.add(Transaction(
+                user_id=user_id, amount=800, currency="RUB", provider=prod_old_id,
+                payment_source=None, amount_unit=None, status="success",
+            ))
+            # 3. New minor-unit Telegram token transaction (10000 kopecks = 100.00 RUB)
+            session.add(Transaction(
+                user_id=user_id, amount=10000, amount_unit="minor", currency="RUB",
+                provider="tg_new_tok", payment_source="telegram_token",
+                payment_key=f"tg_charge:mix_{secrets.token_hex(5)}", status="success",
+            ))
+            # 4. New Prodamus (1200 RUB) in both ProdamusPayment and Transaction -> MUST count ONCE!
+            session.add(ProdamusPayment(
+                user_id=user_id, plan_id=plan_id, amount=1200.0, order_id=prod_new_id,
+                prodamus_order_id=prod_new_id, status="completed",
+            ))
+            session.add(Transaction(
+                user_id=user_id, amount=120000, amount_unit="minor", currency="RUB",
+                provider=prod_new_id, payment_source="prodamus",
+                payment_key=f"prodamus:{prod_new_id}", status="success",
+            ))
+            # 5. Ambiguous unlinked legacy Transaction -> MUST NOT be blindly divided by 100! Flagged for review!
+            ambig_tx = Transaction(
+                user_id=user_id, amount=333, currency="RUB", provider=None,
+                payment_source=None, amount_unit=None, status="success",
+            )
+            session.add(ambig_tx)
+            await session.commit()
+            ambig_tx_id = ambig_tx.id
+
+        async with async_session_maker() as session:
+            await payment_integrity.migrate_legacy_payment_records(session)
+            await session.commit()
+            after = await payment_integrity.compute_payment_revenue_stats(session)
+            self.assertAlmostEqual(after["prodamus_rub"] - before["prodamus_rub"], 2000.0, places=2)
+            self.assertAlmostEqual(after["telegram_rub"] - before["telegram_rub"], 600.0, places=2)
+            self.assertAlmostEqual(after["subscription_rub"] - before["subscription_rub"], 2600.0, places=2)
+            self.assertEqual(after["unclassified_legacy_count"] - before["unclassified_legacy_count"], 1)
+            # Ambiguous row flagged in reconciliation without blind conversion
+            ambig_after = await session.get(Transaction, ambig_tx_id)
+            self.assertIsNone(ambig_after.amount_unit)
+            leg_ev = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.event_dedup_key == f"legacy:tx:{ambig_tx_id}",
+                    PaymentReconciliationEvent.issue_type == "legacy_transaction_review",
+                )
+            )
+            self.assertIsNotNone(leg_ev)
+
+    async def test_disabled_auto_renewal_with_filled_prodamus_subscription_id_sends_no_subscription(self):
+        bot = MockBot()
+        user_id = self._uid()
+        plan_id = 9807
+        secret = "disabled_renewal_secret_9807"
+
+        async with async_session_maker() as session:
+            cfg = await session.get(SubscriptionConfig, 1)
+            cfg.prodamus_url = "https://demo.payform.ru/pay/"
+            cfg.prodamus_secret_key = secret
+            session.add(User(id=user_id, first_name="OneTimeFilledSub"))
+            await session.merge(SubscriptionPlan(
+                id=plan_id,
+                name="Разовый с заполненным ID",
+                price=900.0,
+                duration_value=30,
+                duration_unit="days",
+                allow_auto_renewal=False,
+                prodamus_subscription_id=777999,
+                prodamus_autopayments_limit=12,
+                is_active=True,
+            ))
+            await session.commit()
+
+        async with async_session_maker() as session:
+            intent = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="pending_choice")
+            tok = intent.token
+            self.assertFalse(intent.allow_auto_renewal_snapshot)
+            self.assertIsNone(intent.prodamus_subscription_id_snapshot)
+
+        # Even if admin enables auto_renewal on the plan AFTER checkout creation, existing order stays one-time!
+        async with async_session_maker() as session:
+            pl = await session.get(SubscriptionPlan, plan_id)
+            pl.allow_auto_renewal = True
+            await session.commit()
+
+        cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id, first_name="OneTimeFilledSub", username="ot"),
+            data=f"pay_prodamus_{tok}",
+            bot=bot,
+            message=SimpleNamespace(chat=SimpleNamespace(id=user_id), message_id=1, edit_text=AsyncMock(), delete=AsyncMock()),
+            answer=AsyncMock(),
+        )
+        await handlers.pay_prodamus(cb)
+        pay_url = cb.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].url
+        parsed = _parse_url_query_nested(pay_url)
+        self.assertNotIn("subscription", parsed)
+        self.assertNotIn("subscription_limit_autopayments", parsed)
+        self.assertEqual(parsed["order_sum"], "900.00")
+        self.assertEqual(parsed["payments_limit"], "1")
+        self.assertEqual(parsed["products"][0]["price"], "900.00")
+        self.assertEqual(parsed["signature"], _independent_prodamus_hmac(parsed, secret))
+
+    async def test_trial_to_paid_recurring_transition_and_order_snapshot_immutability(self):
+        bot = MockBot()
+        user_id = self._uid()
+        paid_plan_id = 9808
+        trial_plan_id = 9809
+        orig_sub_id = 888908
+        secret = "trial_upgrade_secret_9808"
+
+        async with async_session_maker() as session:
+            cfg = await session.get(SubscriptionConfig, 1)
+            cfg.prodamus_url = "https://demo.payform.ru/pay/"
+            cfg.prodamus_secret_key = secret
+            session.add(User(id=user_id, first_name="TrialUpgradeUser"))
+            await session.merge(SubscriptionPlan(
+                id=paid_plan_id,
+                name="Основной 30 дней",
+                price=1500.0,
+                duration_value=30,
+                duration_unit="days",
+                is_trial=False,
+                allow_auto_renewal=True,
+                prodamus_subscription_id=orig_sub_id,
+                prodamus_autopayments_limit=12,
+                is_active=True,
+            ))
+            await session.merge(SubscriptionPlan(
+                id=trial_plan_id,
+                name="Пробный 7 дней",
+                price=100.0,
+                duration_value=7,
+                duration_unit="days",
+                is_trial=True,
+                upgrades_to_plan_id=paid_plan_id,
+                allow_auto_renewal=True,
+                is_active=True,
+            ))
+            await session.commit()
+
+        async with async_session_maker() as session:
+            intent = await handlers.create_payment_intent(session, user_id=user_id, plan_id=trial_plan_id, provider="pending_choice")
+            tok = intent.token
+
+        # Admin mutates BOTH paid plan and trial plan AFTER order creation!
+        async with async_session_maker() as session:
+            paid_p = await session.get(SubscriptionPlan, paid_plan_id)
+            paid_p.price = 2500.0
+            paid_p.duration_value = 90
+            paid_p.prodamus_subscription_id = orig_sub_id + 1
+            trial_p = await session.get(SubscriptionPlan, trial_plan_id)
+            trial_p.upgrades_to_plan_id = None
+            await session.commit()
+
+        # Prodamus link MUST still use snapshotted target price (1500 -> discount 1400), orig_sub_id, demo 7d!
+        cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id, first_name="TrialUpgradeUser", username="tu"),
+            data=f"pay_prodamus_{tok}",
+            bot=bot,
+            message=SimpleNamespace(chat=SimpleNamespace(id=user_id), message_id=1, edit_text=AsyncMock(), delete=AsyncMock()),
+            answer=AsyncMock(),
+        )
+        await handlers.pay_prodamus(cb)
+        pay_url = cb.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].url
+        parsed = _parse_url_query_nested(pay_url)
+        self.assertEqual(parsed["subscription"], str(orig_sub_id))
+        self.assertEqual(parsed["discount_value"], "1400.00")
+        self.assertEqual(parsed["subscription_demo_period"], "7")
+        self.assertIn(f"target_plan_id={paid_plan_id}", parsed["customer_extra"])
+
+        # 1. Initial trial payment -> 7d access + 1 TrialUsageHistory
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": f"tr_init_{secrets.token_hex(4)}",
+            "order_num": f"pi_{tok}",
+            "sum": "100.00",
+            "currency": "rub",
+            "payment_status": "success",
+            "customer_extra": f"pi_token={tok};user_id={user_id};plan_id={trial_plan_id}",
+            "subscription": {"id": str(orig_sub_id), "profile_id": "551100", "payment_num": "1"},
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub1 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertEqual(sub1.plan_id, trial_plan_id)
+            self.assertGreater(sub1.end_date, msk_now() + timedelta(days=5))
+            self.assertLess(sub1.end_date, msk_now() + timedelta(days=9))
+            self.assertEqual(await session.scalar(select(func.count(TrialUsageHistory.id)).where(TrialUsageHistory.user_id == user_id)), 1)
+
+        # 2. Recurring renewal carrying ONLY initial trial plan_id in customer_extra (no date_next_payment):
+        # MUST transition to paid_plan_id, add snapshotted 30d (NOT 7d trial, NOT mutated 90d), NO 2nd TrialUsageHistory!
+        await prodamus_webhooks.process_prodamus_payment({
+            "order_id": f"tr_ren_{secrets.token_hex(4)}",
+            "order_num": f"pi_{tok}",
+            "sum": "1500.00",
+            "currency": "rub",
+            "payment_status": "success",
+            "customer_extra": f"user_id={user_id};plan_id={trial_plan_id}",
+            "subscription": {
+                "id": str(orig_sub_id),
+                "profile_id": "551100",
+                "type": "action",
+                "action_code": "auto_payment",
+                "autopayment": "1",
+                "payment_num": "2",
+            },
+        }, bot=bot)
+        async with async_session_maker() as session:
+            sub2 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))
+            self.assertEqual(sub2.plan_id, paid_plan_id)
+            # 7d + 30d = ~37d (definitely NOT 7+7=14d and NOT 7+90=97d!)
+            self.assertGreater(sub2.end_date, msk_now() + timedelta(days=34))
+            self.assertLess(sub2.end_date, msk_now() + timedelta(days=40))
+            self.assertEqual(await session.scalar(select(func.count(TrialUsageHistory.id)).where(TrialUsageHistory.user_id == user_id)), 1)
+
+    async def test_telegram_payment_crash_and_db_failure_durable_inbox_recovery_and_ux(self):
+        bot = MockBot()
+        user_id = self._uid()
+        admin_id = self._uid()
+        plan_id = 9810
+
+        async with async_session_maker() as session:
+            session.add(User(id=user_id, first_name="CrashClient", username="crash_u", balance=0.0))
+            session.add(User(id=admin_id, first_name="RecAdmin", is_admin=True, admin_role=AdminRole.SUPER_ADMIN.value))
+            await session.merge(SubscriptionPlan(
+                id=plan_id, name="Надёжный Тариф", price=600.0, duration_value=30, duration_unit="days", is_active=True,
+            ))
+            await session.commit()
+
+        # Part A: PaymentDurableDispatcher MUST NOT advance polling offset if DB inbox persist fails!
+        dp = payment_integrity.create_payment_durable_dispatcher(session_maker=async_session_maker, persist_retries=1)
+        offset_advanced = False
+
+        async def fake_listen_updates(*_args, **_kwargs):
+            nonlocal offset_advanced
+            yield SimpleNamespace(
+                update_id=501,
+                message=SimpleNamespace(
+                    from_user=SimpleNamespace(id=user_id),
+                    chat=SimpleNamespace(id=user_id),
+                    successful_payment=SimpleNamespace(
+                        invoice_payload=f"token_{user_id}_100",
+                        currency="RUB",
+                        total_amount=10000,
+                        telegram_payment_charge_id=f"tg_fail_off_{secrets.token_hex(4)}",
+                        provider_payment_charge_id="prov_fail_off",
+                    ),
+                ),
+            )
+            offset_advanced = True
+
+        with patch.object(dp, "_listen_updates", side_effect=fake_listen_updates), \
+             patch.object(payment_integrity, "persist_telegram_payment_inbox", side_effect=RuntimeError("DB down")):
+            with self.assertRaises(RuntimeError):
+                await dp._polling(bot, handle_as_tasks=True)
+        self.assertFalse(offset_advanced)
+
+        # Part B: Simulate crash/DB error AFTER inbox persist BEFORE committing financial result -> recovery succeeds ONCE!
+        tg_chg = f"tg_crash_{secrets.token_hex(5)}"
+        inbox_id = await payment_integrity.persist_telegram_payment_inbox(
+            invoice_payload=f"token_{user_id}_100",
+            currency="RUB",
+            total_amount=10000,
+            telegram_payment_charge_id=tg_chg,
+            provider_payment_charge_id=f"prov_{tg_chg}",
+            user_id=user_id,
+            chat_id=user_id,
+            update_id=502,
+            session_maker=async_session_maker,
+        )
+        with patch.object(handlers, "_execute_telegram_payment_event", side_effect=RuntimeError("Simulated mid-flight crash")):
+            with self.assertRaises(RuntimeError):
+                await handlers.process_telegram_payment_inbox_item(inbox_id, bot, session_maker=async_session_maker)
+
+        async with async_session_maker() as session:
+            row_failed = await session.get(TelegramPaymentInbox, inbox_id)
+            self.assertEqual(row_failed.status, "failed")
+            self.assertEqual((await session.get(User, user_id)).balance, 0.0)
+
+        # Startup/periodic recovery replays and commits EXACTLY ONCE (2nd call = 0 recovered!)
+        rec1 = await payment_integrity.recover_pending_telegram_payments(bot, session_maker=async_session_maker, stale_seconds=0)
+        rec2 = await payment_integrity.recover_pending_telegram_payments(bot, session_maker=async_session_maker, stale_seconds=0)
+        self.assertEqual(rec1, 1)
+        self.assertEqual(rec2, 0)
+        async with async_session_maker() as session:
+            row_done = await session.get(TelegramPaymentInbox, inbox_id)
+            self.assertEqual(row_done.status, "processed")
+            self.assertEqual((await session.get(User, user_id)).balance, 200.0)  # 100 RUB * ratio 2.0
+
+        # Part C: Reconciliation UX shows human-readable status, client, tariff, mismatch override, and explicit refund disclaimer!
+        async with async_session_maker() as session:
+            ux_ev, _ = await payment_integrity.record_reconciliation_event(
+                session, provider="prodamus", issue_type="amount_mismatch_review",
+                event_dedup_key=f"ux_check:{secrets.token_hex(5)}",
+                user_id=user_id, plan_id=plan_id, provider_payment_id="ux_ord_1",
+                amount=450.0, currency="RUB", details="Expected 600.00 RUB, got 450.00 RUB",
+            )
+            await session.commit()
+            ux_ev_id = ux_ev.id
+
+        cb_view = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin_id),
+            data=f"admin_preconcile_view_{ux_ev_id}_0",
+            bot=bot,
+            message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=admin_id), message_id=10),
+            answer=AsyncMock(),
+        )
+        await handlers.admin_reconciliation_view(cb_view)
+        view_text = cb_view.message.edit_text.call_args.args[0]
+        view_kb = cb_view.message.edit_text.call_args.kwargs["reply_markup"]
+        self.assertIn("Требует решения", view_text)
+        self.assertIn("CrashClient", view_text)
+        self.assertIn("Надёжный Тариф", view_text)
+        self.assertIn("НЕ возвращает деньги", view_text)
+        btn_texts = [b.text for row in view_kb.inline_keyboard for b in row]
+        self.assertTrue(any("Подтвердить расхождение" in t for t in btn_texts))
+        self.assertTrue(any("без возврата денег" in t for t in btn_texts))
+
+        cb_ref_confirm = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin_id),
+            data=f"confirm_admin_preconcile_refund_{ux_ev_id}_0",
+            bot=bot,
+            message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=admin_id), message_id=11),
+            answer=AsyncMock(),
+        )
+        await handlers.confirm_admin_reconciliation_action(cb_ref_confirm)
+        confirm_text = cb_ref_confirm.message.edit_text.call_args.args[0]
+        self.assertIn("НЕ возвращает деньги", confirm_text)
+        self.assertIn("другие оплаченные периоды", confirm_text)

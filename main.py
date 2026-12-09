@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from aiogram import Bot, Dispatcher
+from aiogram import Bot
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.fsm.storage.memory import MemoryStorage
 from sqlalchemy import select
@@ -17,6 +17,11 @@ from topic_admin_handlers import router as topic_admin_router
 from test_set_admin_handlers import router as test_set_admin_router
 from database import init_db, async_session_maker, User
 from background_worker import process_queue, process_mailings, habits_worker, payment_monitor_worker, main_bot_reminder_worker, journal_reminder_worker
+from payment_integrity import (
+    create_payment_durable_dispatcher,
+    recover_pending_telegram_payments,
+    telegram_payment_inbox_worker,
+)
 from subscription_scheduler import subscription_scheduler_worker
 from telegram_client import create_telegram_bot
 
@@ -73,7 +78,7 @@ async def main():
     from followup_admin import router as followup_admin_router
     from ai_logs_admin import router as ai_logs_admin_router
     from automation_admin import router as automation_admin_router
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = create_payment_durable_dispatcher(storage=MemoryStorage())
     activity_middleware = UserActivityMiddleware()
     dp.message.outer_middleware(activity_middleware)
     dp.callback_query.outer_middleware(activity_middleware)
@@ -101,6 +106,14 @@ async def main():
     from followups import followup_worker
     asyncio.create_task(followup_worker(bot))
     asyncio.create_task(journal_reminder_worker(bot))
+
+    try:
+        recovered_tg_payments = await recover_pending_telegram_payments(bot, stale_seconds=0)
+        if recovered_tg_payments:
+            logger.info("Восстановлено незавершённых платежей Telegram после перезапуска: %s", recovered_tg_payments)
+    except Exception as exc:
+        logger.error("Ошибка первичного восстановления очереди платежей Telegram: %s", exc)
+    asyncio.create_task(telegram_payment_inbox_worker(bot))
 
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
