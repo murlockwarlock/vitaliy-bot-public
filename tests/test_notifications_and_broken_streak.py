@@ -424,6 +424,234 @@ class NotificationsAndBrokenStreakTests(IsolatedAsyncioTestCase):
             self.assertIsNone((await session.get(User, 501010)).subscription_end)
             self.assertIsNone((await session.get(User, 501011)).subscription_end)
 
+    async def test_inflight_race_server_error_preserves_subscription_end_and_recovers(self):
+        """While worker 1 holds an in-flight 'sending' claim, worker 2 must not double-send or wipe subscription_end."""
+        end_dt = datetime(2026, 11, 23, 19, 54)
+        exp_time = end_dt + timedelta(minutes=10)
+        end_marker = end_dt.strftime("%Y%m%d%H%M")
+        uid = 501020
+
+        async with async_session_maker() as session:
+            plan = SubscriptionPlan(
+                id=79,
+                name="Стандарт",
+                price=1000.0,
+                duration_value=30,
+                duration_unit="days",
+                allow_auto_renewal=False,
+                is_active=True,
+            )
+            session.add(plan)
+            session.add(User(id=uid, first_name="RaceFail", subscription_end=end_dt))
+            session.add(
+                UserSubscription(
+                    user_id=uid,
+                    plan_id=79,
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Telegram",
+                    discount_percent=0,
+                )
+            )
+            s_cfg = await session.get(SubscriptionConfig, 1)
+            s_cfg.notifications_enabled = False
+            await session.commit()
+
+        in_flight_started = asyncio.Event()
+        allow_worker1_fail = asyncio.Event()
+        bot_worker1 = AsyncMock()
+        bot_worker2 = AsyncMock()
+
+        async def slow_failing_send(chat_id, text_val, **kwargs):
+            in_flight_started.set()
+            await allow_worker1_fail.wait()
+            raise TelegramServerError(
+                method=SendMessage(chat_id=chat_id, text=text_val),
+                message="Telegram 502 Bad Gateway",
+            )
+
+        bot_worker1.send_message.side_effect = slow_failing_send
+
+        # 1. Start worker 1 (scheduler) and pause it mid-send while holding 'sending' claim
+        worker1_task = asyncio.create_task(
+            subscription_scheduler.check_subscriptions(bot_worker1, now=exp_time)
+        )
+        await in_flight_started.wait()
+
+        # Verify DB row is explicitly in 'sending' state (not 'sent')
+        async with async_session_maker() as session:
+            inflight_row = await session.scalar(
+                select(SubscriptionNotificationLog).where(
+                    SubscriptionNotificationLog.recipient_id == uid,
+                    SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                )
+            )
+            self.assertIsNotNone(inflight_row)
+            self.assertEqual(inflight_row.status, "sending")
+            self.assertTrue(bool(inflight_row.claim_token))
+
+        # 2. Worker 2 (payment_monitor) runs while worker 1 is still sending
+        await background_worker.process_payment_monitor(bot_worker2, now=exp_time + timedelta(minutes=1))
+        bot_worker2.send_message.assert_not_awaited()
+        async with async_session_maker() as session:
+            # Must NOT wipe subscription_end before confirmed delivery
+            self.assertEqual((await session.get(User, uid)).subscription_end, end_dt)
+
+        # 3. Worker 1 fails with TelegramServerError and releases its 'sending' claim
+        allow_worker1_fail.set()
+        await worker1_task
+        async with async_session_maker() as session:
+            released_row = await session.scalar(
+                select(SubscriptionNotificationLog).where(
+                    SubscriptionNotificationLog.recipient_id == uid,
+                    SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                )
+            )
+            self.assertIsNone(released_row)
+            self.assertEqual((await session.get(User, uid)).subscription_end, end_dt)
+
+        # 4. Retry succeeds: delivered once, marked 'sent', subscription_end cleared, and deduplicated afterwards
+        bot_retry = AsyncMock()
+        await background_worker.process_payment_monitor(bot_retry, now=exp_time + timedelta(minutes=2))
+        self.assertEqual(bot_retry.send_message.await_count, 1)
+        async with async_session_maker() as session:
+            confirmed_row = await session.scalar(
+                select(SubscriptionNotificationLog).where(
+                    SubscriptionNotificationLog.recipient_id == uid,
+                    SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                )
+            )
+            self.assertIsNotNone(confirmed_row)
+            self.assertEqual(confirmed_row.status, "sent")
+            self.assertIsNone((await session.get(User, uid)).subscription_end)
+
+        await subscription_scheduler.check_subscriptions(bot_retry, now=exp_time + timedelta(minutes=15))
+        await background_worker.process_payment_monitor(bot_retry, now=exp_time + timedelta(minutes=20))
+        self.assertEqual(bot_retry.send_message.await_count, 1)
+
+    async def test_stale_sending_claim_crash_recovery_and_dedup(self):
+        """An orphaned 'sending' claim left by a crashed process is recovered after lease expiry and sent strictly once."""
+        end_dt = datetime(2026, 11, 23, 19, 54)
+        crash_time = end_dt + timedelta(minutes=5)
+        end_marker = end_dt.strftime("%Y%m%d%H%M")
+        uid = 501021
+
+        async with async_session_maker() as session:
+            session.add(User(id=uid, first_name="CrashRecovery", subscription_end=end_dt))
+            session.add(
+                UserSubscription(
+                    user_id=uid,
+                    plan_id=None,
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Trial Welcome",
+                    discount_percent=0,
+                )
+            )
+            session.add(
+                SubscriptionNotificationLog(
+                    recipient_id=uid,
+                    notification_key=f"sub_expired:{end_marker}",
+                    status="sending",
+                    claim_token="crashed-worker-token",
+                    sent_at=crash_time,
+                )
+            )
+            await session.commit()
+
+        bot = AsyncMock()
+        # Before stale lease expires (+2m < 5m): must NOT send and must NOT clear subscription_end
+        await background_worker.process_payment_monitor(bot, now=crash_time + timedelta(minutes=2))
+        bot.send_message.assert_not_awaited()
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(User, uid)).subscription_end, end_dt)
+
+        # After stale lease expires (+6m >= 5m): two concurrent workers recover atomically -> strictly 1 delivery
+        recovery_time = crash_time + timedelta(minutes=6)
+        await asyncio.gather(
+            subscription_scheduler.check_subscriptions(bot, now=recovery_time),
+            background_worker.process_payment_monitor(bot, now=recovery_time),
+        )
+        self.assertEqual(bot.send_message.await_count, 1)
+
+        # Follow-up monitor pass clears subscription_end if scheduler won the race, without any duplicate send
+        await background_worker.process_payment_monitor(bot, now=recovery_time + timedelta(minutes=1))
+        await subscription_scheduler.check_subscriptions(bot, now=recovery_time + timedelta(minutes=15))
+        self.assertEqual(bot.send_message.await_count, 1)
+
+        async with async_session_maker() as session:
+            row = await session.scalar(
+                select(SubscriptionNotificationLog).where(
+                    SubscriptionNotificationLog.recipient_id == uid,
+                    SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                )
+            )
+            self.assertEqual(row.status, "sent")
+            self.assertNotEqual(row.claim_token, "crashed-worker-token")
+            self.assertIsNone((await session.get(User, uid)).subscription_end)
+
+    async def test_trial_with_discount_does_not_end_two_hours_early(self):
+        """Trial with discount keeps its discount until actual end_date; finishes only at/after end_date."""
+        end_dt = datetime(2026, 11, 23, 19, 54)
+        end_marker = end_dt.strftime("%Y%m%d%H%M")
+        uid = 501022
+
+        async with async_session_maker() as session:
+            session.add(User(id=uid, first_name="TrialDiscount"))
+            session.add(
+                UserSubscription(
+                    user_id=uid,
+                    plan_id=None,
+                    start_date=datetime(2026, 11, 16, 19, 54),
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Trial Promo",
+                    discount_percent=25,
+                )
+            )
+            await session.commit()
+
+        bot = AsyncMock()
+        # 1. Exactly 2 hours before end_date: 2h discount reminder is sent once; trial is NOT finished & discount stays 25%
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt - timedelta(hours=2))
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt - timedelta(hours=1, minutes=45))
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt - timedelta(hours=1))
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt - timedelta(minutes=5))
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        warn_text = bot.send_message.await_args.args[1]
+        self.assertIn("25%", warn_text)
+        self.assertNotIn("Пробный период завершен", warn_text)
+        async with async_session_maker() as session:
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == uid))
+            self.assertEqual(sub.discount_percent, 25)
+
+        # 2. At exact end_date: discount is cleared to 0 and trial-finished message is sent once
+        bot.send_message.reset_mock()
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt)
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Пробный период завершен", bot.send_message.await_args.args[1])
+        async with async_session_maker() as session:
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == uid))
+            self.assertEqual(sub.discount_percent, 0)
+            row = await session.scalar(
+                select(SubscriptionNotificationLog).where(
+                    SubscriptionNotificationLog.recipient_id == uid,
+                    SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                )
+            )
+            self.assertIsNotNone(row)
+            self.assertEqual(row.status, "sent")
+
+        # 3. After end_date: discount remains 0 and no duplicate trial-finished notification is sent
+        bot.send_message.reset_mock()
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt + timedelta(minutes=15))
+        await subscription_scheduler.check_subscriptions(bot, now=end_dt + timedelta(minutes=30))
+        bot.send_message.assert_not_awaited()
+        async with async_session_maker() as session:
+            sub = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == uid))
+            self.assertEqual(sub.discount_percent, 0)
+
     async def test_all_seven_templates_edited_via_real_admin_buttons_and_delivered(self):
         """All 7 notification templates are edited via real admin buttons, saved in DB, and rendered at runtime."""
         owner_id = OWNER_IDS[0]

@@ -465,6 +465,8 @@ class SubscriptionNotificationLog(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     recipient_id = Column(BigInteger, nullable=False, index=True)
     notification_key = Column(String(255), nullable=False, index=True)
+    status = Column(String(16), default='sent', nullable=False)  # sending, sent, blocked
+    claim_token = Column(String(64), nullable=True)
     sent_at = Column(DateTime, default=msk_now, nullable=False, index=True)
 
 
@@ -1381,6 +1383,12 @@ async def _ensure_postgresql_compat_schema(conn):
     ))
     await conn.execute(text(
         'ALTER TABLE "habit_config" ADD COLUMN IF NOT EXISTS "broken_streak_message" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "subscription_notification_logs" ADD COLUMN IF NOT EXISTS "status" VARCHAR(16) NOT NULL DEFAULT \'sent\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "subscription_notification_logs" ADD COLUMN IF NOT EXISTS "claim_token" VARCHAR(64) NULL'
     ))
     await conn.execute(text(
         'UPDATE "funnel_config" '

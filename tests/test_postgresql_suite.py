@@ -91,6 +91,8 @@ class PostgreSQLConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(text("ALTER TABLE bot_config ADD COLUMN IF NOT EXISTS content_em_dash_normalized BOOLEAN NOT NULL DEFAULT FALSE;"))
                 await conn.execute(text("ALTER TABLE funnel_meditations ADD COLUMN IF NOT EXISTS audio_title_synced_for VARCHAR;"))
                 await conn.execute(text("ALTER TABLE habit_config ADD COLUMN IF NOT EXISTS broken_streak_message TEXT;"))
+                await conn.execute(text("ALTER TABLE subscription_notification_logs ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'sent';"))
+                await conn.execute(text("ALTER TABLE subscription_notification_logs ADD COLUMN IF NOT EXISTS claim_token VARCHAR(64);"))
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_followup_run ON followup_runs (campaign_id, user_id, dialogue_id) WHERE status = 'active';"))
             self.session_maker = async_sessionmaker(
                 bind=self.engine, class_=AsyncSession, expire_on_commit=False
@@ -1989,6 +1991,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ).scalars().all()
                 self.assertEqual(len(logs), 1)
+                self.assertEqual(logs[0].status, "sent")
         finally:
             if restart_engine is not None:
                 await restart_engine.dispose()
@@ -2076,6 +2079,13 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 self.assertEqual(constraint_check.scalar(), "uq_sub_notif_recipient_key")
 
+                notif_cols = await conn.execute(text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'subscription_notification_logs' "
+                    "  AND column_name IN ('status', 'claim_token')"
+                ))
+                self.assertEqual({row[0] for row in notif_cols.fetchall()}, {"status", "claim_token"})
+
             async with self.session_maker() as session:
                 await run_data_migrations(session)
 
@@ -2121,4 +2131,175 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     c_disc = await session.get(Content, "notif_trial_discount")
                     if c_disc:
                         c_disc.text_content = orig_trial_discount
+                await session.commit()
+
+    async def test_inflight_race_and_stale_claim_recovery_postgres(self):
+        """PostgreSQL 18 MVCC: in-flight 'sending' prevents premature subscription_end clear; stale claim recovers once."""
+        from aiogram.exceptions import TelegramServerError
+        from aiogram.methods import SendMessage
+        import background_worker
+        import database as db_mod
+        import subscription_scheduler
+        from database import (
+            PaymentConfig,
+            SubscriptionConfig,
+            SubscriptionNotificationLog,
+            UserSubscription,
+        )
+
+        uid_race = self._unique_id(4500000)
+        uid_stale = self._unique_id(4600000)
+        end_dt = datetime(2026, 11, 23, 19, 54)
+        exp_time = end_dt + timedelta(minutes=10)
+        end_marker = end_dt.strftime("%Y%m%d%H%M")
+        orig_pay_mode = None
+        orig_sub_notifs = None
+
+        async with self.session_maker() as session:
+            p_cfg = await session.get(PaymentConfig, 1)
+            if p_cfg:
+                orig_pay_mode = p_cfg.mode
+                p_cfg.mode = "subscription"
+            else:
+                session.add(PaymentConfig(id=1, mode="subscription"))
+
+            s_cfg = await session.get(SubscriptionConfig, 1)
+            if s_cfg:
+                orig_sub_notifs = s_cfg.notifications_enabled
+                s_cfg.notifications_enabled = False
+            else:
+                session.add(SubscriptionConfig(id=1, notifications_enabled=False, subscriptions_enabled=True))
+
+            session.add_all([
+                User(id=uid_race, first_name="PgRaceFail", username=f"pg_rf_{uid_race}", subscription_end=end_dt),
+                User(id=uid_stale, first_name="PgStale", username=f"pg_st_{uid_stale}", subscription_end=end_dt),
+            ])
+            session.add_all([
+                UserSubscription(
+                    user_id=uid_race,
+                    plan_id=None,
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Trial Welcome",
+                    discount_percent=0,
+                ),
+                UserSubscription(
+                    user_id=uid_stale,
+                    plan_id=None,
+                    end_date=end_dt,
+                    auto_renewal=False,
+                    payment_provider="Trial Welcome",
+                    discount_percent=0,
+                ),
+            ])
+            session.add(
+                SubscriptionNotificationLog(
+                    recipient_id=uid_stale,
+                    notification_key=f"sub_expired:{end_marker}",
+                    status="sending",
+                    claim_token="pg-crashed-worker",
+                    sent_at=exp_time - timedelta(minutes=6),
+                )
+            )
+            await session.commit()
+
+        try:
+            in_flight_started = asyncio.Event()
+            allow_worker1_fail = asyncio.Event()
+            bot_w1 = AsyncMock()
+            bot_w2 = AsyncMock()
+
+            async def failing_send(chat_id, text_val, **kwargs):
+                if chat_id == uid_race:
+                    in_flight_started.set()
+                    await allow_worker1_fail.wait()
+                    raise TelegramServerError(
+                        method=SendMessage(chat_id=chat_id, text=text_val),
+                        message="Telegram 503",
+                    )
+
+            bot_w1.send_message.side_effect = failing_send
+
+            with patch.object(subscription_scheduler, "async_session_maker", self.session_maker), \
+                 patch.object(background_worker, "async_session_maker", self.session_maker), \
+                 patch.object(db_mod, "async_session_maker", self.session_maker), \
+                 patch.object(subscription_scheduler, "get_all_admin_ids", new=AsyncMock(return_value=set())):
+                # 1. Worker 1 holds 'sending' for uid_race while worker 2 checks it
+                w1_task = asyncio.create_task(
+                    subscription_scheduler.check_subscriptions(bot_w1, now=exp_time)
+                )
+                await in_flight_started.wait()
+
+                await background_worker.process_payment_monitor(bot_w2, now=exp_time)
+                w2_race_sends = [c for c in bot_w2.send_message.await_args_list if c.args and c.args[0] == uid_race]
+                self.assertEqual(len(w2_race_sends), 0)
+                async with self.session_maker() as session:
+                    self.assertEqual((await session.get(User, uid_race)).subscription_end, end_dt)
+
+                # Release worker 1 to fail with TelegramServerError -> slot released, subscription_end preserved
+                allow_worker1_fail.set()
+                await w1_task
+
+                async with self.session_maker() as session:
+                    self.assertEqual((await session.get(User, uid_race)).subscription_end, end_dt)
+                    # Meanwhile uid_stale's stale 'sending' claim (>5m) was recovered once (by w1 or w2) and finalized 'sent'
+                    stale_row = await session.scalar(
+                        select(SubscriptionNotificationLog).where(
+                            SubscriptionNotificationLog.recipient_id == uid_stale,
+                            SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                        )
+                    )
+                    self.assertIsNotNone(stale_row)
+                    self.assertEqual(stale_row.status, "sent")
+                    self.assertNotEqual(stale_row.claim_token, "pg-crashed-worker")
+
+                stale_total_sends = [
+                    c
+                    for b in (bot_w1, bot_w2)
+                    for c in b.send_message.await_args_list
+                    if c.args and c.args[0] == uid_stale
+                ]
+                self.assertEqual(len(stale_total_sends), 1)
+
+                # 2. Retry delivers uid_race strictly once, transitions to 'sent', and clears subscription_end
+                bot_retry = AsyncMock()
+                await asyncio.gather(
+                    subscription_scheduler.check_subscriptions(bot_retry, now=exp_time + timedelta(minutes=2)),
+                    background_worker.process_payment_monitor(bot_retry, now=exp_time + timedelta(minutes=2)),
+                )
+                await background_worker.process_payment_monitor(bot_retry, now=exp_time + timedelta(minutes=3))
+                retry_race_sends = [c for c in bot_retry.send_message.await_args_list if c.args and c.args[0] == uid_race]
+                retry_stale_sends = [c for c in bot_retry.send_message.await_args_list if c.args and c.args[0] == uid_stale]
+                self.assertEqual(len(retry_race_sends), 1)
+                self.assertEqual(len(retry_stale_sends), 0)
+
+                async with self.session_maker() as session:
+                    self.assertIsNone((await session.get(User, uid_race)).subscription_end)
+                    self.assertIsNone((await session.get(User, uid_stale)).subscription_end)
+                    race_row = await session.scalar(
+                        select(SubscriptionNotificationLog).where(
+                            SubscriptionNotificationLog.recipient_id == uid_race,
+                            SubscriptionNotificationLog.notification_key == f"sub_expired:{end_marker}",
+                        )
+                    )
+                    self.assertEqual(race_row.status, "sent")
+        finally:
+            async with self.session_maker() as session:
+                await session.execute(
+                    delete(SubscriptionNotificationLog).where(
+                        SubscriptionNotificationLog.recipient_id.in_((uid_race, uid_stale))
+                    )
+                )
+                await session.execute(
+                    delete(UserSubscription).where(UserSubscription.user_id.in_((uid_race, uid_stale)))
+                )
+                await session.execute(delete(User).where(User.id.in_((uid_race, uid_stale))))
+                if orig_pay_mode is not None:
+                    p_cfg = await session.get(PaymentConfig, 1)
+                    if p_cfg:
+                        p_cfg.mode = orig_pay_mode
+                if orig_sub_notifs is not None:
+                    s_cfg = await session.get(SubscriptionConfig, 1)
+                    if s_cfg:
+                        s_cfg.notifications_enabled = orig_sub_notifs
                 await session.commit()

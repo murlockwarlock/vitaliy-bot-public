@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 import database
@@ -15,6 +16,7 @@ from database import Content, SubscriptionNotificationLog, User
 from time_utils import msk_now
 
 MSK = timezone(timedelta(hours=3))
+STALE_SENDING_LEASE = timedelta(minutes=5)
 log = logging.getLogger("subscriptions")
 
 
@@ -93,15 +95,21 @@ async def was_notification_sent(
     window: timedelta | None = None,
     *,
     session_maker=None,
+    include_blocked: bool = False,
 ) -> bool:
-    """Check whether a notification with (recipient_id, key) was already sent (within window, if given)."""
+    """Return True only when delivery is confirmed ('sent', or 'blocked' if requested).
+
+    In-flight 'sending' claims are intentionally never treated as confirmed delivery.
+    """
     maker = session_maker or database.async_session_maker
     now_msk = normalize_msk_naive(now)
+    allowed_statuses = ("sent", "blocked") if include_blocked else ("sent",)
     async with maker() as session:
         existing = await session.scalar(
             select(SubscriptionNotificationLog).where(
                 SubscriptionNotificationLog.recipient_id == recipient_id,
                 SubscriptionNotificationLog.notification_key == key,
+                SubscriptionNotificationLog.status.in_(allowed_statuses),
             )
         )
         if not existing:
@@ -112,10 +120,41 @@ async def was_notification_sent(
         return (now_msk - sent_at) <= window
 
 
+async def _finalize_notification_slot(
+    recipient_id: int,
+    key: str,
+    claim_token: str,
+    *,
+    status: str,
+    finished_at: datetime,
+    session_maker=None,
+) -> None:
+    maker = session_maker or database.async_session_maker
+    try:
+        async with maker() as session:
+            await session.execute(
+                update(SubscriptionNotificationLog)
+                .where(
+                    SubscriptionNotificationLog.recipient_id == recipient_id,
+                    SubscriptionNotificationLog.notification_key == key,
+                    SubscriptionNotificationLog.claim_token == claim_token,
+                )
+                .values(status=status, sent_at=finished_at)
+            )
+            await session.commit()
+    except Exception:
+        log.exception(
+            "Failed to finalize notification slot recipient_id=%s key=%s status=%s",
+            recipient_id,
+            key,
+            status,
+        )
+
+
 async def _release_notification_slot(
     recipient_id: int,
     key: str,
-    claimed_at: datetime,
+    claim_token: str,
     *,
     session_maker=None,
 ) -> None:
@@ -126,7 +165,8 @@ async def _release_notification_slot(
                 delete(SubscriptionNotificationLog).where(
                     SubscriptionNotificationLog.recipient_id == recipient_id,
                     SubscriptionNotificationLog.notification_key == key,
-                    SubscriptionNotificationLog.sent_at == claimed_at,
+                    SubscriptionNotificationLog.claim_token == claim_token,
+                    SubscriptionNotificationLog.status == "sending",
                 )
             )
             await session.commit()
@@ -155,14 +195,20 @@ async def send_deduplicated_notification(
     *,
     reply_markup=None,
     window: timedelta | None = None,
+    stale_claim_after: timedelta = STALE_SENDING_LEASE,
     source: str = "subscription_scheduler",
     check_allowed: bool = True,
     session_maker=None,
     logger_obj=None,
 ) -> bool:
-    """Atomically claim (recipient_id, key) in DB and send the notification at most once."""
+    """Atomically claim (recipient_id, key) as 'sending', deliver, then confirm as 'sent'.
+
+    Stale 'sending' claims left behind by a crashed process are atomically reclaimed
+    after ``stale_claim_after`` without allowing duplicate concurrent recovery.
+    """
     maker = session_maker or database.async_session_maker
     now_msk = normalize_msk_naive(now)
+    claim_token = uuid.uuid4().hex
 
     async with maker() as session:
         if check_allowed and not await automatic_send_allowed(session, recipient_id, source):
@@ -175,30 +221,63 @@ async def send_deduplicated_notification(
             )
         )
         if existing is not None:
-            if window is None:
-                return False
-            if (now_msk - normalize_msk_naive(existing.sent_at)) <= window:
-                return False
-            await session.execute(
-                delete(SubscriptionNotificationLog).where(
-                    SubscriptionNotificationLog.recipient_id == recipient_id,
-                    SubscriptionNotificationLog.notification_key == key,
-                    SubscriptionNotificationLog.sent_at < (now_msk - window),
+            existing_ts = normalize_msk_naive(existing.sent_at)
+            if existing.status == "sending":
+                stale_cutoff = now_msk - stale_claim_after
+                if existing_ts > stale_cutoff:
+                    # Another worker is actively sending right now.
+                    return False
+                reclaimed = await session.execute(
+                    update(SubscriptionNotificationLog)
+                    .where(
+                        SubscriptionNotificationLog.id == existing.id,
+                        SubscriptionNotificationLog.status == "sending",
+                        SubscriptionNotificationLog.sent_at <= stale_cutoff,
+                    )
+                    .values(
+                        status="sending",
+                        claim_token=claim_token,
+                        sent_at=now_msk,
+                    )
+                )
+                await session.commit()
+                if not reclaimed.rowcount:
+                    return False
+            else:
+                # Terminal 'sent' / 'blocked' record.
+                if window is None or (now_msk - existing_ts) <= window:
+                    return False
+                renewed = await session.execute(
+                    update(SubscriptionNotificationLog)
+                    .where(
+                        SubscriptionNotificationLog.id == existing.id,
+                        SubscriptionNotificationLog.status.in_(("sent", "blocked")),
+                        SubscriptionNotificationLog.sent_at < (now_msk - window),
+                    )
+                    .values(
+                        status="sending",
+                        claim_token=claim_token,
+                        sent_at=now_msk,
+                    )
+                )
+                await session.commit()
+                if not renewed.rowcount:
+                    return False
+        else:
+            session.add(
+                SubscriptionNotificationLog(
+                    recipient_id=recipient_id,
+                    notification_key=key,
+                    status="sending",
+                    claim_token=claim_token,
+                    sent_at=now_msk,
                 )
             )
-
-        session.add(
-            SubscriptionNotificationLog(
-                recipient_id=recipient_id,
-                notification_key=key,
-                sent_at=now_msk,
-            )
-        )
-        try:
-            await session.commit()
-        except IntegrityError:
-            await session.rollback()
-            return False
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
 
     try:
         await send_html_with_fallback(bot, recipient_id, text, reply_markup=reply_markup)
@@ -208,30 +287,54 @@ async def send_deduplicated_notification(
             if check_allowed:
                 async with maker() as session:
                     if not await automatic_send_allowed(session, recipient_id, source):
-                        await _release_notification_slot(recipient_id, key, now_msk, session_maker=maker)
+                        await _release_notification_slot(recipient_id, key, claim_token, session_maker=maker)
                         return False
             try:
                 await send_html_with_fallback(bot, recipient_id, text, reply_markup=reply_markup)
             except TelegramForbiddenError:
                 if check_allowed:
                     await _mark_user_blocked(recipient_id, session_maker=maker)
+                await _finalize_notification_slot(
+                    recipient_id,
+                    key,
+                    claim_token,
+                    status="blocked",
+                    finished_at=now_msk,
+                    session_maker=maker,
+                )
                 return False
             except Exception:
-                await _release_notification_slot(recipient_id, key, now_msk, session_maker=maker)
+                await _release_notification_slot(recipient_id, key, claim_token, session_maker=maker)
                 return False
         else:
-            await _release_notification_slot(recipient_id, key, now_msk, session_maker=maker)
+            await _release_notification_slot(recipient_id, key, claim_token, session_maker=maker)
             return False
     except TelegramForbiddenError:
-        # Keep the dedup claim so we don't keep retrying a blocked user every 15 minutes.
+        # Finalize as 'blocked' so we don't keep retrying a blocked user every 15 minutes.
         if check_allowed:
             await _mark_user_blocked(recipient_id, session_maker=maker)
+        await _finalize_notification_slot(
+            recipient_id,
+            key,
+            claim_token,
+            status="blocked",
+            finished_at=now_msk,
+            session_maker=maker,
+        )
         return False
     except Exception:
-        # Transient delivery failure: release claim so the next scheduler run can retry.
-        await _release_notification_slot(recipient_id, key, now_msk, session_maker=maker)
+        # Transient delivery failure: release our 'sending' claim so the next run can retry.
+        await _release_notification_slot(recipient_id, key, claim_token, session_maker=maker)
         return False
 
+    await _finalize_notification_slot(
+        recipient_id,
+        key,
+        claim_token,
+        status="sent",
+        finished_at=now_msk,
+        session_maker=maker,
+    )
     if logger_obj is not None:
         logger_obj.info(f"NOTIFY_SENT | recipient_id={recipient_id} | key={key}")
     return True

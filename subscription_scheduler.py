@@ -104,7 +104,6 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
     """Основная функция проверки подписок."""
     log.info("Running subscription check...")
     now = normalize_msk_naive(now)
-    two_hours_later = now + timedelta(hours=2)
     lookback_cutoff = now - timedelta(days=30)
     notification_threshold = now - timedelta(hours=1, minutes=15)
 
@@ -241,18 +240,12 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                     except Exception:
                         pass
 
-                if sub_end <= two_hours_later:
+                if sub_end <= now:
                     if is_trial_promo:
-                        should_notify_trial_finished = False
                         if sub.discount_percent > 0:
                             sub.discount_percent = 0
                             await session.commit()
-                            if sub_end > notification_threshold:
-                                should_notify_trial_finished = True
-                        elif sub_end <= now and sub_end > notification_threshold:
-                            should_notify_trial_finished = True
-
-                        if should_notify_trial_finished:
+                        if sub_end > notification_threshold:
                             try:
                                 finished_text = await get_notification_text(
                                     session,
@@ -274,7 +267,7 @@ async def check_subscriptions(bot: Bot, now: datetime | None = None):
                         continue
 
                     if not sub.auto_renewal:
-                        if sub_end <= now and sub_end > notification_threshold:
+                        if sub_end > notification_threshold:
                             plan_name_exp = sub.plan.name if sub.plan else (sub.payment_provider or "Trial")
                             expired_text = await get_notification_text(
                                 session,
