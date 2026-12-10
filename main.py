@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from aiogram import Bot, Dispatcher
+from aiogram import Bot
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.fsm.storage.memory import MemoryStorage
 from sqlalchemy import select
@@ -9,7 +9,7 @@ from config import BOT_TOKEN, OWNER_IDS
 from funnel import router as funnel_router, process_funnel_followups
 from landing_webhook import run_landing_webhook_server
 from logging_config import setup_logging, get_logger
-from handlers import router, UserActivityMiddleware
+from handlers import payment_events_router, router, UserActivityMiddleware
 from journal_handlers import router as journal_router
 from journal_admin_handlers import router as journal_admin_router
 from test_system_handlers import router as test_system_router
@@ -17,6 +17,12 @@ from topic_admin_handlers import router as topic_admin_router
 from test_set_admin_handlers import router as test_set_admin_router
 from database import init_db, async_session_maker, User
 from background_worker import process_queue, process_mailings, habits_worker, payment_monitor_worker, main_bot_reminder_worker, journal_reminder_worker
+from payment_integrity import (
+    create_payment_durable_dispatcher,
+    recover_pending_telegram_payments,
+    recover_stale_reconciliation_claims,
+    telegram_payment_inbox_worker,
+)
 from subscription_scheduler import subscription_scheduler_worker
 from telegram_client import create_telegram_bot
 
@@ -73,10 +79,13 @@ async def main():
     from followup_admin import router as followup_admin_router
     from ai_logs_admin import router as ai_logs_admin_router
     from automation_admin import router as automation_admin_router
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = create_payment_durable_dispatcher(storage=MemoryStorage())
     activity_middleware = UserActivityMiddleware()
     dp.message.outer_middleware(activity_middleware)
     dp.callback_query.outer_middleware(activity_middleware)
+    # Payment events (pre_checkout_query & successful_payment) MUST be included FIRST
+    # so no FSM state handler in any router can ever swallow a real paid update!
+    dp.include_router(payment_events_router)
     dp.include_router(funnel_router)
     dp.include_router(test_system_router)
     dp.include_router(topic_admin_router)
@@ -90,19 +99,49 @@ async def main():
 
     await set_commands(bot)
 
-    asyncio.create_task(process_queue(bot))
-    asyncio.create_task(process_mailings(bot))
-    asyncio.create_task(habits_worker(bot))
-    asyncio.create_task(payment_monitor_worker(bot))
-    asyncio.create_task(process_funnel_followups(bot))
-    asyncio.create_task(main_bot_reminder_worker(bot))
-    asyncio.create_task(subscription_scheduler_worker(bot))
-    asyncio.create_task(run_landing_webhook_server(bot))
-    from followups import followup_worker
-    asyncio.create_task(followup_worker(bot))
-    asyncio.create_task(journal_reminder_worker(bot))
+    def _spawn_monitored_task(coro, name: str) -> asyncio.Task:
+        task = asyncio.create_task(coro, name=name)
 
-    await bot.delete_webhook(drop_pending_updates=True)
+        def _on_done(finished: asyncio.Task) -> None:
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                logger.critical("Фоновая задача %s неожиданно завершилась с ошибкой: %s", name, exc, exc_info=exc)
+
+        task.add_done_callback(_on_done)
+        return task
+
+    _spawn_monitored_task(process_queue(bot), "process_queue")
+    _spawn_monitored_task(process_mailings(bot), "process_mailings")
+    _spawn_monitored_task(habits_worker(bot), "habits_worker")
+    _spawn_monitored_task(payment_monitor_worker(bot), "payment_monitor_worker")
+    _spawn_monitored_task(process_funnel_followups(bot), "process_funnel_followups")
+    _spawn_monitored_task(main_bot_reminder_worker(bot), "main_bot_reminder_worker")
+    _spawn_monitored_task(subscription_scheduler_worker(bot), "subscription_scheduler_worker")
+    _spawn_monitored_task(run_landing_webhook_server(bot), "webhook_http_server")
+    from followups import followup_worker
+    _spawn_monitored_task(followup_worker(bot), "followup_worker")
+    _spawn_monitored_task(journal_reminder_worker(bot), "journal_reminder_worker")
+
+    try:
+        async with async_session_maker() as session:
+            healed_claims = await recover_stale_reconciliation_claims(session, stale_seconds=0)
+            if healed_claims:
+                await session.commit()
+                logger.info("Восстановлено незавершённых операций сверки после перезапуска: %s", healed_claims)
+    except Exception as exc:
+        logger.error("Ошибка восстановления зависших операций сверки: %s", exc)
+
+    try:
+        recovered_tg_payments = await recover_pending_telegram_payments(bot, stale_seconds=0)
+        if recovered_tg_payments:
+            logger.info("Восстановлено незавершённых платежей Telegram после перезапуска: %s", recovered_tg_payments)
+    except Exception as exc:
+        logger.error("Ошибка первичного восстановления очереди платежей Telegram: %s", exc)
+    _spawn_monitored_task(telegram_payment_inbox_worker(bot), "telegram_payment_inbox_worker")
+
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
 
 

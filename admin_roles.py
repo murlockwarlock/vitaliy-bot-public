@@ -299,6 +299,9 @@ def permission_for_callback(callback_data: str | None) -> AdminPermission | None
         "admin_subscriptions",
         "admin_subs_",
         "admin_plog_",
+        "admin_preconcile",
+        "confirm_admin_preconcile",
+        "confirmed_admin_preconcile",
         "admin_manage_plans",
         "admin_add_plan",
         "admin_edit_plan",
@@ -488,7 +491,16 @@ def permission_for_state(state_name: str | None) -> AdminPermission | None:
         return AdminPermission.ADMIN_MANAGEMENT
     if state_value == "search_client":
         return AdminPermission.CLIENTS
-    if state_value.startswith(("plan_", "edit_plan", "edit_promo", "set_promo", "set_single_payment_key", "set_welcome_bonus")):
+    if state_value.startswith((
+        "plan_",
+        "edit_plan",
+        "edit_promo",
+        "set_promo",
+        "set_single_payment_key",
+        "set_welcome_bonus",
+        "edit_ref_",
+        "set_referral_points",
+    )):
         return AdminPermission.PAYMENTS
     if state_value.startswith((
         "edit_content",

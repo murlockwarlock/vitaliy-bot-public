@@ -7,6 +7,10 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import (
+    Float,
+    Numeric,
+    case,
+    cast,
     delete,
     func,
     select,
@@ -15,6 +19,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from payment_integrity import TOKEN_EPSILON, round_tokens
 
 from config import DATABASE_URL
 from database import (
@@ -413,7 +419,7 @@ async def initiate_journal_ai_operation(
     owner_token = str(uuid.uuid4())
     lease_until = now + timedelta(seconds=120)
 
-    cost = float(payment_cfg.cost_per_message) if (is_billable and payment_cfg and payment_cfg.cost_per_message is not None) else 0.0
+    cost = round_tokens(float(payment_cfg.cost_per_message)) if (is_billable and payment_cfg and payment_cfg.cost_per_message is not None) else 0.0
 
     try:
         async with session.begin_nested():
@@ -442,11 +448,15 @@ async def initiate_journal_ai_operation(
         await session.commit()
         return op, True
 
-    # Winner performs atomic token CAS debit
+    # Winner performs atomic token CAS debit with float-drift protection
+    remaining_expr = case(
+        (User.balance - cost > TOKEN_EPSILON, cast(func.round(cast(User.balance - cost, Numeric(18, 4)), 4), Float)),
+        else_=0.0,
+    )
     debit_stmt = (
         update(User)
-        .where(User.id == user_id, User.balance >= cost)
-        .values(balance=User.balance - cost)
+        .where(User.id == user_id, User.balance + TOKEN_EPSILON >= cost)
+        .values(balance=remaining_expr)
         .returning(User.balance)
     )
     new_balance = (await session.execute(debit_stmt)).scalar()
@@ -632,7 +642,7 @@ async def finalize_journal_ai_operation_failure(
             await session.execute(
                 update(User)
                 .where(User.id == uid)
-                .values(balance=User.balance + cost)
+                .values(balance=cast(func.round(cast(func.coalesce(User.balance, 0.0) + cost, Numeric(18, 4)), 4), Float))
             )
 
     await session.commit()
@@ -698,7 +708,7 @@ async def recover_stale_journal_ai_operations() -> int:
                     await session.execute(
                         update(User)
                         .where(User.id == uid)
-                        .values(balance=User.balance + token_cost)
+                        .values(balance=cast(func.round(cast(func.coalesce(User.balance, 0.0) + token_cost, Numeric(18, 4)), 4), Float))
                     )
             await session.commit()
 

@@ -1,4 +1,6 @@
 import asyncio
+import hmac
+import html
 import json
 
 from aiohttp import web
@@ -6,9 +8,23 @@ from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
 
 from config import OWNER_IDS
-from database import FunnelLanding, LandingNotificationClaim, BotConfig, async_session_maker, get_all_admin_ids
+from database import (
+    BotConfig,
+    FunnelLanding,
+    LandingNotificationClaim,
+    SubscriptionConfig,
+    User,
+    async_session_maker,
+    get_all_admin_ids,
+)
 from funnel import register_event
 from logging_config import get_logger
+from payment_integrity import (
+    record_reconciliation_event,
+    redact_payment_payload,
+    to_float,
+    to_int,
+)
 from prodamus_webhooks import setup_prodamus_webhooks
 from time_utils import msk_now
 
@@ -36,12 +52,24 @@ def _normalize_status(value: str | None) -> str:
     return "opened"
 
 
+def _resolve_next_landing_status(current_status: str | None, incoming_status: str) -> str:
+    """Protect finalized landing statuses against out-of-order regression."""
+    cur = (current_status or "").strip().lower()
+    if cur == "paid" and incoming_status in {"opened", "form_submitted", "failed", "partial"}:
+        return "paid"
+    if cur == "refunded" and incoming_status in {"opened", "form_submitted", "failed", "partial", "paid"}:
+        return "refunded"
+    if cur == "form_submitted" and incoming_status == "opened":
+        return "form_submitted"
+    return incoming_status
+
+
 async def _handle_payment_update(request: web.Request):
     if not _current_secret:
         return web.json_response({"ok": False, "error": "webhook secret is not configured"}, status=503)
 
-    secret = request.match_info["secret"]
-    if secret != _current_secret:
+    secret = request.match_info.get("secret", "")
+    if not hmac.compare_digest(str(secret), str(_current_secret)):
         return web.json_response({"ok": False, "error": "forbidden"}, status=403)
 
     # GetCourse может слать form-urlencoded или JSON
@@ -49,13 +77,17 @@ async def _handle_payment_update(request: web.Request):
     try:
         if "json" in content_type:
             payload = await request.json()
+            if not isinstance(payload, dict):
+                return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
         else:
             form = await request.post()
             payload = dict(form)
     except Exception:
         return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
 
-    return web.json_response(await handle_incoming_webhook(payload, request.app["bot"]))
+    result = await handle_incoming_webhook(payload, request.app["bot"])
+    status_code = 200 if result.get("ok", True) else 500
+    return web.json_response(result, status=status_code)
 
 
 async def handle_incoming_webhook(payload: dict, bot) -> dict:
@@ -68,22 +100,62 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
     ).strip()
 
     status = _normalize_status(payload.get("status") or payload.get("deal_status") or payload.get("event"))
-    logger.info("Landing webhook received: token=%s status=%s payload=%s", token, status, payload)
+    logger.info(
+        "Landing webhook received: token=%s status=%s payload=%s",
+        token,
+        status,
+        redact_payment_payload(payload),
+    )
 
-    user_id = payload.get("user_id")
+    raw_user_id = payload.get("user_id") or payload.get("bot_uid") or payload.get("tg_user_id")
+    parsed_user_id = to_int(raw_user_id)
+    if parsed_user_id is not None and parsed_user_id <= 0:
+        parsed_user_id = None
+
+    ext_payment_id = str(
+        payload.get("payment_id")
+        or payload.get("deal_id")
+        or payload.get("deal_number")
+        or payload.get("order_id")
+        or payload.get("id")
+        or ""
+    ).strip()
+
+    raw_amount = payload.get("amount") or payload.get("deal_cost")
+    parsed_amount_float = to_float(raw_amount)
+    parsed_amount_int = int(round(parsed_amount_float)) if parsed_amount_float is not None else None
+    currency_str = str(payload.get("currency") or payload.get("deal_currency") or "RUB").strip().upper() or "RUB"
+
+    gc_name = payload.get("name") or payload.get("user_name")
+    if not gc_name:
+        first = payload.get("first_name") or ""
+        last = payload.get("last_name") or ""
+        gc_name = f"{first} {last}".strip() or None
+    customer_email = payload.get("email") or payload.get("user_email")
+    customer_phone = payload.get("phone") or payload.get("user_phone")
 
     landing_id = None
+    unmatched_reason = None
     for _ in range(5):
         async with async_session_maker() as session:
             landing = None
             if token:
                 landing = await session.scalar(select(FunnelLanding).where(FunnelLanding.token == token))
-            elif user_id:
-                landing = await session.scalar(select(FunnelLanding).where(FunnelLanding.user_id == int(user_id)).order_by(FunnelLanding.id.desc()))
+            elif parsed_user_id is not None:
+                landing = await session.scalar(
+                    select(FunnelLanding)
+                    .where(FunnelLanding.user_id == parsed_user_id)
+                    .order_by(FunnelLanding.id.desc())
+                )
 
             if not landing:
-                uid = int(user_id) if user_id else 0
-                landing = FunnelLanding(token=token or f"auto_{msk_now().timestamp()}", user_id=uid)
+                if parsed_user_id is None:
+                    unmatched_reason = "missing_user_id"
+                    break
+                landing = FunnelLanding(
+                    token=token or f"auto_{int(msk_now().timestamp() * 1000)}_{parsed_user_id}",
+                    user_id=parsed_user_id,
+                )
                 session.add(landing)
                 try:
                     await session.commit()
@@ -91,64 +163,145 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                     break
                 except IntegrityError:
                     await session.rollback()
+                    # Check whether failure was a token race or a missing user FK (e.g. PostgreSQL)
+                    if token:
+                        existing = await session.scalar(
+                            select(FunnelLanding).where(FunnelLanding.token == token)
+                        )
+                        if existing:
+                            landing_id = existing.id
+                            break
+                    existing_user = await session.get(User, parsed_user_id)
+                    if not existing_user:
+                        unmatched_reason = "unknown_user_fk"
+                        break
                     continue
             else:
                 landing_id = landing.id
                 break
 
     if not landing_id:
-        return web.Response(status=500, text="Failed to resolve landing")
+        dedup_ident = ext_payment_id or token or f"{status}:{parsed_user_id or 'none'}:{parsed_amount_int or 0}"
+        async with async_session_maker() as session:
+            await record_reconciliation_event(
+                session,
+                provider="landing",
+                issue_type="landing_unmatched_user",
+                event_dedup_key=f"landing:unmatched:{status}:{dedup_ident}",
+                user_id=parsed_user_id,
+                provider_payment_id=ext_payment_id or None,
+                merchant_order_num=token or None,
+                amount=parsed_amount_float,
+                currency=currency_str,
+                details=f"reason={unmatched_reason or 'landing_resolve_failed'} status={status}",
+                payload=payload,
+            )
+            await session.commit()
+
+        admin_ids = await get_all_admin_ids()
+        for aid in admin_ids:
+            try:
+                await bot.send_message(
+                    aid,
+                    "⚠️ <b>Несопоставленное событие с лендинга!</b>\n\n"
+                    f"Статус: <code>{html.escape(status)}</code>\n"
+                    f"Причина: <code>{html.escape(unmatched_reason or 'unmatched')}</code>\n"
+                    f"Сумма: {parsed_amount_int or 0} {html.escape(currency_str)}\n"
+                    f"Telegram ID: <code>{html.escape(str(parsed_user_id or 'не указан'))}</code>\n"
+                    f"Токен: <code>{html.escape(token or '—')}</code>\n"
+                    f"Payment ID: <code>{html.escape(ext_payment_id or '—')}</code>\n"
+                    "Событие сохранено в очереди сверки.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                logger.exception("Failed to notify admin %s about unmatched landing webhook", aid)
+
+        payments_logger.warning(
+            "Landing webhook unmatched: status=%s reason=%s user_id=%s token=%s payment_id=%s",
+            status,
+            unmatched_reason,
+            parsed_user_id,
+            token or "-",
+            ext_payment_id or "-",
+        )
+        return {"ok": True, "status": status, "unmatched": True}
 
     async with async_session_maker() as session:
         landing = await session.get(FunnelLanding, landing_id)
+        if not landing:
+            return {"ok": False, "error": "landing_not_found"}
 
-        landing.status = status
-        landing.external_payment_id = str(
-            payload.get("payment_id") or payload.get("deal_id")
-            or payload.get("deal_number") or payload.get("order_id")
-            or payload.get("id") or ""
-        ) or landing.external_payment_id
-
-        # Имя: GetCourse шлёт user_name или first_name/last_name
-        gc_name = payload.get("name") or payload.get("user_name")
-        if not gc_name:
-            first = payload.get("first_name") or ""
-            last = payload.get("last_name") or ""
-            gc_name = f"{first} {last}".strip() or None
+        prev_status = landing.status
+        effective_status = _resolve_next_landing_status(prev_status, status)
+        landing.status = effective_status
+        landing.external_payment_id = ext_payment_id or landing.external_payment_id
         landing.customer_name = gc_name or landing.customer_name
+        landing.customer_email = customer_email or landing.customer_email
+        landing.customer_phone = customer_phone or landing.customer_phone
 
-        landing.customer_email = payload.get("email") or payload.get("user_email") or landing.customer_email
-        landing.customer_phone = payload.get("phone") or payload.get("user_phone") or landing.customer_phone
-
-        raw_amount = payload.get("amount") or payload.get("deal_cost")
-        if raw_amount not in (None, ""):
-            try:
-                landing.amount = int(float(str(raw_amount)))
-            except (ValueError, TypeError):
-                pass
+        if parsed_amount_int is not None:
+            landing.amount = parsed_amount_int
 
         landing.currency = payload.get("currency") or payload.get("deal_currency") or landing.currency
-        landing.last_payload = json.dumps(payload, ensure_ascii=False)
+        landing.last_payload = json.dumps(redact_payment_payload(payload), ensure_ascii=False)
         analytics_payload = json.dumps(
             {
                 "landing_id": landing.id,
                 "landing_token": landing.token,
-                "status": status,
+                "status": effective_status,
+                "incoming_status": status,
             },
             ensure_ascii=False,
         )
 
-        should_notify_paid = False
-        should_notify_form = False
-
         from funnel import deactivate_funnel
 
+        user = await session.get(User, landing.user_id) if landing.user_id else None
+
         claim_event = None
-        if status == "paid":
+        late_paid_after_refund = False
+        if status == "paid" and prev_status == "refunded":
+            late_paid_after_refund = True
+            await record_reconciliation_event(
+                session,
+                provider="landing",
+                issue_type="late_success_after_refund_review",
+                event_dedup_key=f"landing:late_paid_after_refund:{landing.token}:{ext_payment_id or landing.id}",
+                user_id=landing.user_id or None,
+                provider_payment_id=ext_payment_id or None,
+                merchant_order_num=landing.token,
+                amount=float(landing.amount or 0),
+                currency=landing.currency or "RUB",
+                details="Получено повторное уведомление об оплате с лендинга по уже возвращённой сделке. Статус «возврат» сохранён.",
+                payload=payload,
+            )
+            await register_event(
+                session,
+                landing.user_id,
+                "landing_payment",
+                "landing_late_paid_after_refund",
+                meditation_id=landing.meditation_id,
+                payload=analytics_payload,
+            )
+        elif status == "paid":
             if not landing.paid_at:
                 landing.paid_at = msk_now()
-            if landing.user_id:
+            if landing.user_id and user:
                 await deactivate_funnel(session, landing.user_id, "paid", completed=True)
+            if not user:
+                await record_reconciliation_event(
+                    session,
+                    provider="landing",
+                    issue_type="landing_unmatched_user",
+                    event_dedup_key=f"landing:unmatched_paid:{landing.token}:{ext_payment_id or landing.id}",
+                    user_id=landing.user_id or None,
+                    provider_payment_id=ext_payment_id or None,
+                    merchant_order_num=landing.token,
+                    amount=float(landing.amount or 0),
+                    currency=landing.currency or "RUB",
+                    details="Оплата с лендинга получена для пользователя, отсутствующего в таблице users.",
+                    payload=payload,
+                )
             if not landing.paid_notified:
                 claim_event = "paid"
 
@@ -161,9 +314,9 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                 payload=analytics_payload,
             )
         elif status == "form_submitted":
-            if landing.user_id:
+            if landing.user_id and user:
                 await deactivate_funnel(session, landing.user_id, "form_submitted", completed=True)
-            if not landing.form_notified:
+            if not landing.form_notified and prev_status != "paid":
                 claim_event = "form_submitted"
 
             await register_event(
@@ -171,6 +324,28 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                 landing.user_id,
                 "landing_payment",
                 "landing_form_submitted",
+                meditation_id=landing.meditation_id,
+                payload=analytics_payload,
+            )
+        elif status == "refunded":
+            await record_reconciliation_event(
+                session,
+                provider="landing",
+                issue_type="landing_refund_notice",
+                event_dedup_key=f"landing:refund:{landing.token}:{ext_payment_id or landing.id}",
+                user_id=landing.user_id or None,
+                provider_payment_id=ext_payment_id or None,
+                merchant_order_num=landing.token,
+                amount=float(landing.amount or 0),
+                currency=landing.currency or "RUB",
+                details="Получен webhook о возврате оплаты с лендинга.",
+                payload=payload,
+            )
+            await register_event(
+                session,
+                landing.user_id,
+                "landing_payment",
+                "landing_refunded",
                 meditation_id=landing.meditation_id,
                 payload=analytics_payload,
             )
@@ -184,8 +359,6 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                 payload=analytics_payload,
             )
 
-        from database import User
-        user = await session.get(User, landing.user_id) if landing.user_id else None
         username_str = f"@{user.username}" if (user and user.username) else "не указан"
         tg_id_str = str(landing.user_id) if landing.user_id else "не указан"
         user_name_str = landing.customer_name or (user.first_name if user else None) or "не указано"
@@ -288,6 +461,30 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                         return False
             return delivery_ok
 
+    safe_name = html.escape(str(user_name_str))
+    safe_phone = html.escape(str(landing_customer_phone or "не указан"))
+    safe_email = html.escape(str(landing_customer_email or "не указан"))
+    safe_username = html.escape(str(username_str))
+    safe_tg_id = html.escape(str(tg_id_str))
+    safe_token = html.escape(str(landing_token or ""))
+    safe_ext_id = html.escape(str(landing_ext_payment_id or "не указан"))
+    safe_currency = html.escape(str(landing_currency or "RUB"))
+
+    if late_paid_after_refund:
+        for aid in admin_ids:
+            try:
+                await bot.send_message(
+                    aid,
+                    "⚠️ <b>Повторное уведомление об оплате с лендинга после возврата</b>\n\n"
+                    f"Сделка: <code>{safe_token}</code>\n"
+                    f"Клиент: {safe_name} (ID: <code>{safe_tg_id}</code>)\n"
+                    f"Сумма: {landing_amount or 0} {safe_currency}\n\n"
+                    "Статус сделки оставлен «возврат», повторный учёт в выручке заблокирован.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                logger.exception("Failed to notify admin %s about late paid after refund on landing", aid)
+
     if claim_event == "paid":
         recipients = []
         if landing_user_id:
@@ -304,15 +501,15 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                     aid,
                     f"💰 <b>Новая оплата с лендинга!</b>\n\n"
                     f"Событие: <code>paid</code>\n"
-                    f"Сумма: {landing_amount or 0} {landing_currency or 'RUB'}\n"
-                    f"Имя: {user_name_str}\n"
-                    f"Телефон: {landing_customer_phone or 'не указан'}\n"
-                    f"Email: {landing_customer_email or 'не указан'}\n"
-                    f"@username: {username_str}\n"
-                    f"Telegram ID: <code>{tg_id_str}</code>\n"
-                    f"Токен лендинга: <code>{landing_token}</code>\n"
-                    f"Payment ID: {landing_ext_payment_id or 'не указан'}",
-                    parse_mode="HTML"
+                    f"Сумма: {landing_amount or 0} {safe_currency}\n"
+                    f"Имя: {safe_name}\n"
+                    f"Телефон: {safe_phone}\n"
+                    f"Email: {safe_email}\n"
+                    f"@username: {safe_username}\n"
+                    f"Telegram ID: <code>{safe_tg_id}</code>\n"
+                    f"Токен лендинга: <code>{safe_token}</code>\n"
+                    f"Payment ID: {safe_ext_id}",
+                    parse_mode="HTML",
                 )
             recipients.append(("admin", admin_id, _send_admin))
 
@@ -345,7 +542,7 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                 await bot.send_message(
                     landing_user_id,
                     "📋 <b>Твоя анкета успешно принята!</b>\n\nСкоро мы свяжемся с тобой для уточнения деталей стратегической сессии.",
-                    parse_mode="HTML"
+                    parse_mode="HTML",
                 )
             recipients.append(("customer", landing_user_id, _send_customer_form))
 
@@ -355,13 +552,13 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                     aid,
                     f"📋 <b>Заполнена анкета на сессию!</b>\n\n"
                     f"Событие: <code>form_submitted</code>\n"
-                    f"Имя: {user_name_str}\n"
-                    f"Телефон: {landing_customer_phone or 'не указан'}\n"
-                    f"Email: {landing_customer_email or 'не указан'}\n"
-                    f"@username: {username_str}\n"
-                    f"Telegram ID: <code>{tg_id_str}</code>\n"
-                    f"Токен лендинга: <code>{landing_token}</code>",
-                    parse_mode="HTML"
+                    f"Имя: {safe_name}\n"
+                    f"Телефон: {safe_phone}\n"
+                    f"Email: {safe_email}\n"
+                    f"@username: {safe_username}\n"
+                    f"Telegram ID: <code>{safe_tg_id}</code>\n"
+                    f"Токен лендинга: <code>{safe_token}</code>",
+                    parse_mode="HTML",
                 )
             recipients.append(("admin", admin_id, _send_admin_form))
 
@@ -383,45 +580,114 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
                     land.form_notified = True
                     await session.commit()
 
-    return {"ok": True, "status": status}
+    return {"ok": True, "status": effective_status}
+
+
+async def _should_start_webhook_server() -> tuple[bool, str, int]:
+    async with async_session_maker() as session:
+        conf = await session.get(BotConfig, 1)
+        sub_conf = await session.get(SubscriptionConfig, 1)
+
+    landing_active = bool(conf and conf.webhook_enabled and conf.webhook_secret)
+    prodamus_active = bool(sub_conf and (sub_conf.prodamus_secret_key or sub_conf.prodamus_url))
+    secret = (conf.webhook_secret or "") if landing_active else ""
+    port = (conf.webhook_port if conf and conf.webhook_port else 8081)
+    return (landing_active or prodamus_active), secret, port
+
+
+async def _alert_admins_webhook_server_failure(bot, port: int, exc: Exception) -> None:
+    if bot is None:
+        return
+    try:
+        admin_ids = await get_all_admin_ids()
+    except Exception:
+        admin_ids = list(OWNER_IDS)
+    err_text = html.escape(str(exc)[:250])
+    msg = (
+        "🚨 <b>Сбой запуска сервера приёма платежей (Prodamus / лендинг)</b>\n\n"
+        f"Порт: <code>{port}</code>\n"
+        f"Ошибка: <code>{err_text}</code>\n\n"
+        "Бот автоматически повторит попытку запуска. Пока сервер не запущен, уведомления об оплатах "
+        "Prodamus и с лендинга не могут приниматься."
+    )
+    for aid in set(admin_ids):
+        try:
+            await bot.send_message(aid, msg, parse_mode="HTML")
+        except Exception:
+            pass
 
 
 async def run_landing_webhook_server(bot):
     global _current_secret
 
-    # Читаем настройки из БД
-    async with async_session_maker() as session:
-        conf = await session.get(BotConfig, 1)
-
-    if not conf or not conf.webhook_enabled or not conf.webhook_secret:
-        logger.info("Landing webhook is disabled (настройте через админку: Настройки Оплаты → Webhook лендинга)")
-        return
-
-    _current_secret = conf.webhook_secret
-    port = conf.webhook_port or 8081
-
-    app = web.Application()
-    app["bot"] = bot
-    app.router.add_post("/webhook/landing-payment/{secret}", _handle_payment_update)
-    setup_prodamus_webhooks(app, bot)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-    logger.info(
-        "Landing webhook listening on http://0.0.0.0:%s/webhook/landing-payment/{secret}",
-        port,
-    )
+    backoff_seconds = 5
+    last_alert_at = None
 
     while True:
-        # Периодически обновляем секрет из БД (на случай смены через админку)
-        await asyncio.sleep(60)
+        runner = None
         try:
-            async with async_session_maker() as session:
-                conf = await session.get(BotConfig, 1)
-                if conf:
-                    _current_secret = conf.webhook_secret or ""
-        except Exception:
-            pass
+            should_start, secret, port = await _should_start_webhook_server()
+            while not should_start:
+                logger.info(
+                    "Webhook HTTP server waiting for configuration "
+                    "(включите Webhook лендинга или настройте Prodamus в админке)"
+                )
+                await asyncio.sleep(60)
+                should_start, secret, port = await _should_start_webhook_server()
+
+            _current_secret = secret
+
+            app = web.Application()
+            app["bot"] = bot
+            app.router.add_post("/webhook/landing-payment/{secret}", _handle_payment_update)
+            setup_prodamus_webhooks(app, bot)
+
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", port)
+            await site.start()
+
+            backoff_seconds = 5
+            last_alert_at = None
+            logger.info(
+                "Webhook HTTP server listening on http://0.0.0.0:%s "
+                "(landing=/webhook/landing-payment/{secret}, prodamus=/webhooks/prodamus)",
+                port,
+            )
+
+            while True:
+                # Периодически обновляем секрет из БД (на случай смены через админку)
+                await asyncio.sleep(60)
+                try:
+                    async with async_session_maker() as session:
+                        conf = await session.get(BotConfig, 1)
+                        if conf and conf.webhook_enabled and conf.webhook_secret:
+                            _current_secret = conf.webhook_secret
+                        else:
+                            _current_secret = ""
+                except Exception:
+                    logger.exception("Error refreshing webhook secret from DB")
+        except asyncio.CancelledError:
+            if runner is not None:
+                try:
+                    await runner.cleanup()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            logger.exception("Webhook HTTP server error; retrying in %ss", backoff_seconds)
+            if runner is not None:
+                try:
+                    await runner.cleanup()
+                except Exception:
+                    pass
+            now = msk_now()
+            if last_alert_at is None or (now - last_alert_at).total_seconds() >= 600:
+                last_alert_at = now
+                try:
+                    failed_port = locals().get("port", 8081)
+                    await _alert_admins_webhook_server_failure(bot, failed_port, exc)
+                except Exception:
+                    pass
+            await asyncio.sleep(backoff_seconds)
+            backoff_seconds = min(backoff_seconds * 2, 60)

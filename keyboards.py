@@ -725,26 +725,68 @@ async def payment_providers_keyboard(is_subscription=False, plan_id=None):
     return builder.as_markup()
 
 
-async def user_plans_keyboard(user_promos=None, current_discount=0, is_admin=False):
+async def user_plans_keyboard(
+    user_promos=None,
+    current_discount=0,
+    is_admin=False,
+    user_sub=None,
+    user_id: int | None = None,
+    spent_promo_ids: set[int] | None = None,
+    pending_cancel_intents: list | None = None,
+):
     """Клавиатура с тарифами для клиента."""
+    from payment_integrity import check_plan_eligibility, get_effective_promo_discount, get_spent_full_discount_promo_ids
+
     async with async_session_maker() as session:
         query = select(SubscriptionPlan).where(SubscriptionPlan.is_active == True).order_by(SubscriptionPlan.price)
         plans = (await session.execute(query)).scalars().all()
+        if spent_promo_ids is None and user_id is not None:
+            spent_promo_ids = await get_spent_full_discount_promo_ids(session, user_id)
+
+        eligible_plans = []
+        for p in plans:
+            if p.admin_only and not is_admin:
+                continue
+            if user_id is not None and p.is_trial:
+                eligible, _ = await check_plan_eligibility(
+                    session,
+                    user_id=user_id,
+                    plan=p,
+                    is_admin=is_admin,
+                )
+                if not eligible:
+                    continue
+            eligible_plans.append(p)
 
     builder = InlineKeyboardBuilder()
-    for p in plans:
-        if p.admin_only and not is_admin:
-            continue
+    for p in eligible_plans:
         duration_text = f"{p.duration_value} дн." if p.duration_unit == 'days' else f"{p.duration_value} мес."
-        price = p.price
-        if current_discount > 0:
-            price = price * (1 - current_discount / 100)
+        price = float(p.price)
+        if not p.is_trial:
+            eff_discount, _ = get_effective_promo_discount(
+                user_sub,
+                list(user_promos or []),
+                p.id,
+                spent_one_time_promo_ids=spent_promo_ids,
+            )
+            plan_discount = max(int(current_discount or 0), eff_discount)
+            if plan_discount > 0:
+                price = round(price * (1 - plan_discount / 100.0), 2)
         price_text = f"{price:.0f}" if price == int(price) else f"{price:.2f}"
         trial_mark = " (пробный)" if p.is_trial else ""
         builder.button(
             text=f"{p.name} — {price_text}₽ / {duration_text}{trial_mark}",
             callback_data=f"select_plan_{p.id}"
         )
+
+    for pending_it in (pending_cancel_intents or []):
+        pts = int(getattr(pending_it, "points_reserved", 0) or 0)
+        label = (
+            f"❌ Отменить неоплаченный заказ (вернуть {pts} баллов)"
+            if pts > 0
+            else "❌ Отменить неоплаченный заказ"
+        )
+        builder.button(text=label, callback_data=f"cancel_payment_intent_{pending_it.token}")
 
     builder.button(text="⬅️ Назад", callback_data="show_subscription_info")
     builder.adjust(1)
