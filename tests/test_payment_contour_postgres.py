@@ -134,6 +134,9 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
             "database",
             "handlers",
             "keyboards",
+            "menu_service",
+            "content_service",
+            "payment_integrity",
             "prodamus_webhooks",
             "landing_webhook",
         ):
