@@ -133,6 +133,7 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
         for mod_name in (
             "database",
             "handlers",
+            "keyboards",
             "prodamus_webhooks",
             "landing_webhook",
         ):

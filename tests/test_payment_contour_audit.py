@@ -3659,7 +3659,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             "customer_phone": "+79991234567",
             "products": [{"name": "Курс психологии", "price": "1000"}],
         })
-        self.assertEqual(redacted["customer_name"], "***")
-        self.assertEqual(redacted["first_name"], "***")
-        self.assertEqual(redacted["customer_phone"], "***")
+        self.assertEqual(redacted["customer_name"], "[REDACTED]")
+        self.assertEqual(redacted["first_name"], "[REDACTED]")
+        self.assertEqual(redacted["customer_phone"], "[REDACTED]")
         self.assertEqual(redacted["products"][0]["name"], "Курс психологии")
