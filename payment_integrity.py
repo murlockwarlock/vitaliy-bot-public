@@ -401,17 +401,20 @@ def classify_prodamus_event(identities: Mapping[str, Any]) -> str:
 
     if notification_code == "auto_payment_reminder":
         return "auto_payment_reminder"
-    if action_type == "notification" and notification_code == "auto_payment":
+    if (action_type == "notification" and notification_code == "auto_payment") or (
+        action_code == "auto_payment"
+        and payment_status in {"failed", "canceled", "cancelled", "declined", "error", "rejected"}
+    ):
         return "auto_payment_failed"
-    if (action_type == "action" and action_code == "deactivation") or (
+    if (action_type in {"", "action"} and action_code == "deactivation") or (
         action_type == "notification" and notification_code == "deactivation"
     ):
         return "subscription_deactivation"
     if (action_type == "notification" and notification_code in {"activation", "reactivation"}) or (
-        action_type == "action" and action_code in {"activation", "reactivation"}
+        action_type in {"", "action"} and action_code in {"activation", "reactivation"}
     ):
         return "subscription_activation"
-    if action_type == "action" and action_code == "finish":
+    if action_type in {"", "action"} and action_code == "finish":
         return "subscription_finish"
     if payment_status in {"refund", "refunded", "order_refunded", "return", "returned"} or action_code in {
         "refund",

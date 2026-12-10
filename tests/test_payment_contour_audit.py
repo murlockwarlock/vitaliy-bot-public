@@ -31,6 +31,7 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Chat as TgChat, Message as TgMessage, SuccessfulPayment as TgSuccessfulPayment, Update as TgUpdate, User as TgUser
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import selectinload
 
 import admin_roles
 import ai_integration
@@ -2558,8 +2559,8 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             '"sum":"1200.00"}'
         )
         expected_sig = hmac.new(secret.encode("utf-8"), expected_php_json.encode("utf-8"), hashlib.sha256).hexdigest()
-        self.assertEqual(payment_integrity.build_prodamus_signature(golden_data, secret), expected_sig)
-        self.assertTrue(prodamus_webhooks.verify_prodamus_signature(golden_data, expected_sig, secret))
+        self.assertEqual(payment_integrity.create_prodamus_signature(golden_data, secret), expected_sig)
+        self.assertTrue(prodamus_webhooks.verify_prodamus_signature(golden_data, secret, expected_sig))
 
         app = web.Application()
         app["bot"] = bot
@@ -3233,7 +3234,13 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         )
         await handlers.process_user_promo_code(msg_p30, AsyncMock(), bot)
         async with async_session_maker() as session:
-            price_before = await handlers.calculate_checkout_price(session, user2_id, plan_id)
+            u2 = await session.get(
+                User,
+                user2_id,
+                options=[selectinload(User.subscription), selectinload(User.promo_codes).selectinload(PromoCode.applicable_plans)],
+            )
+            plan_obj = await session.get(SubscriptionPlan, plan_id)
+            price_before = handlers.calculate_checkout_price(u2, plan_obj)
             self.assertAlmostEqual(price_before["final_amount"], 700.0, places=2)
 
         cb_toggle = SimpleNamespace(
@@ -3245,9 +3252,14 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             await handlers.toggle_promo_active(cb_toggle)
 
         async with async_session_maker() as session:
-            sub2 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user2_id))
-            self.assertEqual(sub2.discount_percent, 0)
-            price_after = await handlers.calculate_checkout_price(session, user2_id, plan_id)
+            u2_after = await session.get(
+                User,
+                user2_id,
+                options=[selectinload(User.subscription), selectinload(User.promo_codes).selectinload(PromoCode.applicable_plans)],
+            )
+            plan_obj_after = await session.get(SubscriptionPlan, plan_id)
+            self.assertEqual(u2_after.subscription.discount_percent, 0)
+            price_after = handlers.calculate_checkout_price(u2_after, plan_obj_after)
             self.assertAlmostEqual(price_after["final_amount"], 1000.0, places=2)
 
     async def test_h4_d4_m5_l2_l6_points_authorized_cancel_ux_trial_race_and_human_statuses(self):
@@ -3290,7 +3302,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(it_second.final_amount, 1000.0, places=2)
             tok_second = it_second.token
 
-        # Re-sending pre_checkout on expired authorized intent MUST reject!
+        # Re-sending pre_checkout on expired authorized intent MUST reject & mark expired!
         pcq_exp = SimpleNamespace(
             id="pcq_exp_1", from_user=SimpleNamespace(id=user_id),
             invoice_payload=f"pi_{tok_auth}", currency="RUB", total_amount=50000,
@@ -3299,14 +3311,21 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.answered_pre_checkouts[-1]["id"], "pcq_exp_1")
         self.assertFalse(bot.answered_pre_checkouts[-1]["ok"])
 
-        # Settling when referral_balance dropped below points_reserved -> points_shortfall_review + client & admin alerts!
+        # Settling a LIVE authorized intent when referral_balance dropped below points_reserved ->
+        # MUST fail closed into points_shortfall_review + notify BOTH client & admin!
         async with async_session_maker() as session:
+            (await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_second))).status = "cancelled"
+            await session.commit()
+            it_short = await handlers.create_payment_intent(session, user_id=user_id, plan_id=plan_id, provider="telegram_pay")
+            it_short.status = "authorized"
+            it_short.pre_checkout_approved_at = now
             (await session.get(User, user_id)).referral_balance = 100  # < 500 reserved!
             await session.commit()
+            tok_short = it_short.token
         msg_short = SimpleNamespace(
             from_user=SimpleNamespace(id=user_id), chat=SimpleNamespace(id=user_id),
             successful_payment=SimpleNamespace(
-                invoice_payload=f"pi_{tok_auth}", currency="RUB", total_amount=50000,
+                invoice_payload=f"pi_{tok_short}", currency="RUB", total_amount=50000,
                 telegram_payment_charge_id=f"tg_sf_{secrets.token_hex(4)}",
                 provider_payment_charge_id=f"p_sf_{secrets.token_hex(4)}",
             ),
@@ -3317,14 +3336,13 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         async with async_session_maker() as session:
             ev_sf = await session.scalar(
                 select(PaymentReconciliationEvent).where(
-                    PaymentReconciliationEvent.intent_token == tok_auth,
+                    PaymentReconciliationEvent.intent_token == tok_short,
                     PaymentReconciliationEvent.issue_type == "points_shortfall_review",
                 )
             )
             self.assertIsNotNone(ev_sf)
-            # Clean up expired auth intent & restore points for D4 check
-            (await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_auth))).status = "cancelled"
-            (await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_second))).status = "cancelled"
+            # Clean up authorized intent & restore points for D4 check
+            (await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_short))).status = "cancelled"
             (await session.get(User, user_id)).referral_balance = 300
             await session.commit()
         self.assertTrue(any("мы получили твою оплату" in m.text.lower() for m in bot.sent_messages if m.chat.id == user_id))
