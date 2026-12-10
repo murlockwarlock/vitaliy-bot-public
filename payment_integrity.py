@@ -1015,6 +1015,12 @@ async def is_payment_refunded(
             return True
 
     # 5. Refund Reconciliation tombstone (catches out-of-order refund arriving BEFORE success webhook!)
+    refund_rec_issue_types = (
+        "refund_review",
+        "refund_partial_review",
+        "refund_unmatched_review",
+        "refund_ambiguous_review",
+    )
     rec_conds = []
     if prodamus_order_id:
         rec_conds.append(PaymentReconciliationEvent.prodamus_order_id == str(prodamus_order_id))
@@ -1027,20 +1033,32 @@ async def is_payment_refunded(
         rec_conds.append(PaymentReconciliationEvent.provider_payment_id == str(provider_charge_id))
     for k in candidate_keys:
         rec_conds.append(PaymentReconciliationEvent.event_dedup_key == f"refund:{provider}:{k}")
+        rec_conds.append(
+            PaymentReconciliationEvent.event_dedup_key.startswith(
+                f"refund:{provider}:{k}:", autoescape=True
+            )
+        )
+    rec_match_clauses = []
     if rec_conds:
-        refunded_rec = await session.scalar(
-            select(PaymentReconciliationEvent.id).where(
+        rec_match_clauses.append(
+            and_(
                 or_(
-                    PaymentReconciliationEvent.issue_type.in_([
-                        "refund_review",
-                        "refund_partial_review",
-                        "refund_unmatched_review",
-                        "refund_ambiguous_review",
-                    ]),
+                    PaymentReconciliationEvent.issue_type.in_(refund_rec_issue_types),
                     PaymentReconciliationEvent.status == "resolved_refunded",
                 ),
                 or_(*rec_conds),
             )
+        )
+    if is_initial_intent and intent_token:
+        rec_match_clauses.append(
+            and_(
+                PaymentReconciliationEvent.issue_type.in_(refund_rec_issue_types),
+                PaymentReconciliationEvent.intent_token == str(intent_token),
+            )
+        )
+    if rec_match_clauses:
+        refunded_rec = await session.scalar(
+            select(PaymentReconciliationEvent.id).where(or_(*rec_match_clauses))
         )
         if refunded_rec is not None:
             return True
@@ -1257,13 +1275,25 @@ async def process_payment_refund(
     from referral_service import reverse_referral_reward_for_payment
 
     now = msk_now()
+    refund_amount: float | None = float(amount) if amount is not None else None
+    amount_minor: int | None = int(round(refund_amount * 100)) if refund_amount is not None else None
     raw_key = strip_prodamus_prefix(payment_key) or str(payment_key)
     canon_key = canonical_payment_key(
         provider,
         external_id=prodamus_order_id or raw_key,
         intent_token=None,
     ) or payment_key
-    refund_dedup_key = f"refund:{provider}:{prodamus_order_id or raw_key}"
+    refund_base_key = f"refund:{provider}:{prodamus_order_id or raw_key}"
+    partial_refund_dedup_key = (
+        f"{refund_base_key}:partial:{amount_minor}"
+        if amount_minor is not None
+        else f"{refund_base_key}:partial"
+    )
+    unmatched_refund_dedup_key = (
+        f"{refund_base_key}:unmatched:{amount_minor}"
+        if amount_minor is not None
+        else f"{refund_base_key}:unmatched"
+    )
 
     async def _lock_user_and_sub(uid: int | None):
         if not uid:
@@ -1442,47 +1472,144 @@ async def process_payment_refund(
         or (matched_initial_intent.plan_id if matched_initial_intent else None)
     )
 
-    # 2. Strict idempotency: if THIS exact payment was ALREADY refunded, never touch subscription again!
+    # 2. Strict idempotency: if THIS exact payment was ALREADY fully refunded, never touch subscription again!
+    # Earlier partial/unmatched reconciliation events (open OR closed) MUST NOT block a subsequent full refund
+    # or a refund with a changed amount.
     already_refunded = bool(
         (grant is not None and grant.status == "refunded")
         or (pmt is not None and pmt.status == "refunded")
         or (tx is not None and tx.status == "refunded")
         or (matched_initial_intent is not None and matched_initial_intent.status == "refunded")
     )
-    existing_refund_rec = await session.scalar(
-        select(PaymentReconciliationEvent).where(
-            PaymentReconciliationEvent.event_dedup_key == refund_dedup_key
-        )
+    existing_base_rec = await session.scalar(
+        select(PaymentReconciliationEvent)
+        .where(PaymentReconciliationEvent.event_dedup_key == refund_base_key)
+        .execution_options(populate_existing=True)
     )
-    if already_refunded or (existing_refund_rec is not None and existing_refund_rec.status != "open"):
+    existing_full_fallback_rec = await session.scalar(
+        select(PaymentReconciliationEvent)
+        .where(PaymentReconciliationEvent.event_dedup_key == f"{refund_base_key}:full")
+        .execution_options(populate_existing=True)
+    )
+    full_issue_types = ("refund_review", "refund_ambiguous_review")
+    existing_full_rec = existing_full_fallback_rec or (
+        existing_base_rec
+        if (existing_base_rec is not None and existing_base_rec.issue_type in full_issue_types)
+        else None
+    )
+    if already_refunded or (
+        existing_full_rec is not None
+        and (
+            existing_full_rec.status != "open"
+            or existing_full_rec.issue_type == "refund_ambiguous_review"
+        )
+    ):
         return {
             "already_processed": True,
-            "reconciliation_id": existing_refund_rec.id if existing_refund_rec else None,
+            "reconciliation_id": existing_full_rec.id if existing_full_rec else None,
             "user_id": user_id,
             "access_revoked": False,
             "referral_reversed": False,
             "manual_review": False,
         }
 
+    # If a legacy non-full row already occupies refund_base_key, persist the subsequent full refund under :full
+    # so it never collides with or gets swallowed by the legacy partial/unmatched event.
+    full_refund_dedup_key = (
+        f"{refund_base_key}:full"
+        if (existing_base_rec is not None and existing_base_rec.issue_type not in full_issue_types)
+        else refund_base_key
+    )
+
+    async def _supersede_open_partial_refund_events(note: str) -> None:
+        partial_conds = [
+            PaymentReconciliationEvent.event_dedup_key == f"{refund_base_key}:partial",
+            PaymentReconciliationEvent.event_dedup_key.startswith(
+                f"{refund_base_key}:partial:", autoescape=True
+            ),
+            PaymentReconciliationEvent.event_dedup_key == refund_base_key,
+        ]
+        if prodamus_order_id:
+            partial_conds.append(PaymentReconciliationEvent.prodamus_order_id == str(prodamus_order_id))
+        if matched_initial_intent is not None:
+            partial_conds.append(
+                PaymentReconciliationEvent.intent_token == str(matched_initial_intent.token)
+            )
+        await session.execute(
+            update(PaymentReconciliationEvent)
+            .where(
+                PaymentReconciliationEvent.issue_type == "refund_partial_review",
+                PaymentReconciliationEvent.status == "open",
+                PaymentReconciliationEvent.provider == provider,
+                or_(*partial_conds),
+            )
+            .values(
+                status="resolved_refunded",
+                resolved_at=now,
+                claimed_at=None,
+                resolution_note=note,
+            )
+        )
+
     # 3. Unmatched refund -> persist reconciliation event WITHOUT touching any subscription!
+    # Deduplicate exact repeat deliveries (open or closed), while recording any changed refund amount.
     if grant is None and pmt is None and tx is None and matched_initial_intent is None:
-        rec_event, _ = await record_reconciliation_event(
+        existing_unm_rec = await session.scalar(
+            select(PaymentReconciliationEvent)
+            .where(PaymentReconciliationEvent.event_dedup_key == unmatched_refund_dedup_key)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            existing_unm_rec is None
+            and existing_base_rec is not None
+            and existing_base_rec.issue_type == "refund_unmatched_review"
+            and (
+                (existing_base_rec.amount is None and refund_amount is None)
+                or (
+                    existing_base_rec.amount is not None
+                    and refund_amount is not None
+                    and abs(float(existing_base_rec.amount) - refund_amount) <= 0.01
+                )
+            )
+        ):
+            existing_unm_rec = existing_base_rec
+        if existing_unm_rec is not None:
+            return {
+                "already_processed": True,
+                "reconciliation_id": existing_unm_rec.id,
+                "user_id": user_id,
+                "access_revoked": False,
+                "referral_reversed": False,
+                "manual_review": False,
+                "issue_type": "refund_unmatched_review",
+            }
+        rec_event, created = await record_reconciliation_event(
             session,
             provider=provider,
             issue_type="refund_unmatched_review",
-            event_dedup_key=refund_dedup_key,
+            event_dedup_key=unmatched_refund_dedup_key,
             user_id=user_id,
             plan_id=plan_id,
             intent_token=None,
             provider_payment_id=prodamus_order_id or raw_key,
             prodamus_order_id=prodamus_order_id,
             merchant_order_num=merchant_order_num,
-            amount=amount,
+            amount=refund_amount,
             currency=currency,
             details=f"Возврат несопоставленного платежа ({reason}). Подписка не изменялась автоматически.",
             payload=payload,
         )
         await session.flush()
+        if not created:
+            return {
+                "already_processed": True,
+                "reconciliation_id": rec_event.id if rec_event else None,
+                "user_id": user_id,
+                "access_revoked": False,
+                "referral_reversed": False,
+                "manual_review": False,
+                "issue_type": "refund_unmatched_review",
+            }
         return {
             "already_processed": False,
             "reconciliation_id": rec_event.id if rec_event else None,
@@ -1493,20 +1620,129 @@ async def process_payment_refund(
             "issue_type": "refund_unmatched_review",
         }
 
-    # 3b. Payment exists ONLY as a review/pending/failed row that NEVER granted access!
-    # Mark payment records as refunded (tombstone blocks late replay), and NEVER touch unrelated
-    # trial/bonus/admin/paid access!
+    # 4. Determine payment grant state & original paid amount BEFORE the never-granted branch so
+    # partial refunds on never-granted payments are NEVER recorded as full or closed automatically!
     payment_actually_granted = bool(
         (grant is not None and grant.status in ("active", "partially_refunded"))
         or (pmt is not None and pmt.status == "completed")
         or (tx is not None and tx.status == "success")
         or (matched_initial_intent is not None and matched_initial_intent.status == "paid")
     )
+
+    paid_amount: float | None = None
+    if grant is not None and grant.amount is not None:
+        paid_amount = float(grant.amount)
+    elif pmt is not None and pmt.amount is not None and (float(pmt.amount) > 0 or matched_initial_intent is None):
+        paid_amount = float(pmt.amount)
+    elif tx is not None and tx.amount is not None and tx.amount_unit in ("minor", "rub"):
+        if tx.amount_unit == "minor":
+            paid_amount = round(float(tx.amount) / 100.0, 2)
+        elif tx.amount_unit == "rub":
+            paid_amount = float(tx.amount)
+    elif matched_initial_intent is not None and matched_initial_intent.final_amount is not None:
+        paid_amount = float(matched_initial_intent.final_amount)
+
+    is_partial_refund = bool(
+        refund_amount is not None
+        and paid_amount is not None
+        and refund_amount > 0
+        and refund_amount + 0.01 < paid_amount
+    )
+
+    if is_partial_refund:
+        existing_partial_rec = await session.scalar(
+            select(PaymentReconciliationEvent)
+            .where(PaymentReconciliationEvent.event_dedup_key == partial_refund_dedup_key)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            existing_partial_rec is None
+            and existing_base_rec is not None
+            and existing_base_rec.issue_type == "refund_partial_review"
+            and existing_base_rec.amount is not None
+            and abs(float(existing_base_rec.amount) - refund_amount) <= 0.01
+        ):
+            existing_partial_rec = existing_base_rec
+        if existing_partial_rec is not None:
+            return {
+                "already_processed": True,
+                "reconciliation_id": existing_partial_rec.id,
+                "user_id": user_id,
+                "access_revoked": False,
+                "never_granted": not payment_actually_granted,
+                "referral_reversed": False,
+                "manual_review": False,
+                "issue_type": "refund_partial_review",
+                "new_end_date": user_sub.end_date if user_sub else None,
+            }
+
+        if grant is not None and payment_actually_granted:
+            grant.status = "partially_refunded"
+
+        if not payment_actually_granted:
+            partial_details = (
+                f"Частичный возврат по платежу без выданного доступа: возвращено {refund_amount:.2f} из "
+                f"{paid_amount:.2f} {currency or 'RUB'} ({reason}). Платёж не закрыт как полностью возвращённый, "
+                "действующий доступ клиента сохранён без изменений — требуется ручная сверка."
+            )
+        else:
+            partial_details = (
+                f"Частичный возврат: возвращено {refund_amount:.2f} из оплаченных {paid_amount:.2f} "
+                f"{currency or 'RUB'} ({reason}). "
+                "Доступ и реферальная награда не изменялись автоматически — требуется ручная сверка."
+            )
+
+        rec_event, created = await record_reconciliation_event(
+            session,
+            provider=provider,
+            issue_type="refund_partial_review",
+            event_dedup_key=partial_refund_dedup_key,
+            user_id=user_id,
+            plan_id=plan_id,
+            intent_token=matched_initial_intent.token if matched_initial_intent else None,
+            provider_payment_id=prodamus_order_id or raw_key,
+            prodamus_order_id=prodamus_order_id,
+            merchant_order_num=merchant_order_num,
+            amount=refund_amount,
+            currency=currency,
+            details=partial_details,
+            payload=payload,
+        )
+        await session.flush()
+        if not created:
+            return {
+                "already_processed": True,
+                "reconciliation_id": rec_event.id if rec_event else None,
+                "user_id": user_id,
+                "access_revoked": False,
+                "never_granted": not payment_actually_granted,
+                "referral_reversed": False,
+                "manual_review": False,
+                "issue_type": "refund_partial_review",
+                "new_end_date": user_sub.end_date if user_sub else None,
+            }
+        return {
+            "already_processed": False,
+            "reconciliation_id": rec_event.id if rec_event else None,
+            "user_id": user_id,
+            "access_revoked": False,
+            "never_granted": not payment_actually_granted,
+            "referral_reversed": False,
+            "manual_review": True,
+            "issue_type": "refund_partial_review",
+            "new_end_date": user_sub.end_date if user_sub else None,
+        }
+
+    # 4b. Full refund on a payment that exists ONLY as a review/pending/failed row and NEVER granted access!
+    # Mark payment records as refunded (tombstone blocks late replay), and NEVER touch unrelated
+    # trial/bonus/admin/paid access!
     if not payment_actually_granted:
         if pmt is not None:
             pmt.status = "refunded"
             pmt.review_reason = reason
             pmt.processed_at = now
+        if tx is not None:
+            tx.status = "refunded"
         if matched_initial_intent is not None:
             if matched_initial_intent.status in ("pending", "authorized", "cancelled", "expired", "failed"):
                 matched_initial_intent.status = "refunded"
@@ -1514,14 +1750,14 @@ async def process_payment_refund(
             session,
             provider=provider,
             issue_type="refund_review",
-            event_dedup_key=refund_dedup_key,
+            event_dedup_key=full_refund_dedup_key,
             user_id=user_id,
             plan_id=plan_id,
             intent_token=matched_initial_intent.token if matched_initial_intent else None,
             provider_payment_id=prodamus_order_id or raw_key,
             prodamus_order_id=prodamus_order_id,
             merchant_order_num=merchant_order_num,
-            amount=amount,
+            amount=refund_amount if refund_amount is not None else paid_amount,
             currency=currency,
             details=(
                 f"Зафиксирован возврат платежа, по которому доступ ранее не выдавался ({reason}). "
@@ -1533,6 +1769,9 @@ async def process_payment_refund(
             rec_event.status = "resolved_refunded"
             rec_event.resolved_at = now
             rec_event.resolution_note = "Возврат учтён: доступ по этому платежу не выдавался, подписка не изменялась"
+        await _supersede_open_partial_refund_events(
+            "Замещено последующим полным возвратом (доступ по платежу не выдавался)"
+        )
         await session.flush()
         return {
             "already_processed": False,
@@ -1544,53 +1783,6 @@ async def process_payment_refund(
             "referral_reversed": False,
             "manual_review": False,
             "new_end_date": user_sub.end_date if user_sub else None,
-        }
-
-    # 4. Determine original paid amount & detect partial refund
-    paid_amount: float | None = None
-    if grant is not None:
-        paid_amount = float(grant.amount)
-    elif pmt is not None:
-        paid_amount = float(pmt.amount)
-    elif matched_initial_intent is not None:
-        paid_amount = float(matched_initial_intent.final_amount)
-    elif tx is not None and tx.amount is not None:
-        if tx.amount_unit == "minor":
-            paid_amount = round(float(tx.amount) / 100.0, 2)
-        elif tx.amount_unit == "rub":
-            paid_amount = float(tx.amount)
-
-    if amount is not None and paid_amount is not None and amount > 0 and amount + 0.01 < paid_amount:
-        if grant is not None:
-            grant.status = "partially_refunded"
-        rec_event, _ = await record_reconciliation_event(
-            session,
-            provider=provider,
-            issue_type="refund_partial_review",
-            event_dedup_key=refund_dedup_key,
-            user_id=user_id,
-            plan_id=plan_id,
-            intent_token=matched_initial_intent.token if matched_initial_intent else None,
-            provider_payment_id=prodamus_order_id or raw_key,
-            prodamus_order_id=prodamus_order_id,
-            merchant_order_num=merchant_order_num,
-            amount=amount,
-            currency=currency,
-            details=(
-                f"Частичный возврат: возвращено {amount:.2f} из оплаченных {paid_amount:.2f} {currency or 'RUB'} ({reason}). "
-                "Доступ и реферальная награда не изменялись автоматически — требуется ручная сверка."
-            ),
-            payload=payload,
-        )
-        await session.flush()
-        return {
-            "already_processed": False,
-            "reconciliation_id": rec_event.id if rec_event else None,
-            "user_id": user_id,
-            "access_revoked": False,
-            "referral_reversed": False,
-            "manual_review": True,
-            "issue_type": "refund_partial_review",
         }
 
     # 5. Ambiguous historical refund (no SubscriptionGrant ledger entry & multiple payments exist) -> manual review
@@ -1641,20 +1833,23 @@ async def process_payment_refund(
             session,
             provider=provider,
             issue_type="refund_ambiguous_review",
-            event_dedup_key=refund_dedup_key,
+            event_dedup_key=full_refund_dedup_key,
             user_id=user_id,
             plan_id=plan_id,
             intent_token=matched_initial_intent.token if matched_initial_intent else None,
             provider_payment_id=prodamus_order_id or raw_key,
             prodamus_order_id=prodamus_order_id,
             merchant_order_num=merchant_order_num,
-            amount=amount if amount is not None else paid_amount,
+            amount=refund_amount if refund_amount is not None else paid_amount,
             currency=currency,
             details=(
                 f"Возврат исторической оплаты без точной привязки периода ({reason}); у клиента есть другие платежи. "
                 "Платёж помечен возвращённым, но действующая подписка сохранена до ручной сверки."
             ),
             payload=payload,
+        )
+        await _supersede_open_partial_refund_events(
+            "Замещено последующим полным возвратом (переведено на ручную сверку исторического платежа)"
         )
         await session.flush()
         return {
@@ -1701,20 +1896,23 @@ async def process_payment_refund(
             session,
             provider=provider,
             issue_type="refund_ambiguous_review",
-            event_dedup_key=refund_dedup_key,
+            event_dedup_key=full_refund_dedup_key,
             user_id=user_id,
             plan_id=plan_id,
             intent_token=matched_initial_intent.token if matched_initial_intent else None,
             provider_payment_id=prodamus_order_id or raw_key,
             prodamus_order_id=prodamus_order_id,
             merchant_order_num=merchant_order_num,
-            amount=amount if amount is not None else paid_amount,
+            amount=refund_amount if refund_amount is not None else paid_amount,
             currency=currency,
             details=(
                 f"Не удалось безопасно выделить возвращаемый период ({interval_ambiguity}; {reason}). "
                 "Платёж помечен возвращённым, но текущий доступ клиента сохранён без сокращения до ручной сверки."
             ),
             payload=payload,
+        )
+        await _supersede_open_partial_refund_events(
+            "Замещено последующим полным возвратом (переведено на ручную сверку периода)"
         )
         await session.flush()
         return {
@@ -1788,14 +1986,14 @@ async def process_payment_refund(
         session,
         provider=provider,
         issue_type="refund_review",
-        event_dedup_key=refund_dedup_key,
+        event_dedup_key=full_refund_dedup_key,
         user_id=user_id,
         plan_id=plan_id,
         intent_token=matched_initial_intent.token if matched_initial_intent else None,
         provider_payment_id=prodamus_order_id or raw_key,
         prodamus_order_id=prodamus_order_id,
         merchant_order_num=merchant_order_num,
-        amount=amount if amount is not None else paid_amount,
+        amount=refund_amount if refund_amount is not None else paid_amount,
         currency=currency,
         details=(
             f"{reason}; access_adjusted={revoked_sub}; other_paid_preserved={preserved_other_paid}; "
@@ -1807,6 +2005,7 @@ async def process_payment_refund(
         rec_event.status = "resolved_refunded"
         rec_event.resolved_at = now
         rec_event.resolution_note = "Автоматически учтён полный возврат конкретной операции"
+    await _supersede_open_partial_refund_events("Замещено последующим полным возвратом")
 
     await session.flush()
     return {

@@ -3663,3 +3663,419 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(redacted["first_name"], "[REDACTED]")
         self.assertEqual(redacted["customer_phone"], "[REDACTED]")
         self.assertEqual(redacted["products"][0]["name"], "Курс психологии")
+
+    async def test_partial_refund_never_granted_amount_changes_and_subsequent_full_refund(self):
+        bot = MockBot()
+        admin_id = self._uid()
+        now = msk_now()
+
+        # =====================================================================
+        # 1. Partial refund on a NEVER-GRANTED payment (amount_mismatch_review)
+        #    while user holds an active Trial Welcome:
+        #    - MUST NOT be marked full/refunded or close reconciliation
+        #    - MUST preserve Trial Welcome and block late success / recovery
+        #    - MUST deduplicate exact repeats (open & closed) while recording
+        #      changed partial amounts and executing a subsequent full refund
+        # =====================================================================
+        u_ng = self._uid()
+        plan_ng = 9841
+        trial_end = now + timedelta(days=7)
+        async with async_session_maker() as session:
+            session.add_all([
+                User(id=admin_id, first_name="RefundAuditAdmin", is_admin=True, admin_role=AdminRole.FULL_ADMIN.value),
+                User(id=u_ng, first_name="NeverGrantedClient", subscription_end=trial_end),
+            ])
+            await session.merge(SubscriptionPlan(
+                id=plan_ng, name="Тариф Частичный", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=False, is_active=True,
+            ))
+            session.add(UserSubscription(
+                user_id=u_ng, plan_id=None, start_date=now, end_date=trial_end,
+                auto_renewal=False, payment_provider="Trial Welcome", discount_percent=0,
+            ))
+            await session.commit()
+            it_ng = await handlers.create_payment_intent(session, user_id=u_ng, plan_id=plan_ng, provider="prodamus")
+            tok_ng = it_ng.token
+
+        oid_ng = f"ng_part_{secrets.token_hex(4)}"
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])), \
+             patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            # Mismatched payment (800 vs 1000) -> never granted
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "800.00", "currency": "rub", "payment_status": "success",
+            }, bot=bot)
+            bot.sent_messages.clear()
+
+            # 1a. Partial refund (300 of 800) on never-granted payment
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "300.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+
+        async with async_session_maker() as session:
+            pmt_ng = await session.scalar(select(ProdamusPayment).where(ProdamusPayment.prodamus_order_id == oid_ng))
+            intent_ng = await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_ng))
+            sub_ng = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_ng))
+            usr_ng = await session.get(User, u_ng)
+            self.assertEqual(pmt_ng.status, "amount_mismatch_review")
+            self.assertEqual(intent_ng.status, "pending")
+            self.assertAlmostEqual((sub_ng.end_date - trial_end).total_seconds(), 0.0, delta=2.0)
+            self.assertAlmostEqual((usr_ng.subscription_end - trial_end).total_seconds(), 0.0, delta=2.0)
+
+            rec_evs = (
+                await session.scalars(
+                    select(PaymentReconciliationEvent).where(
+                        PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                        PaymentReconciliationEvent.issue_type.in_(["refund_partial_review", "refund_review"]),
+                    )
+                )
+            ).all()
+            self.assertEqual(len(rec_evs), 1)
+            ev_p300 = rec_evs[0]
+            self.assertEqual(ev_p300.issue_type, "refund_partial_review")
+            self.assertEqual(ev_p300.status, "open")
+            self.assertAlmostEqual(ev_p300.amount, 300.0, places=2)
+            ev_p300_id = ev_p300.id
+
+            # Partial tombstone MUST block late recovery / re-grant!
+            self.assertTrue(await payment_integrity.is_payment_refunded(
+                session, provider="prodamus", payment_key=oid_ng,
+                prodamus_order_id=oid_ng, intent_token=tok_ng, is_initial_intent=True,
+            ))
+            ev_mm = await session.scalar(
+                select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                    PaymentReconciliationEvent.issue_type == "amount_mismatch_review",
+                )
+            )
+            self.assertEqual(ev_mm.status, "open")
+
+        # Admin gets manual-review alert; client does NOT get a false full-refund confirmation
+        self.assertEqual(len([m for m in bot.sent_messages if m.chat.id == admin_id]), 1)
+        self.assertIn("ручную сверку", bot.sent_messages[0].text.lower())
+        self.assertEqual(len([m for m in bot.sent_messages if m.chat.id == u_ng]), 0)
+        bot.sent_messages.clear()
+
+        # 1b. Late success replay after partial refund on never-granted payment -> BLOCKED!
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "1000.00", "currency": "rub", "payment_status": "success",
+            }, bot=bot)
+        async with async_session_maker() as session:
+            sub_after_late = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_ng))
+            self.assertAlmostEqual((sub_after_late.end_date - trial_end).total_seconds(), 0.0, delta=2.0)
+            self.assertIsNone(await session.scalar(select(SubscriptionGrant).where(SubscriptionGrant.user_id == u_ng)))
+            self.assertIsNotNone(await session.scalar(select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                PaymentReconciliationEvent.issue_type == "late_success_after_refund_review",
+            )))
+            # Admin recovery of amount_mismatch_review MUST ALSO be blocked by partial tombstone!
+            ev_mm = await session.scalar(select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                PaymentReconciliationEvent.issue_type == "amount_mismatch_review",
+            ))
+            ok_rec, msg_rec = await payment_integrity.recover_reconciliation_event(
+                session, bot, event_id=ev_mm.id, admin_id=admin_id, allow_mismatch_override=True
+            )
+            self.assertFalse(ok_rec)
+            self.assertIn("возврат", msg_rec.lower())
+            self.assertEqual((await session.get(PaymentReconciliationEvent, ev_p300_id)).status, "open")
+        bot.sent_messages.clear()
+
+        # 1c. Duplicate delivery of exact same partial refund (300.00) while OPEN -> idempotent, zero alert!
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "300.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+        self.assertEqual(len(bot.sent_messages), 0)
+
+        # 1d. Admin closes 300.00 partial review -> duplicate 300.00 stays idempotent; changed 500.00 creates new OPEN event!
+        async with async_session_maker() as session:
+            closed_ok = await payment_integrity.resolve_reconciliation_event(
+                session, event_id=ev_p300_id, admin_id=admin_id, new_status="resolved_ignored", note="Проверено 300"
+            )
+            await session.commit()
+            self.assertTrue(closed_ok)
+
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "300.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+            self.assertEqual(len(bot.sent_messages), 0)
+
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "500.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+            self.assertEqual(len([m for m in bot.sent_messages if m.chat.id == admin_id]), 1)
+            bot.sent_messages.clear()
+
+            # Repeat 500.00 -> deduplicated!
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "500.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+            self.assertEqual(len(bot.sent_messages), 0)
+
+        async with async_session_maker() as session:
+            p_evs = (
+                await session.scalars(
+                    select(PaymentReconciliationEvent)
+                    .where(
+                        PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                        PaymentReconciliationEvent.issue_type == "refund_partial_review",
+                    )
+                    .order_by(PaymentReconciliationEvent.id)
+                )
+            ).all()
+            self.assertEqual(len(p_evs), 2)
+            self.assertEqual(p_evs[0].status, "resolved_ignored")
+            self.assertAlmostEqual(p_evs[0].amount, 300.0, places=2)
+            self.assertEqual(p_evs[1].status, "open")
+            self.assertAlmostEqual(p_evs[1].amount, 500.0, places=2)
+            ev_p500_id = p_evs[1].id
+            self.assertEqual((await session.scalar(select(ProdamusPayment).where(ProdamusPayment.prodamus_order_id == oid_ng))).status, "amount_mismatch_review")
+            self.assertEqual((await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_ng))).status, "pending")
+
+        # 1e. Subsequent FULL refund (800.00) on that never-granted payment MUST NOT be lost!
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "800.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+
+        async with async_session_maker() as session:
+            self.assertEqual((await session.scalar(select(ProdamusPayment).where(ProdamusPayment.prodamus_order_id == oid_ng))).status, "refunded")
+            self.assertEqual((await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_ng))).status, "refunded")
+            sub_ng2 = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_ng))
+            self.assertAlmostEqual((sub_ng2.end_date - trial_end).total_seconds(), 0.0, delta=2.0)
+            full_ev = await session.scalar(select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.prodamus_order_id == oid_ng,
+                PaymentReconciliationEvent.issue_type == "refund_review",
+            ))
+            self.assertIsNotNone(full_ev)
+            self.assertEqual(full_ev.status, "resolved_refunded")
+            # Open 500.00 partial is superseded; historical admin-closed 300.00 stays intact!
+            self.assertEqual((await session.get(PaymentReconciliationEvent, ev_p500_id)).status, "resolved_refunded")
+            self.assertEqual((await session.get(PaymentReconciliationEvent, ev_p300_id)).status, "resolved_ignored")
+        self.assertTrue(any("подписка клиента не изменена" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("сохранён без изменений" in m.text.lower() for m in bot.sent_messages if m.chat.id == u_ng))
+        bot.sent_messages.clear()
+
+        # Duplicate full refund & stale partial after full refund -> strict idempotency, zero alerts!
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "800.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_ng, "order_num": f"pi_{tok_ng}",
+                "sum": "200.00", "currency": "rub", "payment_status": "refund",
+            }, bot=bot)
+        self.assertEqual(len(bot.sent_messages), 0)
+
+        # =====================================================================
+        # 2. Granted multi-period payment + referral: closed partial -> changed
+        #    partial -> subsequent FULL refund MUST NOT be lost and MUST preserve
+        #    the other paid period & reverse ONLY the refunded payment's referral!
+        # =====================================================================
+        u_gr = self._uid()
+        ref_gr = self._uid()
+        plan_gr = 9842
+        sub_id_gr = 884201
+        prof_id_gr = 884202
+        async with async_session_maker() as session:
+            session.add_all([
+                User(id=ref_gr, first_name="RefGr", referral_balance=0),
+                User(id=u_gr, first_name="GrantedClient", referrer_id=ref_gr),
+            ])
+            await session.merge(SubscriptionPlan(
+                id=plan_gr, name="Тариф Продление", price=1000.0, duration_value=30, duration_unit="days",
+                allow_auto_renewal=True, prodamus_subscription_id=sub_id_gr, is_active=True,
+            ))
+            await session.commit()
+            it_gr = await handlers.create_payment_intent(session, user_id=u_gr, plan_id=plan_gr, provider="prodamus")
+            tok_gr = it_gr.token
+
+        oid_g1 = f"gr_p1_{secrets.token_hex(4)}"
+        oid_g2 = f"gr_p2_{secrets.token_hex(4)}"
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "1000.00", "currency": "rub",
+                "payment_status": "success",
+                "subscription": {"id": str(sub_id_gr), "profile_id": str(prof_id_gr), "payment_num": "1"},
+            }, bot=bot)
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g2, "order_num": f"pi_{tok_gr}", "sum": "1000.00", "currency": "rub",
+                "payment_status": "success",
+                "subscription": {
+                    "id": str(sub_id_gr), "profile_id": str(prof_id_gr),
+                    "type": "action", "action_code": "auto_payment", "autopayment": "1", "payment_num": "2",
+                },
+            }, bot=bot)
+            bot.sent_messages.clear()
+
+            # Partial refund 300 on oid_g1 -> closed by admin -> changed partial 600 -> subsequent FULL 1000
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "300.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+        async with async_session_maker() as session:
+            ev_g300 = await session.scalar(select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.prodamus_order_id == oid_g1,
+                PaymentReconciliationEvent.issue_type == "refund_partial_review",
+            ))
+            self.assertIsNotNone(ev_g300)
+            self.assertEqual(ev_g300.status, "open")
+            ev_g300_id = ev_g300.id
+            await payment_integrity.resolve_reconciliation_event(
+                session, event_id=ev_g300_id, admin_id=admin_id, new_status="resolved_ignored", note="Закрыт частичный 300"
+            )
+            await session.commit()
+            # Access (+60d) and referrer balance (650) untouched
+            self.assertGreater((await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_gr))).end_date, msk_now() + timedelta(days=58))
+            self.assertEqual((await session.get(User, ref_gr)).referral_balance, 650)
+
+        bot.sent_messages.clear()
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            # Repeat closed 300 -> deduplicated
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "300.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+            self.assertEqual(len(bot.sent_messages), 0)
+
+            # Changed partial 600 -> recorded as OPEN
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "600.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+            self.assertEqual(len([m for m in bot.sent_messages if m.chat.id == admin_id]), 1)
+            bot.sent_messages.clear()
+
+            # Subsequent FULL refund 1000 on oid_g1 -> MUST execute despite closed 300 & open 600!
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "1000.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+
+        async with async_session_maker() as session:
+            sub_gr = await session.scalar(select(UserSubscription).where(UserSubscription.user_id == u_gr))
+            self.assertGreater(sub_gr.end_date, msk_now() + timedelta(days=27))
+            self.assertLess(sub_gr.end_date, msk_now() + timedelta(days=33))
+            self.assertTrue(sub_gr.auto_renewal)
+            self.assertEqual((await session.get(User, ref_gr)).referral_balance, 150)
+            g1 = await session.scalar(select(SubscriptionGrant).where(SubscriptionGrant.prodamus_order_id == oid_g1))
+            self.assertEqual(g1.status, "refunded")
+            self.assertEqual((await session.scalar(select(PaymentIntent).where(PaymentIntent.token == tok_gr))).status, "refunded")
+            # Full review resolved, open 600 partial superseded, closed 300 untouched
+            open_g1_partials = (await session.scalars(select(PaymentReconciliationEvent).where(
+                PaymentReconciliationEvent.prodamus_order_id == oid_g1,
+                PaymentReconciliationEvent.issue_type == "refund_partial_review",
+                PaymentReconciliationEvent.status == "open",
+            ))).all()
+            self.assertEqual(len(open_g1_partials), 0)
+            self.assertEqual((await session.get(PaymentReconciliationEvent, ev_g300_id)).status, "resolved_ignored")
+            self.assertEqual(
+                (await session.scalar(select(PaymentReconciliationEvent).where(
+                    PaymentReconciliationEvent.prodamus_order_id == oid_g1,
+                    PaymentReconciliationEvent.issue_type == "refund_review",
+                ))).status,
+                "resolved_refunded",
+            )
+        self.assertTrue(any("остальные оплаченные периоды доступа сохранены" in m.text.lower() for m in bot.sent_messages if m.chat.id == u_gr))
+        bot.sent_messages.clear()
+
+        # Duplicate full & stale partial after full refund -> idempotent, grant stays refunded!
+        with patch.object(prodamus_webhooks, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "1000.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+            await prodamus_webhooks.process_prodamus_payment({
+                "order_id": oid_g1, "order_num": f"pi_{tok_gr}", "sum": "450.00", "currency": "rub",
+                "payment_status": "refunded",
+            }, bot=bot)
+        self.assertEqual(len(bot.sent_messages), 0)
+        async with async_session_maker() as session:
+            self.assertEqual((await session.scalar(select(SubscriptionGrant).where(SubscriptionGrant.prodamus_order_id == oid_g1))).status, "refunded")
+            self.assertEqual((await session.get(User, ref_gr)).referral_balance, 150)
+
+        # =====================================================================
+        # 3. Legacy closed refund_partial_review occupying refund:prodamus:{oid}
+        #    + unmatched refund duplicate vs amount change
+        # =====================================================================
+        u_leg = self._uid()
+        leg_oid = f"leg_part_{secrets.token_hex(4)}"
+        async with async_session_maker() as session:
+            session.add(User(id=u_leg, first_name="LegacyPartial", subscription_end=now + timedelta(days=30)))
+            session.add(UserSubscription(
+                user_id=u_leg, plan_id=plan_ng, start_date=now, end_date=now + timedelta(days=30),
+                auto_renewal=False, payment_provider="Prodamus",
+            ))
+            session.add(SubscriptionGrant(
+                user_id=u_leg, plan_id=plan_ng, payment_key=f"prodamus:{leg_oid}", provider="prodamus",
+                prodamus_order_id=leg_oid, amount=1000.0, currency="RUB",
+                granted_start_at=now, granted_end_at=now + timedelta(days=30),
+                granted_seconds=30 * 86400, status="partially_refunded", created_at=now,
+            ))
+            session.add(PaymentReconciliationEvent(
+                provider="prodamus", issue_type="refund_partial_review",
+                event_dedup_key=f"refund:prodamus:{leg_oid}",
+                status="resolved_ignored", user_id=u_leg, plan_id=plan_ng,
+                provider_payment_id=leg_oid, prodamus_order_id=leg_oid,
+                amount=300.0, currency="RUB", details="Legacy closed partial",
+            ))
+            await session.commit()
+
+        async with async_session_maker() as session:
+            dup_leg = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=leg_oid, user_id=u_leg, prodamus_order_id=leg_oid, amount=300.0,
+            )
+            self.assertTrue(dup_leg["already_processed"])
+
+            chg_leg = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=leg_oid, user_id=u_leg, prodamus_order_id=leg_oid, amount=500.0,
+            )
+            self.assertFalse(chg_leg["already_processed"])
+            self.assertTrue(chg_leg["manual_review"])
+            self.assertEqual(chg_leg["issue_type"], "refund_partial_review")
+
+            full_leg = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=leg_oid, user_id=u_leg, prodamus_order_id=leg_oid, amount=1000.0,
+            )
+            await session.commit()
+            self.assertFalse(full_leg["already_processed"])
+            self.assertFalse(full_leg["manual_review"])
+            self.assertTrue(full_leg["access_revoked"])
+            self.assertEqual((await session.scalar(select(SubscriptionGrant).where(SubscriptionGrant.prodamus_order_id == leg_oid))).status, "refunded")
+            full_leg_dup = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=leg_oid, user_id=u_leg, prodamus_order_id=leg_oid, amount=1000.0,
+            )
+            self.assertTrue(full_leg_dup["already_processed"])
+
+            # Unmatched refund: duplicate vs changed amount after closed
+            unm_oid = f"unm_chg_{secrets.token_hex(4)}"
+            u1 = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=unm_oid, prodamus_order_id=unm_oid, amount=300.0,
+            )
+            self.assertFalse(u1["already_processed"])
+            self.assertTrue(u1["manual_review"])
+            u1_dup = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=unm_oid, prodamus_order_id=unm_oid, amount=300.0,
+            )
+            self.assertTrue(u1_dup["already_processed"])
+            await payment_integrity.resolve_reconciliation_event(
+                session, event_id=u1["reconciliation_id"], admin_id=admin_id, new_status="resolved_ignored", note="Закрыт"
+            )
+            u2 = await payment_integrity.process_payment_refund(
+                session, provider="prodamus", payment_key=unm_oid, prodamus_order_id=unm_oid, amount=1000.0,
+            )
+            await session.commit()
+            self.assertFalse(u2["already_processed"])
+            self.assertTrue(u2["manual_review"])
+            self.assertNotEqual(u2["reconciliation_id"], u1["reconciliation_id"])
