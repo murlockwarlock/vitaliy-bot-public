@@ -1041,10 +1041,10 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             )
             st = AsyncMock()
             await barrier.wait()
-            with patch("handlers._send_subscription_info", new=AsyncMock()):
-                await handlers.process_user_promo_code(msg, st, bot)
+            await handlers.process_user_promo_code(msg, st, bot)
 
-        await asyncio.gather(activate(u1), activate(u2))
+        with patch("handlers._send_subscription_info", new=AsyncMock()):
+            await asyncio.gather(activate(u1), activate(u2))
 
         async with async_session_maker() as session:
             promo = await session.scalar(select(PromoCode).where(PromoCode.code == code))
@@ -2599,7 +2599,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             form_err = FormData()
             for k, v in _independent_flatten_form(mp_payload):
                 form_err.add_field(k, v)
-            with patch.object(prodamus_webhooks, "process_prodamus_payment", side_effect=RuntimeError("db_down")):
+            with patch.object(prodamus_webhooks, "_dispatch_prodamus_event", side_effect=RuntimeError("db_down")):
                 resp_500 = await client.post("/webhooks/prodamus", data=form_err, headers={"Sign": mp_sig})
                 self.assertEqual(resp_500.status, 500)
             async with async_session_maker() as session:
@@ -3461,20 +3461,24 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             await session.commit()
 
         # 1. M9: Non-JSON error text from Prodamus setActivity MUST return False -> auto_renewal stays True, client & admin notified!
-        fake_resp = SimpleNamespace(
-            status=200,
-            text=AsyncMock(return_value="subscription 983801 completed, data modification is prohibited"),
-            __aenter__=AsyncMock(return_value=None),
-            __aexit__=AsyncMock(return_value=False),
-        )
-        fake_resp.__aenter__.return_value = fake_resp
-        fake_sess = SimpleNamespace(
-            post=lambda *a, **kw: fake_resp,
-            __aenter__=AsyncMock(return_value=None),
-            __aexit__=AsyncMock(return_value=False),
-        )
-        fake_sess.__aenter__.return_value = fake_sess
-        with patch.object(handlers, "ClientSession", return_value=fake_sess), \
+        class _FakeProdamusResp:
+            status = 200
+            async def text(self):
+                return "subscription 983801 completed, data modification is prohibited"
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeClientSession:
+            def post(self, *a, **kw):
+                return _FakeProdamusResp()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        with patch.object(handlers, "ClientSession", return_value=_FakeClientSession()), \
              patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):
             cb_ren = SimpleNamespace(
                 from_user=SimpleNamespace(id=user_id, first_name="КомплексКлиент", username=None),
@@ -3487,6 +3491,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await session.scalar(select(UserSubscription).where(UserSubscription.user_id == user_id))).auto_renewal)
         self.assertIn("администратор уже уведомлён", cb_ren.answer.call_args.args[0].lower())
         self.assertTrue(any("не удалось отключить автопродление" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
+        self.assertTrue(any("data modification is prohibited" in m.text.lower() for m in bot.sent_messages if m.chat.id == admin_id))
         bot.sent_messages.clear()
 
         # 2. M8: Landing webhook paid -> refunded -> paid stays refunded + alerts admin (does NOT notify user as paid!)
@@ -3597,7 +3602,7 @@ class PaymentContourAuditTests(unittest.IsolatedAsyncioTestCase):
         # 5. L3: pre_checkout DB crash answers ok=False + alerts admins!
         pcq_crash = SimpleNamespace(
             id="pcq_crash_1", from_user=SimpleNamespace(id=user_id),
-            invoice_payload="token_1_100", currency="RUB", total_amount=10000,
+            invoice_payload="pi_crash_tok_123", currency="RUB", total_amount=10000,
         )
         with patch.object(handlers, "async_session_maker", side_effect=RuntimeError("db_boom")), \
              patch.object(handlers, "get_all_admin_ids", new=AsyncMock(return_value=[admin_id])):

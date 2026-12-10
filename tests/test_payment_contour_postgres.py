@@ -405,10 +405,10 @@ class PaymentContourPostgresTests(unittest.IsolatedAsyncioTestCase):
                 answer=AsyncMock(),
             )
             await barrier.wait()
-            with patch("handlers._send_subscription_info", new=AsyncMock()):
-                await handlers.process_user_promo_code(msg, AsyncMock(), bot)
+            await handlers.process_user_promo_code(msg, AsyncMock(), bot)
 
-        await asyncio.gather(*[worker(uid) for uid in user_ids])
+        with patch("handlers._send_subscription_info", new=AsyncMock()):
+            await asyncio.gather(*[worker(uid) for uid in user_ids])
 
         async with self.session_maker() as session:
             promo = await session.scalar(select(PromoCode).where(PromoCode.code == code))
