@@ -673,15 +673,12 @@ async def test_ai005_crisis_alerts_marker_html_fallback_truncation_and_strict_re
         assert len(sent_txt) <= 4096
 
         # Admin card for safety handler with empty recipients must NOT claim "Все администраторы"
-        cb = _make_callback(authorized_admin, f"admin_auto_view_{h_empty_id}", bot=bot)
-        await automation_admin._show_handler_card(cb, h_empty_id)
-        card_text = (
-            cb.message.edit_text.call_args[0][0]
-            if cb.message.edit_text.called
-            else cb.answer.call_args[0][0]
-        )
+        card_event = MagicMock(spec=Message)
+        card_event.answer = AsyncMock()
+        await automation_admin._show_handler_card(card_event, h_empty_id)
+        card_text = card_event.answer.call_args[0][0]
         assert "Все администраторы" not in card_text
-        assert "Не назначены" in card_text
+        assert "не выбраны" in card_text
     finally:
         async with async_session_maker() as session:
             await session.execute(
