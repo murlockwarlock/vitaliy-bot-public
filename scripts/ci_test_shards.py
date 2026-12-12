@@ -322,9 +322,23 @@ def _summary_counts(output: str) -> dict[str, int]:
 
 
 def _run_and_require_all(cmd: list[str], expected: int, label: str) -> int:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    output = proc.stdout + proc.stderr
-    print(output, end="")
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        lines.append(line)
+    proc.wait()
+    output = "".join(lines)
     if proc.returncode != 0:
         return proc.returncode
     counts = _summary_counts(output)
@@ -332,9 +346,10 @@ def _run_and_require_all(cmd: list[str], expected: int, label: str) -> int:
         print(
             f"{label} did not execute the exact collection: expected={expected}, counts={counts}",
             file=sys.stderr,
+            flush=True,
         )
         return 1
-    print(f"{label}: verified {counts['passed']} passed tests with no skipped or deselected tests")
+    print(f"{label}: verified {counts['passed']} passed tests with no skipped or deselected tests", flush=True)
     return 0
 
 
@@ -414,9 +429,21 @@ def main() -> int:
         return 1
     print(
         f"Running SQLite shard {args.shard}/{args.total_shards}: "
-        f"{len(_files_from_nodes(set(selected)))} files, {expected} tests"
+        f"{len(_files_from_nodes(set(selected)))} files, {expected} tests",
+        flush=True,
     )
-    cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-m", f"not {POSTGRES_EXPRESSION}", *selected]
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-v",
+        "-rs",
+        "-o",
+        "faulthandler_timeout=120",
+        "-m",
+        f"not {POSTGRES_EXPRESSION}",
+        *selected,
+    ]
     return _run_and_require_all(cmd, expected, f"SQLite shard {args.shard}/{args.total_shards}")
 
 
