@@ -26,9 +26,20 @@ COLOCATED_TEST_GROUPS = (
 # The v5 file is large enough to dominate a runner; its tests are isolated
 # unittest cases, so splitting its collected nodes keeps the suite balanced.
 SPLIT_TEST_FILES = {
-    "tests/test_v5_behavioral.py": 2,
+    "tests/test_v5_behavioral.py": 3,
+    "tests/test_v6_ai_dialogue.py": 3,
+    "tests/test_journal_feature.py": 3,
+    "tests/test_v8_behavioral_e2e.py": 3,
+    "tests/test_button_management.py": 3,
+}
+# Per-test runtime weight multipliers reflecting measured SQLite CI duration
+# (heavy DB-reset behavioral suites and subprocess collection verification).
+FILE_NODE_WEIGHT_MULTIPLIER = {
+    "tests/test_v5_behavioral.py": 4,
+    "tests/test_v6_ai_dialogue.py": 3,
     "tests/test_journal_feature.py": 2,
     "tests/test_v8_behavioral_e2e.py": 2,
+    "tests/test_ci_optimization.py": 15,
 }
 
 
@@ -167,29 +178,28 @@ def get_shard_selectors(
             _nodes_for_file(complete_collection, path) <= selected_nodes for path in selected
         )
         if group_is_complete:
-            units.append((selected, sum(os.path.getsize(path) for path in selected)))
+            units.append((selected, max(1, len(group_nodes))))
         else:
-            per_node_weight = max(1, sum(os.path.getsize(path) for path in selected) // max(1, len(group_nodes)))
-            units.extend(((node,), per_node_weight) for node in sorted(group_nodes))
+            units.extend(((node,), 1) for node in sorted(group_nodes))
         grouped_paths.update(selected)
 
     for path in sqlite_files:
         if path in grouped_paths:
             continue
         split_count = SPLIT_TEST_FILES.get(path)
+        node_mult = FILE_NODE_WEIGHT_MULTIPLIER.get(path, 1)
         nodes = [node for node in sqlite_nodes if node.split("::", 1)[0] == path]
         if not split_count:
             file_is_complete = _nodes_for_file(complete_collection, path) <= selected_nodes
             if file_is_complete:
-                units.append(((path,), os.path.getsize(path)))
+                units.append(((path,), max(1, len(nodes) * node_mult)))
             else:
-                per_node_weight = max(1, os.path.getsize(path) // max(1, len(nodes)))
-                units.extend(((node,), per_node_weight) for node in sorted(nodes))
+                units.extend(((node,), node_mult) for node in sorted(nodes))
             continue
         chunk_size = (len(nodes) + split_count - 1) // split_count
         for offset in range(0, len(nodes), chunk_size):
             chunk = tuple(nodes[offset : offset + chunk_size])
-            units.append((chunk, max(1, os.path.getsize(path) * len(chunk) // len(nodes))))
+            units.append((chunk, max(1, len(chunk) * node_mult)))
 
     shards: list[list[str]] = [[] for _ in range(total_shards)]
     shard_weights = [0] * total_shards
