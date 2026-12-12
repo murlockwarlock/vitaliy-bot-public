@@ -27,6 +27,8 @@ COLOCATED_TEST_GROUPS = (
 # unittest cases, so splitting its collected nodes keeps the suite balanced.
 SPLIT_TEST_FILES = {
     "tests/test_v5_behavioral.py": 2,
+    "tests/test_journal_feature.py": 2,
+    "tests/test_v8_behavioral_e2e.py": 2,
 }
 
 
@@ -276,19 +278,21 @@ def verify_collection_coverage(
     ]
     shards = get_shard_selectors(total_shards, sqlite_nodes_ordered, all_sqlite_nodes=sqlite_nodes)
     assigned_nodes: set[str] = set()
+    shard_counts: list[int] = []
     for index, shard in enumerate(shards, start=1):
         shard_nodes = collect_node_ids(tests_dir, f"not {POSTGRES_EXPRESSION}", shard)
         duplicate = assigned_nodes.intersection(shard_nodes)
         if duplicate:
             return False, f"Shard {index} overlaps previous shard: {sorted(duplicate)[:5]}"
         assigned_nodes.update(shard_nodes)
+        shard_counts.append(len(shard_nodes))
     if assigned_nodes != regression_nodes:
         return False, "Not every SQLite test node is assigned to exactly one shard"
 
     audit_ok, audit_message = audit_postgres_tests(tests_dir)
     if not audit_ok:
         return False, audit_message
-    shard_summary = ", ".join(f"{len(collect_node_ids(tests_dir, f'not {POSTGRES_EXPRESSION}', shard))} tests" for shard in shards)
+    shard_summary = ", ".join(f"{count} tests" for count in shard_counts)
     return True, (
         f"Collection is exact: {len(all_nodes)} tests = {len(regression_nodes)} SQLite regression + "
         f"{len(preflight_nodes)} preflight + {len(pg_nodes)} PostgreSQL; "

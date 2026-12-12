@@ -2393,9 +2393,9 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
                 claim_stmt = dialect_upsert(session, AiDisclaimerClaim).values(
                     user_id=uid,
-                    version=1,
-                    accepted_at=msk_now(),
-                ).on_conflict_do_nothing(index_elements=["user_id", "version"])
+                    status="claimed",
+                    claimed_at=msk_now(),
+                ).on_conflict_do_nothing(index_elements=["user_id"])
                 await session.execute(claim_stmt)
                 await session.execute(claim_stmt)
                 await session.commit()

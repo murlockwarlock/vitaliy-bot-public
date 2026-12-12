@@ -967,62 +967,71 @@ async def _process_ai_automation_and_clean_text(
     alert_metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
     clean_visible_text, payloads, invalid_block_count = extract_service_data(raw_text)
-    if user_id is None:
+    if user_id is None or (not payloads and not invalid_block_count):
         return clean_visible_text
     effective_bot = bot or get_active_bot()
     base_metadata = dict(alert_metadata or {})
     base_metadata["user_text"] = user_text or base_metadata.get("user_text") or ""
-    for payload in payloads:
-        try:
-            apply_res = await apply_automation_data(
-                session,
-                user_id=user_id,
-                dialogue_id=dialogue_id,
-                scope=scope,
-                topic_slug=topic_slug,
-                payload=payload,
-            )
-            crisis_event = any(
-                str(event).strip().lower() == "crisis_detected"
-                for event in apply_res.events
-            )
-            if crisis_event:
-                await mark_crisis_detected(session, user_id)
-            await session.commit()
-            if effective_bot and (apply_res.events or apply_res.current_step):
-                metadata = dict(base_metadata)
-                for key, value in (apply_res.metadata or {}).items():
-                    if str(key) not in _PROTECTED_ALERT_METADATA_KEYS:
-                        metadata[key] = value
-                metadata["user_text"] = user_text or base_metadata.get("user_text") or ""
-                schedule_automation_events(
-                    effective_bot,
+
+    async def _run_with_session(active_session) -> None:
+        for payload in payloads:
+            try:
+                apply_res = await apply_automation_data(
+                    active_session,
                     user_id=user_id,
                     dialogue_id=dialogue_id,
                     scope=scope,
                     topic_slug=topic_slug,
-                    events=apply_res.events,
-                    current_step=apply_res.current_step,
-                    metadata=metadata,
+                    payload=payload,
                 )
-        except Exception as exc:
-            logger.warning(
-                "Error applying automation data for user_id=%s error_type=%s trace_id=%s",
-                user_id,
-                type(exc).__name__,
-                get_trace_id(),
+                crisis_event = any(
+                    str(event).strip().lower() == "crisis_detected"
+                    for event in apply_res.events
+                )
+                if crisis_event:
+                    await mark_crisis_detected(active_session, user_id)
+                await active_session.commit()
+                if effective_bot and (apply_res.events or apply_res.current_step):
+                    metadata = dict(base_metadata)
+                    for key, value in (apply_res.metadata or {}).items():
+                        if str(key) not in _PROTECTED_ALERT_METADATA_KEYS:
+                            metadata[key] = value
+                    metadata["user_text"] = user_text or base_metadata.get("user_text") or ""
+                    schedule_automation_events(
+                        effective_bot,
+                        user_id=user_id,
+                        dialogue_id=dialogue_id,
+                        scope=scope,
+                        topic_slug=topic_slug,
+                        events=apply_res.events,
+                        current_step=apply_res.current_step,
+                        metadata=metadata,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Error applying automation data for user_id=%s error_type=%s trace_id=%s",
+                    user_id,
+                    type(exc).__name__,
+                    get_trace_id(),
+                )
+        if effective_bot and invalid_block_count:
+            await active_session.commit()
+            schedule_automation_events(
+                effective_bot,
+                user_id=user_id,
+                dialogue_id=dialogue_id,
+                scope=scope,
+                topic_slug=topic_slug,
+                events=("parse_failed",),
+                metadata=base_metadata,
             )
-    if effective_bot and invalid_block_count:
-        await session.commit()
-        schedule_automation_events(
-            effective_bot,
-            user_id=user_id,
-            dialogue_id=dialogue_id,
-            scope=scope,
-            topic_slug=topic_slug,
-            events=("parse_failed",),
-            metadata=base_metadata,
-        )
+
+    if session is None:
+        from database import async_session_maker as db_session_maker
+        async with db_session_maker() as own_session:
+            await _run_with_session(own_session)
+    else:
+        await _run_with_session(session)
     return clean_visible_text
 
 
@@ -1886,53 +1895,50 @@ async def get_ai_response_for_topic(
                 res_finish_reason = getattr(ai_res, "finish_reason", None)
                 res_diagnostics = getattr(ai_res, "diagnostics", None)
 
-            async with async_session_maker() as post_session:
-                clean_text = await _process_ai_automation_and_clean_text(
-                    post_session,
-                    raw_text=raw_text,
-                    user_id=user_id,
-                    dialogue_id=active_dialogue_id,
-                    scope="topic" if active_topic_slug else "main",
-                    topic_slug=active_topic_slug,
-                    bot=bot,
-                    user_text=alert_user_text or user_prompt,
-                    alert_metadata=alert_metadata,
-                )
-                safe_fields = _build_safe_ai_log_fields(
-                    scenario="chat",
-                    messages=messages,
-                    prompt_text=user_prompt,
-                    raw_response=raw_text,
-                    clean_text=clean_text,
-                    provider_response_payload=payload_str,
-                    http_status=res_http_status,
-                    finish_reason=res_finish_reason,
-                    diagnostics=res_diagnostics,
-                )
-                log_id_ok = await record_ai_attempt_log(
-                    session=post_session,
-                    user_id=user_id,
-                    dialogue_id=active_dialogue_id,
-                    topic_slug=active_topic_slug,
-                    request_type="chat",
-                    provider=used_provider,
-                    model=used_model,
-                    status="success",
-                    latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
-                    clean_text=safe_fields["clean_text"],
-                    raw_response=safe_fields["raw_response"],
-                    request_capture=safe_fields["request_capture"],
-                    provider_response_payload=safe_fields["provider_response_payload"],
-                    http_status=res_http_status,
-                    finish_reason=res_finish_reason,
-                    diagnostics=safe_fields["diagnostics"],
-                    request_group_id=request_group_id,
-                    attempt_no=used_attempt_no,
-                    attempt_role=used_role,
-                    enforce_allowlist=not capture_raw,
-                )
-                await post_session.commit()
+            clean_text = await _process_ai_automation_and_clean_text(
+                None,
+                raw_text=raw_text,
+                user_id=user_id,
+                dialogue_id=active_dialogue_id,
+                scope="topic" if active_topic_slug else "main",
+                topic_slug=active_topic_slug,
+                bot=bot,
+                user_text=alert_user_text or user_prompt,
+                alert_metadata=alert_metadata,
+            )
+            safe_fields = _build_safe_ai_log_fields(
+                scenario="chat",
+                messages=messages,
+                prompt_text=user_prompt,
+                raw_response=raw_text,
+                clean_text=clean_text,
+                provider_response_payload=payload_str,
+                http_status=res_http_status,
+                finish_reason=res_finish_reason,
+                diagnostics=res_diagnostics,
+            )
+            log_id_ok = await record_ai_attempt_log(
+                user_id=user_id,
+                dialogue_id=active_dialogue_id,
+                topic_slug=active_topic_slug,
+                request_type="chat",
+                provider=used_provider,
+                model=used_model,
+                status="success",
+                latency_ms=latency_ms,
+                prompt_summary=safe_fields["prompt_summary"],
+                clean_text=safe_fields["clean_text"],
+                raw_response=safe_fields["raw_response"],
+                request_capture=safe_fields["request_capture"],
+                provider_response_payload=safe_fields["provider_response_payload"],
+                http_status=res_http_status,
+                finish_reason=res_finish_reason,
+                diagnostics=safe_fields["diagnostics"],
+                request_group_id=request_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                enforce_allowlist=not capture_raw,
+            )
 
             _log_ai_attempt_telemetry(
                 scenario=f"chat:{active_topic_slug or 'main'}",
@@ -2707,8 +2713,7 @@ async def generate_journal_daily_summary(
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                preview_clean = extract_service_data(raw_text)[0]
-                if not preview_clean.strip():
+                if not raw_text.strip():
                     raise EmptyAIResponseError(f"{primary_prov} returned empty journal summary")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
@@ -2798,8 +2803,7 @@ async def generate_journal_daily_summary(
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
                         raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                        preview_clean = extract_service_data(raw_text)[0]
-                        if not preview_clean.strip():
+                        if not raw_text.strip():
                             raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal summary")
                         used_provider = fallback_provider
                         used_model = fallback_model
@@ -3188,8 +3192,7 @@ async def generate_journal_dynamics_analysis(
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                preview_clean = extract_service_data(raw_text)[0]
-                if not preview_clean.strip():
+                if not raw_text.strip():
                     raise EmptyAIResponseError(f"{primary_prov} returned empty journal dynamics response")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
@@ -3280,8 +3283,7 @@ async def generate_journal_dynamics_analysis(
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
                         raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                        preview_clean = extract_service_data(raw_text)[0]
-                        if not preview_clean.strip():
+                        if not raw_text.strip():
                             raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal dynamics response")
                         used_provider = fallback_provider
                         used_model = fallback_model
@@ -3465,6 +3467,10 @@ async def generate_journal_dynamics_analysis(
 
                 await _stop_journal_heartbeat(heartbeat_task)
                 heartbeat_task = None
+                if not clean_text.strip():
+                    await finalize_journal_ai_operation_failure(post_session, op_id, op_owner_token)
+                    finalized_flag = True
+                    return False, "⚠️ Не удалось сформировать анализ динамики. Попробуйте позже."
                 finalized = await finalize_journal_ai_operation_success(
                     post_session, op_id, op_owner_token, clean_text
                 )
@@ -3760,8 +3766,7 @@ async def generate_journal_quick_note_analysis(
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                preview_clean = extract_service_data(raw_text)[0]
-                if not preview_clean.strip():
+                if not raw_text.strip():
                     raise EmptyAIResponseError("Empty AI response text for quick note")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
@@ -3857,8 +3862,7 @@ async def generate_journal_quick_note_analysis(
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
                         raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                        preview_clean = extract_service_data(raw_text)[0]
-                        if not preview_clean.strip():
+                        if not raw_text.strip():
                             raise EmptyAIResponseError("Empty AI fallback response text for quick note")
                         used_provider = fallback_provider
                         used_model = fallback_model
@@ -4049,6 +4053,13 @@ async def generate_journal_quick_note_analysis(
                 await post_session.commit()
                 await _stop_journal_heartbeat(heartbeat_task)
                 heartbeat_task = None
+                if not clean_text.strip():
+                    await finalize_journal_ai_operation_failure(post_session, op_id, op_owner_token)
+                    finalized_flag = True
+                    return QuickNoteAiResult(
+                        status="failed",
+                        text="⚠️ Не удалось разобрать запись сейчас. Попробуй повторить запрос чуть позже.",
+                    )
                 finalized = await finalize_journal_ai_operation_success(
                     post_session, op_id, op_owner_token, clean_text
                 )

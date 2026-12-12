@@ -356,10 +356,10 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         uid_t = 9200103
         await self._create_user(uid_t)
         async with async_session_maker() as session:
-            ts = TestSet(slug="pkg2_test_set", title="Pkg2 Test", is_active=True)
+            ts = TestSet(slug="pkg2_test_set", title="Pkg2 Test", is_enabled=True)
             session.add(ts)
             await session.flush()
-            session.add(TestQuestion(test_set_id=ts.id, question_text="Как дела?", order_num=1, is_active=True))
+            session.add(TestQuestion(test_set_id=ts.id, text="Как дела?", order_num=1, is_active=True))
             att = TestAttempt(user_id=uid_t, test_set_id=ts.id, purpose="standalone", status="in_progress", answers="[]")
             session.add(att)
             await session.flush()
@@ -823,9 +823,10 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error_reporting.classify_external_error(asyncio.TimeoutError())[0], "timeout")
 
         # Cooldown NOT consumed when admin dispatch fails, then consumed on success + recovery alert sent once
+        error_reporting.reset_alert_cooldowns_for_tests()
         fail_bot = AsyncMock()
         fail_bot.send_message = AsyncMock(side_effect=RuntimeError("tg down"))
-        with patch("error_reporting.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
+        with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
             await error_reporting.send_terminal_ai_failure_alert(
                 bot=fail_bot,
                 primary_provider="OpenAI",
@@ -851,7 +852,7 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
                 bot=ok_bot, provider="OpenAI", model="gpt-4o", request_type="chat"
             )
             self.assertEqual(ok_bot.send_message.await_count, 2)
-            self.assertIn("восстановлена", ok_bot.send_message.await_args_list[-1].args[1].lower())
+            self.assertIn("восстановлен", ok_bot.send_message.await_args_list[-1].args[1].lower())
 
     # ------------------------------------------------------------------
     # AI-044 / AI-045 / AI-046 / AI-047 / AI-048
