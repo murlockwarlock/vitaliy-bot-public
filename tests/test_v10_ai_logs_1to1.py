@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import uuid
 import zipfile
 import pytest
@@ -640,7 +641,8 @@ async def test_ai_runtime_automation_stripping_and_structured_logging():
     )
 
     mock_bot = AsyncMock()
-    with patch("ai_integration._generate_chat_response", AsyncMock(return_value=mock_res)):
+    with patch.dict(os.environ, {"AI_LOG_CAPTURE_CONTENT": "1"}), \
+         patch("ai_integration._generate_chat_response", AsyncMock(return_value=mock_res)):
         visible_text = await get_ai_response_for_topic(
             user_id=test_user_id,
             user_prompt="Привет!",

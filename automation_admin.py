@@ -495,11 +495,19 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
         "send_user_message": "Отправить сообщение пользователю",
         "set_metadata": "Обновить метаданные диалога",
     }.get(handler.action_type, handler.action_type)
+    from automation_events import SAFETY_ALERT_EVENTS
+    is_safety_handler = (handler.event_name or "").strip().lower() in SAFETY_ALERT_EVENTS
     if handler.recipient_ids_json is None:
-        recipient_desc = "Все администраторы"
+        recipient_desc = (
+            "⚠️ не выбраны (алерты безопасности не рассылаются без получателей)"
+            if is_safety_handler
+            else "Все администраторы"
+        )
     else:
         recipient_ids = sorted(_parse_recipient_input(handler.recipient_ids_json))
-        recipient_desc = ", ".join(str(item) for item in recipient_ids) if recipient_ids else "не выбраны"
+        recipient_desc = ", ".join(str(item) for item in recipient_ids) if recipient_ids else (
+            "⚠️ не выбраны (уведомления не будут доставляться)" if is_safety_handler else "не выбраны"
+        )
 
     try:
         payload_data = json.loads(handler.action_payload_json or "{}")
@@ -983,7 +991,11 @@ async def process_handler_action_text_input(message: Message, state: FSMContext)
         hid = handler.id
 
     await state.clear()
-    await message.answer(f"✅ Обработчик «{html.escape(name)}» успешно создан и активирован!")
+    await message.answer(
+        f"✅ Обработчик «{html.escape(name)}» создан и активирован!\n"
+        f"⚠️ Не забудьте назначить уполномоченных получателей в карточке ниже — без них уведомления безопасности не отправляются.",
+        parse_mode="HTML",
+    )
     await _show_handler_card(message, hid)
 
 
@@ -1021,6 +1033,20 @@ async def admin_automation_stage_stats(callback: CallbackQuery):
             )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Меню автоматизаций", callback_data="automation_menu")]])
+    rendered_stats = "\n".join(text_lines)
+    if len(rendered_stats) > 3900:
+        from admin_html_preview import truncate_html_preview
+
+        rendered_stats = truncate_html_preview(
+            rendered_stats,
+            max_length=3900,
+            suffix="\n\n<i>... (список этапов усечён под лимит Telegram)</i>",
+        )
     if callback.message:
-        await callback.message.edit_text("\n".join(text_lines), reply_markup=kb, parse_mode="HTML")
+        await callback.message.edit_text(rendered_stats, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

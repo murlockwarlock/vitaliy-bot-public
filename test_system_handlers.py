@@ -604,6 +604,24 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
         selected = json_loads(selected_vars, [])
         input_mode = test_set.interpretation_input_mode
 
+        raw_answer_texts = [
+            str(item.get("answer", "")).strip()
+            for item in (answers or [])
+            if isinstance(item, dict) and str(item.get("answer", "")).strip()
+        ]
+        if raw_answer_texts:
+            from ai_integration import _apply_crisis_marker_protection
+            await _apply_crisis_marker_protection(
+                session,
+                user_id=user_id,
+                user_text="\n".join(raw_answer_texts),
+                bot=bot,
+                dialogue_id=dialogue_id or 1,
+                scope="topic" if topic_slug else "main",
+                topic_slug=topic_slug,
+                alert_metadata={"entry": "universal_test_raw_answers", "test_set_id": test_set.id},
+            )
+
         prompt_payload = build_prompt_payload(
             questions,
             answers,
@@ -889,6 +907,18 @@ async def exit_universal_test(callback: CallbackQuery, state: FSMContext, bot: B
 
 @router.message(UniversalTestStates.answering, F.text)
 async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
+    from crisis_safety import handle_incoming_crisis_message
+    if await handle_incoming_crisis_message(
+        bot,
+        user_id=message.from_user.id,
+        chat_id=message.chat.id if getattr(message, "chat", None) else message.from_user.id,
+        user_text=message.text,
+        state=state,
+        scope="main",
+        alert_metadata={"entry": "universal_test_answer"},
+        from_user=message.from_user,
+    ):
+        return
     try:
         next_index, total, answers = await _save_answer(message.from_user.id, message.text, is_text=True)
     except ValueError as exc:
@@ -903,6 +933,7 @@ async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
 @router.message(Command("test"))
 async def preview_test(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
+        await message.answer("⛔️ Доступ запрещён.")
         return
     await start_universal_test(bot, message.from_user.id, state, admin_preview=True)
 
@@ -939,12 +970,15 @@ async def _show_admin_menu(event: CallbackQuery | Message) -> None:
 
 @router.callback_query(F.data == "admin_test_system")
 async def admin_test_menu(callback: CallbackQuery):
-    if await _is_admin(callback.from_user.id):
-        await _show_admin_menu(callback)
+    if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    await _show_admin_menu(callback)
 
 
 async def _toggle(callback: CallbackQuery, attr: str) -> None:
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     async with async_session_maker() as session:
         config = await _config(session)
@@ -984,6 +1018,7 @@ async def toggle_separate(callback: CallbackQuery):
 @router.callback_query(F.data == "admin_test_cycle_mode")
 async def cycle_mode(callback: CallbackQuery):
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     async with async_session_maker() as session:
         config = await _config(session)
@@ -996,6 +1031,7 @@ async def cycle_mode(callback: CallbackQuery):
 
 async def _ask_for_file(callback: CallbackQuery, state: FSMContext, target_state: State, title: str) -> None:
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
     await state.set_state(target_state)
@@ -1037,6 +1073,8 @@ def _question_preview(data: dict):
 @router.message(TestAdminStates.upload_questions)
 async def receive_questions(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔️ Доступ запрещён.")
         return
     try:
         source, filename = await _download_document(message, bot)
@@ -1083,6 +1121,8 @@ async def receive_questions(message: Message, state: FSMContext, bot: Bot):
 @router.message(TestAdminStates.upload_formulas)
 async def receive_formulas(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔️ Доступ запрещён.")
         return
     try:
         source, filename = await _download_document(message, bot)
@@ -1112,6 +1152,7 @@ async def receive_formulas(message: Message, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "admin_test_set_prompt")
 async def ask_result_prompt(callback: CallbackQuery, state: FSMContext):
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
     await state.set_state(TestAdminStates.set_result_prompt)
@@ -1124,6 +1165,8 @@ async def ask_result_prompt(callback: CallbackQuery, state: FSMContext):
 @router.message(TestAdminStates.set_result_prompt)
 async def receive_result_prompt(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔️ Доступ запрещён.")
         return
     prompt = (message.text or "").strip()
     if message.document:
@@ -1153,6 +1196,7 @@ async def receive_result_prompt(message: Message, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "admin_test_set_selected")
 async def ask_selected(callback: CallbackQuery, state: FSMContext):
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
     async with async_session_maker() as session:
@@ -1170,6 +1214,8 @@ async def ask_selected(callback: CallbackQuery, state: FSMContext):
 @router.message(TestAdminStates.set_selected_variables, F.text)
 async def receive_selected(message: Message, state: FSMContext):
     if not await _is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔️ Доступ запрещён.")
         return
     requested = [item.strip() for item in re.split(r"[,;\n]", message.text) if item.strip()]
     async with async_session_maker() as session:
@@ -1191,6 +1237,7 @@ async def receive_selected(message: Message, state: FSMContext):
 @router.callback_query(F.data == "admin_test_preview")
 async def admin_preview(callback: CallbackQuery, state: FSMContext, bot: Bot):
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
     await start_universal_test(bot, callback.from_user.id, state, admin_preview=True)
@@ -1199,6 +1246,8 @@ async def admin_preview(callback: CallbackQuery, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "admin_test_cancel")
 async def cancel_admin_test_action(callback: CallbackQuery, state: FSMContext):
     if not await _is_admin(callback.from_user.id):
+        await state.clear()
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await state.clear()
     await _show_admin_menu(callback)
@@ -1207,6 +1256,7 @@ async def cancel_admin_test_action(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "admin_test_template")
 async def download_template(callback: CallbackQuery):
     if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
     content = (
@@ -1221,3 +1271,8 @@ async def download_template(callback: CallbackQuery):
         BufferedInputFile(content, filename="test_template.csv"),
         caption="Шаблон теста. Формулы можно оставить в этом файле или загрузить отдельно.",
     )
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

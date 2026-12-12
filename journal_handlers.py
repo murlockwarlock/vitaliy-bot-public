@@ -535,6 +535,19 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
         if await state.get_state() != JournalStates.quick_note_input.state:
             return
         if not await check_paid_access(message, bot, topic_slug="journal"):
+            from crisis_safety import handle_incoming_crisis_message
+            await handle_incoming_crisis_message(
+                bot,
+                user_id=user_id,
+                chat_id=message.chat.id,
+                user_text=text,
+                state=state,
+                scope="topic",
+                topic_slug="journal_note",
+                dialogue_id=1,
+                alert_metadata={"journal": "quick_note_unpaid"},
+                from_user=message.from_user,
+            )
             await state.clear()
             return
         data = await state.get_data()
@@ -599,7 +612,7 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
         await message.answer(
             "✅ Запись сохранена.",
             parse_mode="HTML",
-            reply_markup=quick_note_saved_keyboard(note_id, page),
+            reply_markup=None if crisis_triggered_now else quick_note_saved_keyboard(note_id, page),
         )
         if crisis_triggered_now:
             await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
@@ -1311,6 +1324,21 @@ async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> 
 
     if not answer_text:
         await message.answer("Пожалуйста, напиши свой ответ текстом.")
+        return
+
+    from crisis_safety import handle_incoming_crisis_message
+    if await handle_incoming_crisis_message(
+        bot,
+        user_id=user_id,
+        chat_id=chat_id,
+        user_text=answer_text,
+        state=state,
+        scope="main",
+        topic_slug="journal",
+        dialogue_id=1,
+        alert_metadata={"journal": "daily_answer"},
+        from_user=message.from_user,
+    ):
         return
 
     data = await state.get_data()

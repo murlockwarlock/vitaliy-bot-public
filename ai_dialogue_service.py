@@ -4,6 +4,7 @@ import asyncio
 from collections import OrderedDict
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -119,6 +120,22 @@ class TopicContextSnapshot:
     dialogue_id: int
 
 
+_PROFILE_TAG_RE = re.compile(r"</?\s*DATA\b[^>]*>|\[/?\s*DATA\b[^\]]*\]", re.IGNORECASE)
+_PROFILE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+
+def _sanitize_profile_field(value: Any, *, max_len: int) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    text = _PROFILE_TAG_RE.sub(" ", text)
+    text = _PROFILE_CTRL_RE.sub(" ", text)
+    text = " ".join(text.split()).strip()
+    if len(text) > max_len:
+        text = text[:max_len].rstrip()
+    return text
+
+
 def build_ai_user_profile_context(user: User | None) -> str:
     """Canonical user profile context for AI prompts.
 
@@ -133,17 +150,20 @@ def build_ai_user_profile_context(user: User | None) -> str:
         return ""
 
     lines = []
-    effective_name = (getattr(user, 'name', None) or getattr(user, 'first_name', None) or "").strip()
+    effective_name = _sanitize_profile_field(
+        getattr(user, 'name', None) or getattr(user, 'first_name', None) or "",
+        max_len=60,
+    )
     if effective_name:
         lines.append(f"Имя пользователя: {effective_name}")
 
-    gender = getattr(user, 'gender', None)
-    if gender and str(gender).strip():
-        lines.append(f"Пол: {str(gender).strip()}")
+    gender = _sanitize_profile_field(getattr(user, 'gender', None), max_len=30)
+    if gender:
+        lines.append(f"Пол: {gender}")
 
-    age = getattr(user, 'age', None)
-    if age and str(age).strip():
-        lines.append(f"Возраст: {str(age).strip()}")
+    age = _sanitize_profile_field(getattr(user, 'age', None), max_len=16)
+    if age:
+        lines.append(f"Возраст: {age}")
 
     resp_len = getattr(user, 'response_length', 'normal') or 'normal'
     if resp_len in ('short', 'лаконичный'):

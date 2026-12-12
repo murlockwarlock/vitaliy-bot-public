@@ -7,8 +7,11 @@ from typing import Any, Optional
 
 from database import AILog, Base, async_session_maker
 from error_reporting import sanitize_secret_values
+from logging_config import get_trace_id
 
 logger = logging.getLogger("ai_logs")
+
+REDACTED_PRIVATE_CONTENT_NOTICE = "[REDACTED: приватное содержимое скрыто по политике доступа]"
 
 AI_PLATFORM_TELEGRAM = "telegram"
 AI_CONTEXT_MAIN = "main"
@@ -61,8 +64,8 @@ def format_msk(dt: Optional[datetime], fmt: str = "%d.%m %H:%M") -> str:
     return msk_dt.strftime(fmt)
 
 
-def build_ai_attempt_txt_file(log_entry: Any) -> str:
-    """Format full, downloadable raw diagnostic log file matching PsychoBot 1:1 format."""
+def build_ai_attempt_txt_file(log_entry: Any, *, redact_private_content: bool = False) -> str:
+    """Format downloadable diagnostic log file with mandatory secret sanitization and optional content redaction."""
     status = (getattr(log_entry, "status", None) or "success").upper()
     req_group = getattr(log_entry, "request_group_id", None) or "не зафиксирован"
     attempt = getattr(log_entry, "attempt_no", None) or 1
@@ -92,31 +95,37 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
     diagnostics = getattr(log_entry, "diagnostics_json", None) or "не зафиксировано"
     finish_reason = getattr(log_entry, "finish_reason", None) or "не зафиксирован"
 
-    request_payload = getattr(log_entry, "request_payload", None) or "<none>"
-    raw_provider_resp = (
-        getattr(log_entry, "provider_response_payload", None)
-        or getattr(log_entry, "raw_response", None)
-        or "<none>"
-    )
-
-    if status == "ERROR":
-        app_error = f"{error_type}: {error_msg}"
-        clean_text = getattr(log_entry, "clean_text", None) or "не зафиксирован"
+    if redact_private_content:
+        req_payload_content = REDACTED_PRIVATE_CONTENT_NOTICE
+        raw_provider_resp = REDACTED_PRIVATE_CONTENT_NOTICE
+        clean_text = REDACTED_PRIVATE_CONTENT_NOTICE
+        app_error = f"{error_type}: {error_msg}" if status == "ERROR" else "не зафиксировано"
     else:
-        app_error = "не зафиксировано"
-        clean_text = (
-            getattr(log_entry, "clean_text", None)
+        request_payload = getattr(log_entry, "request_payload", None) or "<none>"
+        raw_provider_resp = (
+            getattr(log_entry, "provider_response_payload", None)
             or getattr(log_entry, "raw_response", None)
-            or "не зафиксирован"
+            or "<none>"
         )
 
-    req_payload_content = (
-        request_payload
-        if (request_payload and request_payload.strip() and request_payload != "<none>")
-        else "не зафиксирован"
-    )
+        if status == "ERROR":
+            app_error = f"{error_type}: {error_msg}"
+            clean_text = getattr(log_entry, "clean_text", None) or "не зафиксирован"
+        else:
+            app_error = "не зафиксировано"
+            clean_text = (
+                getattr(log_entry, "clean_text", None)
+                or getattr(log_entry, "raw_response", None)
+                or "не зафиксирован"
+            )
 
-    return (
+        req_payload_content = (
+            request_payload
+            if (request_payload and request_payload.strip() and request_payload != "<none>")
+            else "не зафиксирован"
+        )
+
+    rendered = (
         f"========================================\n"
         f"AI LOG RECORD #{getattr(log_entry, 'id', 0)}\n"
         f"========================================\n\n"
@@ -150,10 +159,11 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
         f"----------------------------------------\n"
         f"{app_error}\n\n"
         f"========================================\n"
-        f"💬 [3] CLEAN TEXT SENT TO USER:\n"
+        f"💬 [4] CLEAN TEXT SENT TO USER:\n"
         f"----------------------------------------\n"
         f"{clean_text}\n"
     )
+    return sanitize_secret_values(rendered)
 
 
 async def record_ai_attempt_log(
@@ -212,14 +222,22 @@ async def record_ai_attempt_log(
         sanitized_prompt_sum = sanitize_secret_values(prompt_summary) if prompt_summary is not None else None
 
         diag_str: Optional[str] = None
-        if diagnostics is not None:
+        trace_id = get_trace_id()
+        effective_diagnostics = diagnostics
+        if trace_id:
+            if isinstance(diagnostics, dict):
+                if "trace_id" not in diagnostics:
+                    effective_diagnostics = {**diagnostics, "trace_id": trace_id}
+            elif diagnostics is None:
+                effective_diagnostics = {"trace_id": trace_id}
+        if effective_diagnostics is not None:
             try:
-                if isinstance(diagnostics, (dict, list)):
-                    diag_str = sanitize_secret_values(json.dumps(diagnostics, ensure_ascii=False, default=str))
+                if isinstance(effective_diagnostics, (dict, list)):
+                    diag_str = sanitize_secret_values(json.dumps(effective_diagnostics, ensure_ascii=False, default=str))
                 else:
-                    diag_str = sanitize_secret_values(str(diagnostics))
+                    diag_str = sanitize_secret_values(str(effective_diagnostics))
             except Exception:
-                diag_str = sanitize_secret_values(str(diagnostics))
+                diag_str = sanitize_secret_values(str(effective_diagnostics))
 
         provider_resp_str: Optional[str] = None
         if provider_response_payload is not None:
