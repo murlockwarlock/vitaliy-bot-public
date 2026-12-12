@@ -675,7 +675,11 @@ async def test_ai005_crisis_alerts_marker_html_fallback_truncation_and_strict_re
         # Admin card for safety handler with empty recipients must NOT claim "Все администраторы"
         cb = _make_callback(authorized_admin, f"admin_auto_view_{h_empty_id}", bot=bot)
         await automation_admin._show_handler_card(cb, h_empty_id)
-        card_text = cb.message.edit_text.call_args[0][0]
+        card_text = (
+            cb.message.edit_text.call_args[0][0]
+            if cb.message.edit_text.called
+            else cb.answer.call_args[0][0]
+        )
         assert "Все администраторы" not in card_text
         assert "Не назначены" in card_text
     finally:
@@ -1062,8 +1066,8 @@ async def test_ai013_ai014_service_tag_stripping_bounds_protected_metadata_and_p
         "[[summary]]Итог дня[[encouraging]]Ты молодец[[focus]]Сон[[metadata_json]]{\"mood\": 4}"
     )
     assert parsed["summary_text"] == "Итог дня"
-    assert parsed["encouraging_text"] == "Ты молодец"
-    assert parsed["focus_text"] == "Сон"
+    assert parsed["encouraging_message"] == "Ты молодец"
+    assert parsed["tomorrow_focus"] == "Сон"
 
     # 3. Bounded merge_metadata & apply_automation_data
     deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": "too_deep"}}}}}}}
