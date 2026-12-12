@@ -6,6 +6,7 @@ import html
 import io
 import json
 import math
+import os
 import re
 import zipfile
 from datetime import datetime, timedelta
@@ -13,6 +14,7 @@ from typing import Any, Optional
 
 from aiogram import F, Router
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import func, or_, select
 
 import keyboards as kb
@@ -27,11 +29,16 @@ from ai_logs import (
 )
 from admin_html_preview import truncate_html_preview
 from admin_roles import AdminPermission, user_has_permission
+from config import should_capture_ai_log_content
 from database import User, async_session_maker
 from error_reporting import sanitize_secret_values
+from logging_config import DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, LOG_DIR
+from worker_supervisor import get_active_background_tasks_count, get_workers_status_snapshot
 
 MAX_EXPORT_AI_LOGS = 500
 MAX_EXPORT_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
+MAX_DIAGNOSTICS_EXPORT_BYTES = 512 * 1024
+MAX_DIAGNOSTICS_RECENT_ERRORS = 50
 
 
 def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
@@ -608,6 +615,493 @@ async def export_ai_logs_package(callback: CallbackQuery):
     await callback.message.answer_document(
         document=input_file,
         caption=f"📦 Логи ИИ: {exported_count} шт.{trunc_note}, период — {AI_LOG_PERIOD_LABELS[period]}{privacy_note}",
+    )
+    await callback.answer()
+
+
+# ==============================================================================
+# AI Diagnostics Dashboard («📊 Диагностика ИИ»)
+# ==============================================================================
+
+AI_DIAG_PERIOD_LABELS = {
+    "24h": "24 часа",
+    "7d": "7 дней",
+    "30d": "30 дней",
+    "all": "всё время",
+}
+
+AI_SCENARIO_LABELS = {
+    "chat": "Диалоги (chat)",
+    "journal_summary": "Дневник: итог дня",
+    "journal_dynamics": "Дневник: динамика",
+    "journal_note": "Дневник: заметка",
+    "session_summary": "Итог сессии",
+    "test_interpretation": "Тесты",
+    "followup": "Догоняющие (followup)",
+    "vision": "Фото (vision)",
+    "transcription": "Аудио (ASR)",
+    "image_generation": "Генерация фото",
+    "image_edit": "Редактирование фото",
+    "standalone": "Разовый вызов",
+}
+
+
+def _diag_period_start(period: str) -> Optional[datetime]:
+    now_utc = datetime.utcnow()
+    if period == "24h":
+        return now_utc - timedelta(hours=24)
+    if period == "7d":
+        return now_utc - timedelta(days=7)
+    if period == "30d":
+        return now_utc - timedelta(days=30)
+    return None
+
+
+def _extract_row_usage_cost(log_entry: AILog) -> tuple[Optional[int], Optional[int], Optional[int], Optional[float]]:
+    p_tok = getattr(log_entry, "prompt_tokens", None)
+    c_tok = getattr(log_entry, "completion_tokens", None)
+    t_tok = getattr(log_entry, "total_tokens", None)
+    cost = getattr(log_entry, "cost_usd", None)
+
+    if p_tok is None or c_tok is None or cost is None:
+        safe_diag = sanitize_diagnostics_allowlist(getattr(log_entry, "diagnostics_json", None))
+        if isinstance(safe_diag, dict):
+            usage = safe_diag.get("usage")
+            if isinstance(usage, dict):
+                if p_tok is None and isinstance(usage.get("prompt_tokens"), int):
+                    p_tok = usage["prompt_tokens"]
+                if c_tok is None and isinstance(usage.get("completion_tokens"), int):
+                    c_tok = usage["completion_tokens"]
+                if t_tok is None and isinstance(usage.get("total_tokens"), int):
+                    t_tok = usage["total_tokens"]
+            if cost is None and isinstance(safe_diag.get("cost_usd"), (int, float)) and not isinstance(safe_diag.get("cost_usd"), bool):
+                cost = float(safe_diag["cost_usd"])
+    if t_tok is None and (p_tok is not None or c_tok is not None):
+        t_tok = (p_tok or 0) + (c_tok or 0)
+    return p_tok, c_tok, t_tok, (float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None)
+
+
+def _compute_percentile(sorted_vals: list[int], pct: float) -> Optional[int]:
+    if not sorted_vals:
+        return None
+    idx = int(math.ceil((pct / 100.0) * len(sorted_vals))) - 1
+    idx = max(0, min(idx, len(sorted_vals) - 1))
+    return sorted_vals[idx]
+
+
+def _collect_log_files_summary() -> dict[str, Any]:
+    total_bytes = 0
+    file_count = 0
+    files_info: list[dict[str, Any]] = []
+    if os.path.isdir(LOG_DIR):
+        try:
+            for fname in sorted(os.listdir(LOG_DIR)):
+                fpath = os.path.join(LOG_DIR, fname)
+                if os.path.isfile(fpath):
+                    size = os.path.getsize(fpath)
+                    total_bytes += size
+                    file_count += 1
+                    files_info.append({"name": fname, "size_bytes": size})
+        except OSError:
+            pass
+    return {
+        "log_dir": LOG_DIR,
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "max_bytes_per_file": DEFAULT_LOG_MAX_BYTES,
+        "backup_count": DEFAULT_LOG_BACKUP_COUNT,
+        "files": files_info[:25],
+    }
+
+
+async def build_ai_diagnostics_snapshot(session, period: str = "24h") -> dict[str, Any]:
+    """Compute privacy-safe operational AI diagnostics snapshot from `ai_logs`, workers, and log files.
+
+    Never substitutes 0 for unknown provider API costs: tracks `known_cost_usd`, `known_cost_count`,
+    and `unknown_cost_count` separately for totals and every breakdown group.
+    """
+    from background_worker import get_ai_log_retention_policy
+
+    eff_period = period if period in AI_DIAG_PERIOD_LABELS else "24h"
+    start_dt = _diag_period_start(eff_period)
+
+    stmt = select(AILog).order_by(AILog.created_at.desc())
+    if start_dt is not None:
+        stmt = stmt.where(AILog.created_at >= start_dt)
+    rows = (await session.execute(stmt)).scalars().all()
+
+    total_db_rows = int((await session.scalar(select(func.count(AILog.id)))) or 0)
+    oldest_row_dt = await session.scalar(select(func.min(AILog.created_at)))
+
+    total_requests = len(rows)
+    error_count = 0
+    success_count = 0
+    fallback_total = 0
+    fallback_success = 0
+    fallback_errors = 0
+    latencies: list[int] = []
+
+    known_cost_usd_total = 0.0
+    known_cost_count = 0
+    unknown_cost_count = 0
+    prompt_tokens_total = 0
+    completion_tokens_total = 0
+    known_tokens_count = 0
+
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "requests": 0,
+            "errors": 0,
+            "fallbacks": 0,
+            "known_cost_usd": 0.0,
+            "known_cost_count": 0,
+            "unknown_cost_count": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "latency_sum": 0,
+            "latency_count": 0,
+        }
+
+    by_provider: dict[str, dict[str, Any]] = {}
+    by_model: dict[str, dict[str, Any]] = {}
+    by_scenario: dict[str, dict[str, Any]] = {}
+    error_categories: dict[str, int] = {}
+    recent_errors: list[dict[str, Any]] = []
+
+    for row in rows:
+        is_err = (getattr(row, "status", None) or "success") == "error"
+        is_fb = (getattr(row, "attempt_role", None) or "primary") == "fallback"
+        if is_err:
+            error_count += 1
+            cat = format_safe_metadata_token(getattr(row, "error_classification", None), "unknown")
+            error_categories[cat] = error_categories.get(cat, 0) + 1
+            if len(recent_errors) < MAX_DIAGNOSTICS_RECENT_ERRORS:
+                recent_errors.append(
+                    {
+                        "id": row.id,
+                        "created_at": row.created_at.isoformat() if row.created_at else None,
+                        "provider": format_safe_metadata_token(row.provider, "unknown"),
+                        "model": format_safe_metadata_token(row.model, "unknown"),
+                        "scenario": format_safe_metadata_token(getattr(row, "request_type", None), "chat"),
+                        "attempt_role": format_safe_metadata_token(getattr(row, "attempt_role", None), "primary"),
+                        "error_classification": cat,
+                        "error_type": format_safe_metadata_token(getattr(row, "error_type", None), "Error"),
+                        "http_status": getattr(row, "http_status", None),
+                        "latency_ms": getattr(row, "latency_ms", None),
+                        "request_group_id": format_safe_metadata_token(getattr(row, "request_group_id", None), None),
+                    }
+                )
+        else:
+            success_count += 1
+
+        if is_fb:
+            fallback_total += 1
+            if is_err:
+                fallback_errors += 1
+            else:
+                fallback_success += 1
+
+        lat = getattr(row, "latency_ms", None)
+        if isinstance(lat, int) and lat >= 0:
+            latencies.append(lat)
+
+        p_tok, c_tok, _, cost = _extract_row_usage_cost(row)
+        if cost is not None:
+            known_cost_usd_total += cost
+            known_cost_count += 1
+        else:
+            unknown_cost_count += 1
+        if p_tok is not None or c_tok is not None:
+            known_tokens_count += 1
+            prompt_tokens_total += p_tok or 0
+            completion_tokens_total += c_tok or 0
+
+        prov_key = format_safe_metadata_token(row.provider, "unknown")
+        model_key = f"{prov_key}/{format_safe_metadata_token(row.model, 'unknown')}"
+        scen_key = format_safe_metadata_token(getattr(row, "request_type", None), "chat")
+
+        for mapping, key in ((by_provider, prov_key), (by_model, model_key), (by_scenario, scen_key)):
+            bucket = mapping.setdefault(key, _new_bucket())
+            bucket["requests"] += 1
+            if is_err:
+                bucket["errors"] += 1
+            if is_fb:
+                bucket["fallbacks"] += 1
+            if cost is not None:
+                bucket["known_cost_usd"] += cost
+                bucket["known_cost_count"] += 1
+            else:
+                bucket["unknown_cost_count"] += 1
+            if p_tok is not None:
+                bucket["prompt_tokens"] += p_tok
+            if c_tok is not None:
+                bucket["completion_tokens"] += c_tok
+            if isinstance(lat, int) and lat >= 0:
+                bucket["latency_sum"] += lat
+                bucket["latency_count"] += 1
+
+    def _finalize_buckets(mapping: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        items = []
+        for key, b in mapping.items():
+            avg_ms = int(round(b["latency_sum"] / b["latency_count"])) if b["latency_count"] > 0 else None
+            items.append(
+                {
+                    "key": key,
+                    "requests": b["requests"],
+                    "errors": b["errors"],
+                    "error_rate_pct": round((b["errors"] / b["requests"]) * 100.0, 1) if b["requests"] else 0.0,
+                    "fallbacks": b["fallbacks"],
+                    "known_cost_usd": round(b["known_cost_usd"], 6) if b["known_cost_count"] > 0 else None,
+                    "known_cost_count": b["known_cost_count"],
+                    "unknown_cost_count": b["unknown_cost_count"],
+                    "prompt_tokens": b["prompt_tokens"],
+                    "completion_tokens": b["completion_tokens"],
+                    "avg_latency_ms": avg_ms,
+                }
+            )
+        items.sort(key=lambda x: (-x["requests"], x["key"]))
+        return items
+
+    latencies.sort()
+    avg_latency_ms = int(round(sum(latencies) / len(latencies))) if latencies else None
+    p95_latency_ms = _compute_percentile(latencies, 95.0)
+    max_latency_ms = latencies[-1] if latencies else None
+
+    workers = get_workers_status_snapshot()
+    retention_policy = get_ai_log_retention_policy()
+    log_files = _collect_log_files_summary()
+
+    return {
+        "generated_at_utc": datetime.utcnow().isoformat(),
+        "period": eff_period,
+        "summary": {
+            "total_requests": total_requests,
+            "success_count": success_count,
+            "error_count": error_count,
+            "error_rate_pct": round((error_count / total_requests) * 100.0, 1) if total_requests else 0.0,
+            "fallback_total": fallback_total,
+            "fallback_success": fallback_success,
+            "fallback_errors": fallback_errors,
+            "fallback_rate_pct": round((fallback_total / total_requests) * 100.0, 1) if total_requests else 0.0,
+            "avg_latency_ms": avg_latency_ms,
+            "p95_latency_ms": p95_latency_ms,
+            "max_latency_ms": max_latency_ms,
+            "known_cost_usd": round(known_cost_usd_total, 6) if known_cost_count > 0 else None,
+            "known_cost_count": known_cost_count,
+            "unknown_cost_count": unknown_cost_count,
+            "prompt_tokens_total": prompt_tokens_total,
+            "completion_tokens_total": completion_tokens_total,
+            "known_tokens_count": known_tokens_count,
+        },
+        "by_provider": _finalize_buckets(by_provider),
+        "by_model": _finalize_buckets(by_model),
+        "by_scenario": _finalize_buckets(by_scenario),
+        "error_categories": error_categories,
+        "recent_errors": recent_errors,
+        "workers": workers,
+        "active_background_tasks": get_active_background_tasks_count(),
+        "storage_and_logging": {
+            "ai_logs_total_rows": total_db_rows,
+            "ai_logs_oldest_at": oldest_row_dt.isoformat() if oldest_row_dt else None,
+            "capture_private_content": should_capture_ai_log_content(),
+            "retention_policy": retention_policy,
+            "file_logs": log_files,
+        },
+    }
+
+
+def _format_cost_summary(known_cost_usd: Optional[float], known_cnt: int, unknown_cnt: int) -> str:
+    if known_cnt > 0 and known_cost_usd is not None:
+        base = f"${known_cost_usd:.4f}"
+        if unknown_cnt > 0:
+            return f"{base} (+{unknown_cnt} без цены)"
+        return base
+    if unknown_cnt > 0:
+        return f"неизвестна ({unknown_cnt} без цены)"
+    return "—"
+
+
+def _format_ms(val: Optional[int]) -> str:
+    if val is None:
+        return "—"
+    if val >= 1000:
+        return f"{val / 1000:.2f} с"
+    return f"{val} мс"
+
+
+def ai_diagnostics_keyboard(period: str = "24h"):
+    builder = InlineKeyboardBuilder()
+    for p_key, p_label in AI_DIAG_PERIOD_LABELS.items():
+        prefix = "✅ " if p_key == period else ""
+        builder.button(text=f"{prefix}{p_label}", callback_data=f"admin_ai_diagnostics_{p_key}")
+    log_period = "today" if period == "24h" else (period if period in AI_LOG_PERIOD_LABELS else "all")
+    builder.button(
+        text="❌ Последние ошибки (детали)",
+        callback_data=f"admin_ai_logs_0_{log_period}_all_error_ai",
+    )
+    builder.button(
+        text="📦 Выгрузить диагностику (JSON)",
+        callback_data=f"export_ai_diagnostics_{period}",
+    )
+    builder.button(text="🔄 Обновить", callback_data=f"admin_ai_diagnostics_{period}")
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_settings")
+    builder.adjust(4, 1, 1, 2)
+    return builder.as_markup()
+
+
+def format_ai_diagnostics_html(snapshot: dict[str, Any]) -> str:
+    s = snapshot["summary"]
+    period = snapshot["period"]
+    period_label = AI_DIAG_PERIOD_LABELS.get(period, period)
+
+    lines = [
+        f"📊 <b>Диагностика ИИ</b> ({html.escape(period_label)})\n",
+        "<b>1. Запросы и надёжность</b>",
+        f"▫️ Всего попыток: <b>{s['total_requests']}</b> (✅ {s['success_count']} | ❌ {s['error_count']})",
+        f"▫️ Доля ошибок: <b>{s['error_rate_pct']:.1f}%</b>",
+        f"▫️ Fallback-попыток: <b>{s['fallback_total']}</b> ({s['fallback_rate_pct']:.1f}% | ✅ {s['fallback_success']} / ❌ {s['fallback_errors']})",
+        f"▫️ Длительность: avg <b>{_format_ms(s['avg_latency_ms'])}</b> | p95 <b>{_format_ms(s['p95_latency_ms'])}</b> | max <b>{_format_ms(s['max_latency_ms'])}</b>",
+        f"▫️ Расход API: <b>{html.escape(_format_cost_summary(s['known_cost_usd'], s['known_cost_count'], s['unknown_cost_count']))}</b>",
+        f"▫️ Токены (изв. в {s['known_tokens_count']} зап.): in <b>{s['prompt_tokens_total']:,}</b> / out <b>{s['completion_tokens_total']:,}</b>",
+    ]
+
+    if snapshot["by_provider"]:
+        lines.append("\n<b>2. По провайдерам</b>")
+        for item in snapshot["by_provider"][:5]:
+            cost_s = _format_cost_summary(item["known_cost_usd"], item["known_cost_count"], item["unknown_cost_count"])
+            lines.append(
+                f"▫️ <b>{html.escape(item['key'])}</b>: {item['requests']} зап., ❌ {item['errors']} ({item['error_rate_pct']:.1f}%), "
+                f"avg {_format_ms(item['avg_latency_ms'])}, {html.escape(cost_s)}"
+            )
+
+    if snapshot["by_model"]:
+        lines.append("\n<b>3. Топ моделей</b>")
+        for item in snapshot["by_model"][:5]:
+            cost_s = _format_cost_summary(item["known_cost_usd"], item["known_cost_count"], item["unknown_cost_count"])
+            lines.append(
+                f"▫️ <code>{html.escape(item['key'])}</code>: {item['requests']} зап., ❌ {item['errors']}, {html.escape(cost_s)}"
+            )
+
+    if snapshot["by_scenario"]:
+        lines.append("\n<b>4. По сценариям</b>")
+        for item in snapshot["by_scenario"][:6]:
+            label = AI_SCENARIO_LABELS.get(item["key"], item["key"])
+            cost_s = _format_cost_summary(item["known_cost_usd"], item["known_cost_count"], item["unknown_cost_count"])
+            lines.append(
+                f"▫️ {html.escape(label)}: {item['requests']} зап., ❌ {item['errors']}, {html.escape(cost_s)}"
+            )
+
+    if snapshot["recent_errors"]:
+        lines.append("\n<b>5. Последние ошибки</b>")
+        for err in snapshot["recent_errors"][:5]:
+            http_part = f" HTTP {err['http_status']}" if err.get("http_status") else ""
+            lines.append(
+                f"▫️ #{err['id']} [{html.escape(err['provider'])}/{html.escape(err['scenario'])}] "
+                f"<code>{html.escape(err['error_classification'])}{http_part}</code>"
+            )
+
+    workers = snapshot["workers"]
+    lines.append("\n<b>6. Фоновые процессы</b>")
+    if workers:
+        running_cnt = sum(1 for w in workers if w["status"] == "running")
+        degraded = [w for w in workers if w["status"] == "degraded" or w["restart_count"] > 0]
+        lines.append(
+            f"▫️ Воркеры: <b>{running_cnt}/{len(workers)}</b> активны | ad-hoc задач: <b>{snapshot['active_background_tasks']}</b>"
+        )
+        for w in degraded[:4]:
+            lines.append(
+                f"   ⚠️ {html.escape(w['name'])}: {html.escape(w['status'])}, рестартов={w['restart_count']}, "
+                f"ошибка={html.escape(str(w.get('last_error_type') or '—'))}"
+            )
+    else:
+        lines.append(f"▫️ Реестр воркеров пуст (ad-hoc задач: {snapshot['active_background_tasks']})")
+
+    st = snapshot["storage_and_logging"]
+    rp = st["retention_policy"]
+    fl = st["file_logs"]
+    total_mb = fl["total_bytes"] / (1024 * 1024)
+    max_mb = fl["max_bytes_per_file"] // (1024 * 1024)
+    lines.append("\n<b>7. Логирование и хранение</b>")
+    lines.append(
+        f"▫️ Файлы логов: {fl['file_count']} шт., <b>{total_mb:.1f} МБ</b> "
+        f"(ротация {max_mb} МБ × {fl['backup_count']})"
+    )
+    lines.append(
+        f"▫️ Таблица ai_logs: <b>{st['ai_logs_total_rows']}</b> строк | "
+        f"автоочистка: <b>{'ВКЛ' if rp['enabled'] else 'ВЫКЛ (dry-run)'}</b> "
+        f"({rp['retention_days']}д / payload {rp['payload_retention_days']}д)"
+    )
+    lines.append(
+        f"▫️ Захват приватного текста: <b>{'ВКЛ' if st['capture_private_content'] else 'ВЫКЛ (безопасно)'}</b>"
+    )
+
+    text = "\n".join(lines)
+    if len(text) > 3950:
+        text = truncate_html_preview(text, max_length=3950, suffix="\n\n[...] (Подробности в JSON-выгрузке)")
+    return text
+
+
+async def show_ai_diagnostics(event: Message | CallbackQuery, period: str = "24h"):
+    eff_period = period if period in AI_DIAG_PERIOD_LABELS else "24h"
+    async with async_session_maker() as session:
+        snapshot = await build_ai_diagnostics_snapshot(session, period=eff_period)
+    text = format_ai_diagnostics_html(snapshot)
+    markup = ai_diagnostics_keyboard(eff_period)
+    if getattr(event, "message", None) is not None:
+        try:
+            await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            await event.message.answer(text, reply_markup=markup, parse_mode="HTML")
+        if hasattr(event, "answer"):
+            await event.answer()
+    else:
+        await event.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_ai_diagnostics")
+async def callback_admin_ai_diagnostics_default(callback: CallbackQuery):
+    if not await is_system_admin_actor(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    await show_ai_diagnostics(callback, period="24h")
+
+
+@router.callback_query(F.data.startswith("admin_ai_diagnostics_"))
+async def callback_admin_ai_diagnostics_period(callback: CallbackQuery):
+    if not await is_system_admin_actor(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    period = callback.data.removeprefix("admin_ai_diagnostics_")
+    await show_ai_diagnostics(callback, period=period)
+
+
+@router.callback_query(F.data.startswith("export_ai_diagnostics_"))
+async def callback_export_ai_diagnostics(callback: CallbackQuery):
+    if not await is_system_admin_actor(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    period = callback.data.removeprefix("export_ai_diagnostics_")
+    eff_period = period if period in AI_DIAG_PERIOD_LABELS else "24h"
+    async with async_session_maker() as session:
+        snapshot = await build_ai_diagnostics_snapshot(session, period=eff_period)
+    payload_str = sanitize_secret_values(json.dumps(snapshot, ensure_ascii=False, indent=2))
+    payload_bytes = payload_str.encode("utf-8")
+    if len(payload_bytes) > MAX_DIAGNOSTICS_EXPORT_BYTES:
+        snapshot["recent_errors"] = snapshot["recent_errors"][:15]
+        snapshot["truncated"] = True
+        payload_bytes = sanitize_secret_values(
+            json.dumps(snapshot, ensure_ascii=False, indent=2)
+        ).encode("utf-8")[:MAX_DIAGNOSTICS_EXPORT_BYTES]
+
+    filename = f"ai_diagnostics_{eff_period}_{datetime.utcnow():%Y%m%d_%H%M%S}.json"
+    input_file = BufferedInputFile(payload_bytes, filename=filename)
+    await callback.message.answer_document(
+        document=input_file,
+        caption=(
+            f"📊 Диагностика ИИ ({AI_DIAG_PERIOD_LABELS[eff_period]}) • "
+            f"запросов: {snapshot['summary']['total_requests']}, ошибок: {snapshot['summary']['error_count']} • "
+            "приватные тексты и секреты исключены"
+        ),
     )
     await callback.answer()
 

@@ -18,6 +18,8 @@ async_session_maker = sessionmaker(engine, class_=AsyncSession, expire_on_commit
 
 @event.listens_for(engine.sync_engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
+    if engine.dialect.name != "sqlite":
+        return
     try:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
@@ -25,6 +27,43 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
         cursor.close()
     except Exception:
         pass
+
+
+def dialect_upsert(session_or_conn, model):
+    """Return a dialect-appropriate INSERT statement supporting .on_conflict_do_update/nothing."""
+    bind = getattr(session_or_conn, "bind", None)
+    if bind is None:
+        get_bind = getattr(session_or_conn, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+    dialect_name = ""
+    if bind is not None and getattr(bind, "dialect", None) is not None:
+        dialect_name = getattr(bind.dialect, "name", "") or ""
+    elif getattr(session_or_conn, "dialect", None) is not None:
+        dialect_name = getattr(session_or_conn.dialect, "name", "") or ""
+    else:
+        dialect_name = engine.dialect.name
+    if dialect_name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        return pg_insert(model)
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+    return sqlite_insert(model)
+
+
+def resolve_content_media_id(raw_id) -> int | None:
+    """Coerce TopicDialogueConfig.welcome_media_id (str/int) to an integer ContentMedia PK."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, int):
+        return raw_id
+    try:
+        cleaned = str(raw_id).strip()
+        return int(cleaned) if cleaned else None
+    except (TypeError, ValueError):
+        return None
 
 Base = declarative_base()
 
@@ -127,6 +166,7 @@ class AIConfig(Base):
     image_edit_model = Column(String, default='seedream/4.5-edit', nullable=False)
     max_voice_duration_sec = Column(Integer, default=180, nullable=False)
     temperature = Column(Float, default=0.7, nullable=False)
+    max_tokens = Column(Integer, default=4096, nullable=False)
     fallback_provider = Column(String, nullable=True)
     fallback_model = Column(String, nullable=True)
     allow_fallback = Column(Boolean, default=False, nullable=False)
@@ -659,7 +699,7 @@ class FunnelConfig(Base):
     next_reminder_hours = Column(Integer, default=24)
     resume_after_hours = Column(Integer, default=24)
     reminder_intervals = Column(String, default="1,2,3,7,14", nullable=False)
-    meditation_timeout_hours = Column(Integer, default=2, nullable=False)
+    meditation_timeout_hours = Column(Float, default=2.0, nullable=False)
     meditation_timeouts_enabled = Column(Boolean, default=True, nullable=False)
     nurture_enabled = Column(Boolean, default=True, nullable=False)
     remarketing_enabled = Column(Boolean, default=True, nullable=False)
@@ -1026,7 +1066,21 @@ class AILog(Base):
     finish_reason = Column(String, nullable=True)
     diagnostics_json = Column(Text, nullable=True)
     provider_response_payload = Column(Text, nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    total_tokens = Column(Integer, nullable=True)
+    cost_usd = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+class FSMStateRecord(Base):
+    """Durable aiogram FSM state storage table (SQLite & PostgreSQL compatible)."""
+    __tablename__ = 'fsm_states'
+
+    key = Column(String(255), primary_key=True)
+    state = Column(String(255), nullable=True)
+    data_json = Column(Text, default='{}', nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False, index=True)
 
 
 class JournalConfig(Base):
@@ -1658,6 +1712,164 @@ async def _ensure_postgresql_compat_schema(conn):
     ))
     await conn.execute(text(
         'ALTER TABLE "followup_deliveries" ADD COLUMN IF NOT EXISTS "cached_text" TEXT NULL'
+    ))
+    # AI-007 / AI-018 / AI-025: Complete PostgreSQL compatibility for ai_config, ai_logs, funnel_config
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_model" VARCHAR DEFAULT \'gemini-3-flash\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_base_url" VARCHAR DEFAULT \'https://api.kie.ai\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_upload_base_url" VARCHAR DEFAULT \'https://kieai.redpandaai.co\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_transcription_model" VARCHAR DEFAULT \'elevenlabs/speech-to-text\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_credit_alert_threshold" DOUBLE PRECISION NOT NULL DEFAULT 0'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "kie_credit_alert_sent" BOOLEAN NOT NULL DEFAULT FALSE'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "openrouter_api_key" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "openrouter_model" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "transcription_provider" VARCHAR NOT NULL DEFAULT \'OpenAI\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "vision_provider" VARCHAR NOT NULL DEFAULT \'KIE\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "vision_model" VARCHAR NOT NULL DEFAULT \'gemini-3-flash\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "image_generation_provider" VARCHAR NOT NULL DEFAULT \'KIE\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "image_generation_model" VARCHAR NOT NULL DEFAULT \'seedream/4.5-text-to-image\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "image_edit_provider" VARCHAR NOT NULL DEFAULT \'KIE\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "image_edit_model" VARCHAR NOT NULL DEFAULT \'seedream/4.5-edit\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "max_voice_duration_sec" INTEGER NOT NULL DEFAULT 180'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "temperature" DOUBLE PRECISION NOT NULL DEFAULT 0.7'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "max_tokens" INTEGER NOT NULL DEFAULT 4096'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "fallback_provider" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "fallback_model" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "allow_fallback" BOOLEAN NOT NULL DEFAULT FALSE'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "context_limit_first" INTEGER DEFAULT 2'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_config" ADD COLUMN IF NOT EXISTS "context_limit_recent" INTEGER DEFAULT 10'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "dialogue_id" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "topic_slug" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "topic_id" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "topic_name_snapshot" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR NULL DEFAULT \'telegram\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "context_kind" VARCHAR NULL DEFAULT \'main\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "request_type" VARCHAR NOT NULL DEFAULT \'chat\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "request_group_id" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "attempt_no" INTEGER NOT NULL DEFAULT 1'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "attempt_role" VARCHAR NOT NULL DEFAULT \'primary\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "status" VARCHAR NOT NULL DEFAULT \'success\''
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "latency_ms" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "prompt_summary" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "request_payload" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "raw_response" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "clean_text" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "error_type" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "error_message" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "error_classification" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "http_status" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "finish_reason" VARCHAR NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "diagnostics_json" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "provider_response_payload" TEXT NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "prompt_tokens" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "completion_tokens" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "total_tokens" INTEGER NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "cost_usd" DOUBLE PRECISION NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "ai_logs" ADD COLUMN IF NOT EXISTS "created_at" TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "funnel_config" ALTER COLUMN "meditation_timeout_hours" '
+        'TYPE DOUBLE PRECISION USING "meditation_timeout_hours"::double precision'
     ))
     await conn.execute(text(
         'UPDATE "funnel_config" '

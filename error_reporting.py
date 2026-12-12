@@ -96,6 +96,7 @@ def reset_alert_cooldowns_for_tests() -> None:
     _terminal_failure_cooldown.clear()
     _fallback_used_cooldown.clear()
     _default_admin_alert_cooldown.clear()
+    _degraded_ai_services.clear()
 
 
 def clear_captured_test_alerts() -> None:
@@ -177,31 +178,100 @@ def classify_external_error(
     if exception is None:
         return "unknown", _ERROR_CLASS_DESCRIPTIONS["unknown"]
 
-    msg = str(exception).lower()
-    exc_type = type(exception).__name__.lower()
+    chain = exception_chain(exception, include_context=True)
+    status_code: Optional[int] = None
+    for item in chain:
+        raw_status = getattr(item, "status_code", getattr(item, "http_status", None))
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            status_code = raw_status
+            break
 
-    if "ssl" in msg or "certificate" in msg:
-        return "network_ssl", _ERROR_CLASS_DESCRIPTIONS["network_ssl"]
-    if "timeout" in msg or "timed out" in msg:
-        return "timeout", _ERROR_CLASS_DESCRIPTIONS["timeout"]
-    if "connection" in msg or "connect" in exc_type:
-        return "network_connection", _ERROR_CLASS_DESCRIPTIONS["network_connection"]
-    if "401" in msg or "unauthorized" in msg or "invalid api key" in msg or "forbidden" in msg:
-        return "auth", _ERROR_CLASS_DESCRIPTIONS["auth"]
-    if "429" in msg or "rate limit" in msg or "too many requests" in msg:
-        return "rate_limit", _ERROR_CLASS_DESCRIPTIONS["rate_limit"]
-    if "quota" in msg or "insufficient_quota" in msg or "balance" in msg:
+    combined_msg = " ".join(str(item).lower() for item in chain if str(item).strip())
+    combined_types = " ".join(type(item).__name__.lower() for item in chain)
+
+    # 1. Explicit quota / insufficient balance checks BEFORE generic 429 rate-limit check
+    if (
+        status_code == 402
+        or "kiequotaerror" in combined_types
+        or "insufficient_quota" in combined_msg
+        or "insufficient_balance" in combined_msg
+        or "insufficient credits" in combined_msg
+        or "out of credits" in combined_msg
+        or "quota" in combined_msg
+        or "balance" in combined_msg
+        or "billing" in combined_msg
+        or "status=402" in combined_msg
+        or " 402 " in combined_msg
+    ):
         return "insufficient_balance", _ERROR_CLASS_DESCRIPTIONS["insufficient_balance"]
-    if "500" in msg or "502" in msg or "503" in msg or "504" in msg or "internal server error" in msg:
+
+    # 2. SSL / Timeout / Connection errors (including empty TimeoutError / ReadTimeout messages)
+    if "ssl" in combined_msg or "certificate" in combined_msg or "sslerror" in combined_types:
+        return "network_ssl", _ERROR_CLASS_DESCRIPTIONS["network_ssl"]
+    if "timeout" in combined_types or "timeout" in combined_msg or "timed out" in combined_msg:
+        return "timeout", _ERROR_CLASS_DESCRIPTIONS["timeout"]
+    if (
+        "connect" in combined_types
+        or "connection" in combined_msg
+        or "networkerror" in combined_types
+        or "remotedisconnected" in combined_types
+    ):
+        return "network_connection", _ERROR_CLASS_DESCRIPTIONS["network_connection"]
+
+    # 3. HTTP status code classification
+    if status_code in (401, 403):
+        return "auth", _ERROR_CLASS_DESCRIPTIONS["auth"]
+    if status_code == 429:
+        return "rate_limit", _ERROR_CLASS_DESCRIPTIONS["rate_limit"]
+    if status_code is not None and 500 <= status_code <= 599:
         return "provider_5xx", _ERROR_CLASS_DESCRIPTIONS["provider_5xx"]
+    if status_code in (400, 404, 422):
+        return "provider_rejection", _ERROR_CLASS_DESCRIPTIONS["provider_rejection"]
+
+    # 4. Fallback message heuristics
+    if "401" in combined_msg or "unauthorized" in combined_msg or "invalid api key" in combined_msg or "forbidden" in combined_msg:
+        return "auth", _ERROR_CLASS_DESCRIPTIONS["auth"]
+    if "429" in combined_msg or "rate limit" in combined_msg or "too many requests" in combined_msg:
+        return "rate_limit", _ERROR_CLASS_DESCRIPTIONS["rate_limit"]
+    if any(code in combined_msg for code in ("500", "502", "503", "504", "520", "522", "524", "internal server error", "bad gateway", "service unavailable")):
+        return "provider_5xx", _ERROR_CLASS_DESCRIPTIONS["provider_5xx"]
+    if (
+        "emptyairesponseerror" in combined_types
+        or "invalidairesponseerror" in combined_types
+        or "content_filter" in combined_msg
+        or "400" in combined_msg
+        or "404" in combined_msg
+        or "bad request" in combined_msg
+    ):
+        return "provider_rejection", _ERROR_CLASS_DESCRIPTIONS["provider_rejection"]
 
     return "unknown", _ERROR_CLASS_DESCRIPTIONS["unknown"]
 
 
-# Global keyed cooldowns
+# Global keyed cooldowns & degraded-service registry for recovery notifications
 _default_admin_alert_cooldown = KeyedAlertCooldown(timedelta(minutes=15))
 _terminal_failure_cooldown = KeyedAlertCooldown(timedelta(minutes=30))
 _fallback_used_cooldown = KeyedAlertCooldown(timedelta(minutes=15))
+_degraded_ai_services: dict[str, dict[str, Any]] = {}
+
+_REQUEST_TYPE_LABELS = {
+    "chat": "в текстовом диалоге",
+    "journal_summary": "в дневном итоге Дневника",
+    "journal_dynamics": "в анализе динамики Дневника",
+    "journal_note": "в анализе быстрой заметки",
+    "session_summary": "в генерации резюме сессии",
+    "test_interpretation": "в интерпретации теста",
+    "followup": "в догоняющем AI-сообщении",
+    "standalone": "в автономном AI-запросе",
+    "vision": "в анализе изображения",
+    "transcription": "в распознавании аудио",
+    "rag_embedding": "в поиске по базе знаний",
+}
+
+
+def _request_type_label(request_type: Optional[str]) -> str:
+    key = (request_type or "chat").strip().lower()
+    return _REQUEST_TYPE_LABELS.get(key, f"в сценарии {key}")
 
 _active_bot: Optional[Bot] = None
 
@@ -242,20 +312,27 @@ async def _dispatch_admin_alert_text(
                 admin_ids = await get_all_admin_ids()
             except Exception:
                 admin_ids = {999999999}
+            if not admin_ids:
+                admin_ids = {999999999}
+            delivered = 0
             for admin_id in admin_ids:
                 try:
                     await bot.send_message(admin_id, text, parse_mode="HTML")
+                    delivered += 1
                 except Exception:
                     pass
+            return delivered > 0
         return True
 
     target_bot = bot or get_active_bot()
+    created_bot = False
     if not target_bot:
         try:
             from config import BOT_TOKEN
             if BOT_TOKEN:
                 from telegram_client import create_telegram_bot
                 target_bot = create_telegram_bot(BOT_TOKEN)
+                created_bot = True
         except Exception:
             target_bot = None
 
@@ -269,15 +346,23 @@ async def _dispatch_admin_alert_text(
         if not admin_ids:
             return False
 
+        delivered = 0
         for admin_id in admin_ids:
             try:
                 await target_bot.send_message(admin_id, text, parse_mode="HTML")
+                delivered += 1
             except Exception as exc:
-                logger.error("Failed to send admin alert to %s: %s", admin_id, exc)
-        return True
+                logger.error("Failed to send admin alert to %s: %s", admin_id, sanitize_secret_values(exc))
+        return delivered > 0
     except Exception as exc:
-        logger.error("Admin alert delivery failed: %s", exc)
+        logger.error("Admin alert delivery failed: %s", sanitize_secret_values(exc))
         return False
+    finally:
+        if created_bot and getattr(target_bot, "session", None) is not None:
+            try:
+                await target_bot.session.close()
+            except Exception:
+                pass
 
 
 async def send_terminal_ai_failure_alert(
@@ -314,14 +399,24 @@ async def send_terminal_ai_failure_alert(
 
     primary_provider = primary_provider or "Unknown"
     primary_model = primary_model or "—"
+    eff_fallback_provider = (
+        None if (not fallback_provider or str(fallback_provider).strip().lower() == "none") else str(fallback_provider).strip()
+    )
+    eff_fallback_model = (
+        None if (not fallback_model or str(fallback_model).strip().lower() == "none") else str(fallback_model).strip()
+    )
     eff_attempts = provider_attempts or attempts
     raw_err = error_message or details or (str(exception) if exception is not None else "Unknown error")
     cls_str = classification or "provider_failure"
     b_name = bot_name or "Vitaliy Bot"
 
-    fingerprint = f"Telegram:{b_name}:{primary_provider}:{fallback_provider or 'none'}:{cls_str}"
-    if not _terminal_failure_cooldown.should_send(fingerprint):
+    fingerprint = f"Telegram:{b_name}:{primary_provider}:{eff_fallback_provider or 'none'}:{cls_str}"
+    if not _terminal_failure_cooldown.can_send(fingerprint):
+        _terminal_failure_cooldown.record_suppressed(fingerprint)
         return False
+
+    suppressed_prev = _terminal_failure_cooldown.get_suppressed_count(fingerprint)
+    suppressed_line = f"\nПодавлено повторов за окно cooldown: <code>{suppressed_prev}</code>" if suppressed_prev > 0 else ""
 
     err_type_str = error_type or (type(exception).__name__ if exception is not None else "AIServiceError")
     err_msg_str = sanitize_secret_values(str(raw_err))
@@ -332,8 +427,8 @@ async def send_terminal_ai_failure_alert(
     chat_line = f"Chat ID: <code>{chat_id}</code>\n" if chat_id is not None else ""
 
     fb_lines = ""
-    if fallback_provider:
-        fb_lines = f"Fallback: {html.escape(fallback_provider)} / {html.escape(fallback_model or '—')} ❌\n"
+    if eff_fallback_provider:
+        fb_lines = f"Fallback: {html.escape(eff_fallback_provider)} / {html.escape(eff_fallback_model or '—')} ❌\n"
 
     attempts_block = ""
     if eff_attempts:
@@ -356,7 +451,7 @@ async def send_terminal_ai_failure_alert(
         ai_log_line = "\nAI Log: не удалось сохранить"
 
     text = (
-        f"🚨 <b>[Telegram] Сбой ИИ в текстовом диалоге</b>\n\n"
+        f"🚨 <b>[Telegram] Сбой ИИ {html.escape(_request_type_label(request_type))}</b>\n\n"
         f"Бот: <code>{html.escape(b_name)}</code>\n"
         f"{id_label}"
         f"{chat_line}"
@@ -367,22 +462,76 @@ async def send_terminal_ai_failure_alert(
         f"Ошибка:\n"
         f"<code>{html.escape(err_type_str)}</code> / <code>{html.escape(err_msg_short)}</code>\n\n"
         f"Классификация:\n"
-        f"<code>{html.escape(cls_str)}</code>\n"
+        f"<code>{html.escape(cls_str)}</code>"
+        f"{suppressed_line}"
         f"{ai_log_line}"
     )
 
-    return await _dispatch_admin_alert_text(
+    sent = await _dispatch_admin_alert_text(
         bot,
         text,
         alert_type="terminal_ai_failure",
         metadata={
             "primary_provider": primary_provider,
             "primary_model": primary_model,
-            "fallback_provider": fallback_provider,
-            "fallback_model": fallback_model,
+            "fallback_provider": eff_fallback_provider,
+            "fallback_model": eff_fallback_model,
             "ai_log_ids": ai_log_ids,
             "classification": cls_str,
             "error_type": err_type_str,
+            "request_type": request_type,
+        },
+    )
+    if sent:
+        _terminal_failure_cooldown.mark_sent(fingerprint)
+        service_key = f"{primary_provider}:{primary_model}"
+        _degraded_ai_services[service_key] = {
+            "provider": primary_provider,
+            "model": primary_model,
+            "classification": cls_str,
+            "failed_at": datetime.utcnow(),
+        }
+    return sent
+
+
+async def send_ai_service_recovered_alert(
+    bot: Optional[Bot] = None,
+    *,
+    provider: str,
+    model: Optional[str] = None,
+    request_type: str = "chat",
+    bot_name: Optional[str] = None,
+) -> bool:
+    """Send ONE deduplicated recovery notification when a previously degraded AI provider succeeds."""
+    service_key = f"{provider}:{model or '—'}"
+    prev_incident = _degraded_ai_services.pop(service_key, None)
+    if prev_incident is None:
+        return False
+
+    b_name = bot_name or "Vitaliy Bot"
+    failed_at = prev_incident.get("failed_at")
+    downtime_str = ""
+    if isinstance(failed_at, datetime):
+        downtime_sec = max(0, int((datetime.utcnow() - failed_at).total_seconds()))
+        downtime_str = f"\nДлительность сбоя: <code>{downtime_sec} сек</code>"
+    prev_cls = prev_incident.get("classification") or "unknown"
+
+    text = (
+        f"✅ <b>[Telegram] Сервис ИИ восстановлен ({html.escape(_request_type_label(request_type))})</b>\n\n"
+        f"Бот: <code>{html.escape(b_name)}</code>\n"
+        f"Провайдер: <b>{html.escape(provider)}</b> / <code>{html.escape(model or '—')}</code>\n"
+        f"Предыдущая категория сбоя: <code>{html.escape(str(prev_cls))}</code>"
+        f"{downtime_str}"
+    )
+    return await _dispatch_admin_alert_text(
+        bot,
+        text,
+        alert_type="ai_service_recovered",
+        metadata={
+            "provider": provider,
+            "model": model,
+            "previous_classification": prev_cls,
+            "request_type": request_type,
         },
     )
 
@@ -425,7 +574,8 @@ async def send_ai_fallback_used_alert(
     b_name = bot_name or "Vitaliy Bot"
 
     fingerprint = f"fallback:Telegram:{b_name}:{primary_provider}:{fallback_provider}"
-    if not _fallback_used_cooldown.should_send(fingerprint):
+    if not _fallback_used_cooldown.can_send(fingerprint):
+        _fallback_used_cooldown.record_suppressed(fingerprint)
         return False
 
     id_label = f"Telegram ID: <code>{user_id}</code>\n" if user_id is not None else ""
@@ -457,7 +607,7 @@ async def send_ai_fallback_used_alert(
         ai_log_line = f"\n{label} {logs_str}"
 
     text = (
-        f"ℹ️ <b>[Telegram] Использован резервный AI-провайдер в текстовом диалоге</b>\n\n"
+        f"ℹ️ <b>[Telegram] Использован резервный AI-провайдер {html.escape(_request_type_label(request_type))}</b>\n\n"
         f"Бот: <code>{html.escape(b_name)}</code>\n"
         f"{id_label}"
         f"{chat_line}"
@@ -470,7 +620,7 @@ async def send_ai_fallback_used_alert(
         f"{ai_log_line}"
     )
 
-    return await _dispatch_admin_alert_text(
+    sent = await _dispatch_admin_alert_text(
         bot,
         text,
         alert_type="fallback_used",
@@ -480,8 +630,12 @@ async def send_ai_fallback_used_alert(
             "fallback_provider": fallback_provider,
             "fallback_model": fallback_model,
             "ai_log_ids": ai_log_ids,
+            "request_type": request_type,
         },
     )
+    if sent:
+        _fallback_used_cooldown.mark_sent(fingerprint)
+    return sent
 
 
 async def notify_admins_about_error(

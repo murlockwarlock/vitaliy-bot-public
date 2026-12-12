@@ -506,6 +506,7 @@ def back_to_extended():
 
 def ai_settings_keyboard(current_provider: str):
     builder = InlineKeyboardBuilder()
+    norm_current = (current_provider or "OpenAI").strip().lower()
     providers = {
         "DeepSeek": "ai_provider_DeepSeek",
         "KIE": "ai_provider_KIE",
@@ -513,11 +514,75 @@ def ai_settings_keyboard(current_provider: str):
         "OpenRouter": "ai_provider_OpenRouter",
     }
     for name, callback_data in providers.items():
-        text = f"✅ {name}" if name == current_provider else name
+        text = f"✅ {name}" if name.lower() == norm_current else name
         builder.button(text=text, callback_data=callback_data)
     builder.button(text="⚙️ Провайдеры и модели", callback_data="admin_ai_keys")
+    builder.button(text="🛡 Параметры и Fallback ИИ", callback_data="admin_ai_runtime_settings")
+    builder.button(text="📊 Диагностика ИИ", callback_data="admin_ai_diagnostics")
     builder.button(text="📜 Логи запросов ИИ", callback_data="admin_ai_logs_0_all")
     builder.button(text="⬅️ Назад", callback_data="admin_section_ai")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def ai_runtime_settings_keyboard(
+    *,
+    allow_fallback: bool,
+    fallback_provider: str | None,
+    fallback_model: str | None,
+    temperature: float,
+    max_tokens: int,
+    transcription_provider: str,
+    max_voice_duration_sec: int,
+):
+    builder = InlineKeyboardBuilder()
+    fb_icon = "🟢" if allow_fallback else "⚪️"
+    builder.button(
+        text=f"{fb_icon} Fallback: {'Вкл' if allow_fallback else 'Выкл'}",
+        callback_data="admin_ai_toggle_fallback",
+    )
+    builder.button(
+        text=f"🔁 Fallback провайдер: {fallback_provider or 'не задан'}",
+        callback_data="admin_ai_fb_prov_menu",
+    )
+    builder.button(
+        text=f"🎯 Fallback модель: {fallback_model or 'по умолчанию'}",
+        callback_data="admin_ai_set_fb_model",
+    )
+    builder.button(
+        text=f"🌡 Temperature: {temperature:g}",
+        callback_data="admin_ai_set_temperature",
+    )
+    builder.button(
+        text=f"📏 Max Tokens: {max_tokens}",
+        callback_data="admin_ai_set_max_tokens",
+    )
+    builder.button(
+        text=f"🎙 Транскрибация: {transcription_provider}",
+        callback_data="admin_ai_toggle_transcription_provider",
+    )
+    builder.button(
+        text=f"⏱ Лимит голоса: {max_voice_duration_sec} сек",
+        callback_data="admin_ai_set_max_voice_sec",
+    )
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_settings")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def ai_fallback_provider_keyboard(current_fb: str | None):
+    builder = InlineKeyboardBuilder()
+    cur = (current_fb or "").strip().lower()
+    options = [
+        ("🚫 Не задан", "admin_ai_fb_prov_off", cur == ""),
+        ("OpenAI", "admin_ai_fb_prov_OpenAI", cur == "openai"),
+        ("DeepSeek", "admin_ai_fb_prov_DeepSeek", cur == "deepseek"),
+        ("KIE", "admin_ai_fb_prov_KIE", cur == "kie"),
+        ("OpenRouter", "admin_ai_fb_prov_OpenRouter", cur == "openrouter"),
+    ]
+    for label, cb_data, selected in options:
+        builder.button(text=f"✅ {label}" if selected else label, callback_data=cb_data)
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_runtime_settings")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -618,8 +683,10 @@ def ai_keys_models_keyboard(
     image_model: str,
     image_edit_model: str,
     transcription_model: str,
-    openrouter_model: str = "openai/gpt-5.6-terra",
+    openrouter_model: str | None = None,
 ):
+    from openrouter_models import OPENROUTER_DEFAULT_MODEL
+    eff_or_model = openrouter_model or OPENROUTER_DEFAULT_MODEL
     builder = InlineKeyboardBuilder()
     builder.button(text="🔑 Ключ OpenAI", callback_data="set_ai_apikey")
     builder.button(text="🔑 Ключ DeepSeek", callback_data="set_ds_apikey")
@@ -628,14 +695,14 @@ def ai_keys_models_keyboard(
     builder.button(text=f"🧠 Модель OpenAI: {openai_model}", callback_data="set_model_openai")
     builder.button(text=f"🧠 Модель DeepSeek: {deepseek_model}", callback_data="set_model_deepseek")
     builder.button(text=f"🧠 Модель KIE: {kie_model}", callback_data="set_model_kie")
-    builder.button(text=f"🧠 Модель OpenRouter: {openrouter_model}", callback_data="set_model_openrouter")
+    builder.button(text=f"🧠 Модель OpenRouter: {eff_or_model}", callback_data="set_model_openrouter")
     builder.button(text=f"👁️ Vision: {vision_model}", callback_data="set_kie_vision_model")
     builder.button(text=f"🖼 Генерация: {image_model}", callback_data="set_kie_image_model")
     builder.button(text=f"🎨 Редактирование: {image_edit_model}", callback_data="set_kie_image_edit_model")
     builder.button(text=f"🗣️ Аудио: {transcription_model}", callback_data="set_kie_transcription_model")
     builder.button(text="💳 Проверить кредиты KIE", callback_data="check_kie_credits")
-    builder.button(text=f"📌 Первые: {context_first}", callback_data="set_mem_first")
-    builder.button(text=f"🔄 Последние: {context_recent}", callback_data="set_mem_recent")
+    builder.button(text=f"📌 Первые ходы: {context_first}", callback_data="set_mem_first")
+    builder.button(text=f"🔄 Последние ходы: {context_recent}", callback_data="set_mem_recent")
     builder.button(text="⬅️ Назад", callback_data="admin_ai_settings")
     builder.adjust(2, 2, 2, 2, 1, 1, 1, 1, 2, 1)
     return builder.as_markup()

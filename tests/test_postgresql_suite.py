@@ -2306,3 +2306,119 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     if s_cfg:
                         s_cfg.notifications_enabled = orig_sub_notifs
                 await session.commit()
+
+    async def test_ai007_ai022_postgresql_upserts_schema_and_persistent_fsm(self):
+        """AI-007 & AI-022: Verify dialect_upsert, CASE monotonic guard, float timeout, schema compat & SQLAlchemyFSMStorage on PostgreSQL 18."""
+        from aiogram.fsm.storage.base import StorageKey
+        import ai_dialogue_service
+        import database as db_mod
+        import fsm_storage
+        from database import (
+            AIConfig,
+            AILog,
+            AiDisclaimerClaim,
+            FSMStateRecord,
+            FunnelConfig,
+            PendingAiFlow,
+            User,
+            UserTopicSession,
+            dialect_upsert,
+        )
+
+        uid = self._unique_id(5500000)
+        key = StorageKey(bot_id=8811, chat_id=uid, user_id=uid)
+        orig_timeout = None
+
+        async with self.engine.begin() as conn:
+            await _ensure_postgresql_compat_schema(conn)
+            cols_ai_cfg = {
+                row[0]
+                for row in (
+                    await conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'ai_config'"
+                        )
+                    )
+                ).fetchall()
+            }
+            self.assertTrue({"max_tokens", "openrouter_api_key", "allow_fallback", "max_voice_duration_sec"}.issubset(cols_ai_cfg))
+
+            cols_ai_logs = {
+                row[0]
+                for row in (
+                    await conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'ai_logs'"
+                        )
+                    )
+                ).fetchall()
+            }
+            self.assertTrue({"prompt_tokens", "completion_tokens", "total_tokens", "cost_usd"}.issubset(cols_ai_logs))
+
+        try:
+            async with self.session_maker() as session:
+                session.add(User(id=uid, first_name="PgAiUser", username=f"pg_ai_{uid}"))
+                f_cfg = await session.get(FunnelConfig, 1)
+                if f_cfg:
+                    orig_timeout = f_cfg.meditation_timeout_hours
+                    f_cfg.meditation_timeout_hours = 0.5
+                else:
+                    session.add(FunnelConfig(id=1, meditation_timeout_hours=0.5))
+                await session.commit()
+
+            # 1. Float meditation_timeout_hours persisted accurately on PostgreSQL
+            async with self.session_maker() as session:
+                f_cfg_reloaded = await session.get(FunnelConfig, 1)
+                self.assertAlmostEqual(float(f_cfg_reloaded.meditation_timeout_hours), 0.5, places=3)
+
+            # 2. dialect_upsert + SQL CASE monotonic guard on UserTopicSession & PendingAiFlow & AiDisclaimerClaim
+            async with self.session_maker() as session:
+                d5 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 5, monotonic=True)
+                self.assertEqual(d5, 5)
+                d3 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 3, monotonic=True)
+                self.assertEqual(d3, 5, "Monotonic CASE guard must not downgrade active_dialogue_id on PostgreSQL")
+                d7 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 7, monotonic=True)
+                self.assertEqual(d7, 7)
+
+                await ai_dialogue_service.store_pending_ai_flow(session, uid, "topic", {"topic_slug": "stress"})
+                await ai_dialogue_service.store_pending_ai_flow(session, uid, "topic", {"topic_slug": "relationships"})
+                flow = await session.get(PendingAiFlow, uid)
+                self.assertIn("relationships", flow.payload_json)
+
+                claim_stmt = dialect_upsert(session, AiDisclaimerClaim).values(
+                    user_id=uid,
+                    version=1,
+                    accepted_at=msk_now(),
+                ).on_conflict_do_nothing(index_elements=["user_id", "version"])
+                await session.execute(claim_stmt)
+                await session.execute(claim_stmt)
+                await session.commit()
+
+            # 3. Persistent SQLAlchemyFSMStorage across a fresh storage instance on PostgreSQL 18
+            with patch.object(fsm_storage, "async_session_maker", self.session_maker), \
+                 patch.object(db_mod, "async_session_maker", self.session_maker):
+                st1 = fsm_storage.SQLAlchemyFSMStorage()
+                await st1.set_state(key, "UniversalTestStates:answering")
+                await st1.set_data(key, {"question_idx": 3, "topic": "stress"})
+
+                st2 = fsm_storage.SQLAlchemyFSMStorage()
+                self.assertEqual(await st2.get_state(key), "UniversalTestStates:answering")
+                self.assertEqual(await st2.get_data(key), {"question_idx": 3, "topic": "stress"})
+
+                await st2.set_state(key, None)
+                await st2.set_data(key, {})
+                self.assertIsNone(await st2.get_state(key))
+        finally:
+            async with self.session_maker() as session:
+                await session.execute(delete(FSMStateRecord).where(FSMStateRecord.key.like(f"%:{uid}:{uid}")))
+                await session.execute(delete(AiDisclaimerClaim).where(AiDisclaimerClaim.user_id == uid))
+                await session.execute(delete(PendingAiFlow).where(PendingAiFlow.user_id == uid))
+                await session.execute(delete(UserTopicSession).where(UserTopicSession.user_id == uid))
+                await session.execute(delete(User).where(User.id == uid))
+                if orig_timeout is not None:
+                    f_cfg = await session.get(FunnelConfig, 1)
+                    if f_cfg:
+                        f_cfg.meditation_timeout_hours = orig_timeout
+                await session.commit()
