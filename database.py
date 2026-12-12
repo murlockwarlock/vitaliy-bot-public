@@ -60,6 +60,58 @@ def _sqlite_connection_db_path(cursor) -> str | None:
     return None
 
 
+def _desired_sqlite_sync_mode(db_path: str | None, previous_mode: str | None) -> str:
+    """Return target SQLite synchronous mode: 'off', 'full', or 'default'."""
+    if is_sqlite_fast_sync_eligible(db_path):
+        return "off"
+    if _SQLITE_DURABILITY_MODE or os.getenv("CI_SQLITE_DURABILITY_MODE") == "1":
+        return "full"
+    if previous_mode == "off":
+        # Leaving fast-sync on a reused pooled connection must explicitly restore
+        # SQLite's default FULL durability instead of leaking synchronous=OFF.
+        return "full"
+    return "default"
+
+
+def _apply_sqlite_sync_pragma(dbapi_connection, connection_record, cursor=None) -> None:
+    info = connection_record.info
+    prev_mode = info.get("sqlite_sync_mode")
+    if os.getenv("TESTING") != "1" and prev_mode != "off":
+        if prev_mode is None:
+            info["sqlite_sync_mode"] = "default"
+        return
+
+    owns_cursor = cursor is None
+    try:
+        if "sqlite_db_path" not in info:
+            if cursor is None:
+                cursor = dbapi_connection.cursor()
+            info["sqlite_db_path"] = _sqlite_connection_db_path(cursor)
+
+        db_path = info.get("sqlite_db_path")
+        desired = _desired_sqlite_sync_mode(db_path, prev_mode)
+        if desired == prev_mode or (desired == "default" and prev_mode == "full"):
+            return
+
+        if desired == "off":
+            if cursor is None:
+                cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA synchronous=OFF;")
+            cursor.execute("PRAGMA temp_store=MEMORY;")
+            info["sqlite_sync_mode"] = "off"
+        elif desired == "full":
+            if cursor is None:
+                cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA synchronous=FULL;")
+            cursor.execute("PRAGMA temp_store=DEFAULT;")
+            info["sqlite_sync_mode"] = "full"
+        else:
+            info["sqlite_sync_mode"] = "default"
+    finally:
+        if owns_cursor and cursor is not None:
+            cursor.close()
+
+
 @event.listens_for(Engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
     mod = type(dbapi_connection).__module__
@@ -67,15 +119,23 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
         return
     try:
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL;")
-        cursor.execute("PRAGMA busy_timeout=30000;")
-        db_path = _sqlite_connection_db_path(cursor)
-        if is_sqlite_fast_sync_eligible(db_path):
-            cursor.execute("PRAGMA synchronous=OFF;")
-            cursor.execute("PRAGMA temp_store=MEMORY;")
-        elif _SQLITE_DURABILITY_MODE or os.getenv("CI_SQLITE_DURABILITY_MODE") == "1":
-            cursor.execute("PRAGMA synchronous=FULL;")
-        cursor.close()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA busy_timeout=30000;")
+            _apply_sqlite_sync_pragma(dbapi_connection, connection_record, cursor=cursor)
+        finally:
+            cursor.close()
+    except Exception:
+        pass
+
+
+@event.listens_for(Engine, "checkout")
+def _sync_sqlite_pragma_on_checkout(dbapi_connection, connection_record, connection_proxy):
+    mod = type(dbapi_connection).__module__
+    if "sqlite" not in mod:
+        return
+    try:
+        _apply_sqlite_sync_pragma(dbapi_connection, connection_record)
     except Exception:
         pass
 

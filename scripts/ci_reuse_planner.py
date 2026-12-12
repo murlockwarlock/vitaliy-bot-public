@@ -132,24 +132,109 @@ def find_reverse_importers(changed_test_files: Iterable[str], repo_root: Path) -
     return importers
 
 
-def file_uses_postgres_integration(source: str, filename: str = "<string>") -> bool:
-    if any(tok in source for tok in ("postgres_integration", "TEST_POSTGRES_DATABASE_URL", "postgresql+asyncpg://")):
-        return True
+def _ast_has_postgres_marker(source: str, filename: str = "<string>") -> bool | None:
+    """Strictly check AST markers/pytestmark (never substring search); None on syntax error."""
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError:
-        return True  # fail closed
+        return None
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "pytestmark":
                     if "postgres_integration" in ast.dump(node.value):
                         return True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == "pytestmark"
+                and node.value is not None
+                and "postgres_integration" in ast.dump(node.value)
+            ):
+                return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for dec in node.decorator_list:
                 if "postgres_integration" in ast.dump(dec):
                     return True
     return False
+
+
+@dataclass(frozen=True)
+class FileTestClassification:
+    file_path: str
+    preflight_count: int = 0
+    sqlite_count: int = 0
+    postgres_count: int = 0
+
+    @property
+    def total_count(self) -> int:
+        return self.preflight_count + self.sqlite_count + self.postgres_count
+
+
+def classify_changed_files_via_pytest(
+    changed_files: Iterable[str],
+    *,
+    repo_root: Path | None = None,
+    python_exe: str | None = None,
+) -> dict[str, FileTestClassification]:
+    """Classify changed test files via actual pytest collection (never string matching)."""
+    norm_files = sorted({normalize_rel_path(f) for f in changed_files})
+    if not norm_files:
+        return {}
+
+    try:
+        from scripts.ci_test_shards import collect_suite
+    except ImportError:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from ci_test_shards import collect_suite
+
+    suite = collect_suite(
+        files=norm_files,
+        python_exe=python_exe,
+        use_cache=False,
+        cwd=repo_root,
+    )
+
+    counts: dict[str, list[int]] = {f: [0, 0, 0] for f in norm_files}
+    unexpected_files: set[str] = set()
+
+    for nodeid in suite.preflight_nodes_ordered:
+        fpath = normalize_rel_path(nodeid.split("::", 1)[0])
+        if fpath not in counts:
+            unexpected_files.add(fpath)
+            continue
+        counts[fpath][0] += 1
+
+    for nodeid in suite.regression_nodes_ordered:
+        fpath = normalize_rel_path(nodeid.split("::", 1)[0])
+        if fpath not in counts:
+            unexpected_files.add(fpath)
+            continue
+        counts[fpath][1] += 1
+
+    for nodeid in suite.pg_nodes_ordered:
+        fpath = normalize_rel_path(nodeid.split("::", 1)[0])
+        if fpath not in counts:
+            unexpected_files.add(fpath)
+            continue
+        counts[fpath][2] += 1
+
+    if unexpected_files:
+        raise RuntimeError(
+            f"pytest collection returned unexpected files outside changed set: {sorted(unexpected_files)}"
+        )
+
+    return {
+        fpath: FileTestClassification(
+            file_path=fpath,
+            preflight_count=preflight_n,
+            sqlite_count=sqlite_n,
+            postgres_count=pg_n,
+        )
+        for fpath, (preflight_n, sqlite_n, pg_n) in counts.items()
+    }
 
 
 def expand_colocated_test_files(files: Iterable[str], repo_root: Path) -> list[str]:
@@ -170,6 +255,23 @@ class AnchorRunCandidate:
     html_url: str
     jobs: dict[str, str]  # job_name -> conclusion
 
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "head_sha": self.head_sha,
+            "html_url": self.html_url,
+            "jobs": dict(self.jobs),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AnchorRunCandidate":
+        return cls(
+            run_id=int(data["run_id"]),
+            head_sha=str(data.get("head_sha") or ""),
+            html_url=str(data.get("html_url") or ""),
+            jobs={str(k): str(v) for k, v in (data.get("jobs") or {}).items()},
+        )
+
 
 @dataclass
 class ReusePlan:
@@ -187,6 +289,46 @@ class ReusePlan:
     run_sqlite_targeted: bool = False
     targeted_sqlite_files: list[str] = field(default_factory=list)
     run_postgres: bool = True
+    needs_collection: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "mode": self.mode,
+            "reuse_verified": self.reuse_verified,
+            "reason": self.reason,
+            "head_sha": self.head_sha,
+            "base_sha": self.base_sha,
+            "anchor_sha": self.anchor_sha,
+            "anchor_run_id": self.anchor_run_id,
+            "anchor_run_url": self.anchor_run_url,
+            "changed_files": list(self.changed_files),
+            "run_preflight": self.run_preflight,
+            "run_sqlite_shards": self.run_sqlite_shards,
+            "run_sqlite_targeted": self.run_sqlite_targeted,
+            "targeted_sqlite_files": list(self.targeted_sqlite_files),
+            "run_postgres": self.run_postgres,
+            "needs_collection": self.needs_collection,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ReusePlan":
+        return cls(
+            mode=str(data["mode"]),
+            reuse_verified=bool(data["reuse_verified"]),
+            reason=str(data["reason"]),
+            head_sha=str(data.get("head_sha") or ""),
+            base_sha=str(data.get("base_sha") or ""),
+            anchor_sha=str(data.get("anchor_sha") or ""),
+            anchor_run_id=str(data.get("anchor_run_id") or ""),
+            anchor_run_url=str(data.get("anchor_run_url") or ""),
+            changed_files=[str(x) for x in (data.get("changed_files") or [])],
+            run_preflight=bool(data.get("run_preflight", True)),
+            run_sqlite_shards=bool(data.get("run_sqlite_shards", True)),
+            run_sqlite_targeted=bool(data.get("run_sqlite_targeted", False)),
+            targeted_sqlite_files=[str(x) for x in (data.get("targeted_sqlite_files") or [])],
+            run_postgres=bool(data.get("run_postgres", True)),
+            needs_collection=bool(data.get("needs_collection", False)),
+        )
 
     def render_markdown_summary(self) -> str:
         lines = [
@@ -255,6 +397,8 @@ def plan_ci_execution(
     read_file_at_ref_fn: Callable[[str, str], str | None],
     repo_root: Path,
     total_shards: int = DEFAULT_TOTAL_SHARDS,
+    classify_files_fn: Callable[[list[str]], dict[str, FileTestClassification]] | None = None,
+    precheck_only: bool = False,
 ) -> ReusePlan:
     # 1. Draft Fast CI mode (unchanged)
     if event_name == "pull_request" and is_draft and not has_full_ci_label and not force_full_ci:
@@ -334,9 +478,45 @@ def plan_ci_execution(
             "cannot prove isolation, running mandatory full CI."
         )
 
-    # 6. Classify affected suites (preflight, SQLite targeted, PostgreSQL 18)
+    if precheck_only:
+        return ReusePlan(
+            mode="full",
+            reuse_verified=False,
+            needs_collection=True,
+            reason=(
+                f"Isolated test-only diff from native full-CI anchor {anchor.head_sha[:12]} "
+                f"(Run #{anchor.run_id}) passed precheck: {len(changed_files)} standalone test file(s); "
+                "running pytest collection to classify affected suites."
+            ),
+            head_sha=head_sha,
+            base_sha=base_sha,
+            anchor_sha=anchor.head_sha,
+            anchor_run_id=str(anchor.run_id),
+            anchor_run_url=anchor.html_url,
+            changed_files=changed_files,
+            run_preflight=True,
+            run_sqlite_shards=True,
+            run_sqlite_targeted=False,
+            run_postgres=True,
+        )
+
+    # 6. Classify affected suites via actual pytest collection (fail closed on ambiguity/error)
+    classifier = classify_files_fn or (
+        lambda files: classify_changed_files_via_pytest(files, repo_root=repo_root)
+    )
+    try:
+        classifications = classifier(changed_files)
+    except Exception as exc:
+        return _full(
+            f"Unable to classify changed tests via pytest collection ({type(exc).__name__}: {exc}): "
+            "fail-closed to full CI."
+        )
+
+    if not isinstance(classifications, dict):
+        return _full("Invalid pytest classification result: fail-closed to full CI.")
+
     preflight_set = set(PREFLIGHT_TEST_FILES)
-    run_preflight = any(f in preflight_set for f in changed_files)
+    run_preflight = False
     run_postgres = False
     sqlite_candidates: list[str] = []
 
@@ -345,13 +525,38 @@ def plan_ci_execution(
         anchor_src = read_file_at_ref_fn(anchor.head_sha, f)
         if head_src is None:
             return _full(f"Cannot read changed file '{f}' at HEAD: fail-closed to full CI.")
-        uses_pg = file_uses_postgres_integration(head_src, f) or (
-            anchor_src is not None and file_uses_postgres_integration(anchor_src, f)
-        )
-        if uses_pg:
-            run_postgres = True
-        elif f not in preflight_set:
+
+        cls = classifications.get(f)
+        if cls is None or cls.total_count <= 0:
+            return _full(
+                f"Changed test file '{f}' collected 0 pytest items (ambiguous or empty): "
+                "fail-closed to full CI."
+            )
+
+        if anchor_src is not None:
+            anchor_has_pg = _ast_has_postgres_marker(anchor_src, f)
+            if anchor_has_pg is None:
+                return _full(
+                    f"Cannot parse anchor revision of '{f}' via AST: fail-closed to full CI."
+                )
+            if anchor_has_pg and cls.postgres_count == 0:
+                return _full(
+                    f"PostgreSQL marker membership changed for '{f}' since anchor {anchor.head_sha[:12]}: "
+                    "fail-closed to full CI."
+                )
+
+        if f in preflight_set and cls.preflight_count <= 0:
+            return _full(
+                f"Preflight test file '{f}' collected 0 preflight tests: fail-closed to full CI."
+            )
+
+        # Independent suite assignment (never mutually exclusive: hybrid files run every affected suite)
+        if cls.preflight_count > 0:
+            run_preflight = True
+        if cls.sqlite_count > 0:
             sqlite_candidates.append(f)
+        if cls.postgres_count > 0:
+            run_postgres = True
 
     targeted_sqlite_files = expand_colocated_test_files(sqlite_candidates, repo_root) if sqlite_candidates else []
     run_sqlite_targeted = bool(targeted_sqlite_files)
@@ -480,6 +685,7 @@ def _write_github_outputs(plan: ReusePlan, output_path: str | None) -> None:
     kv = {
         "mode": plan.mode,
         "reuse_verified": "true" if plan.reuse_verified else "false",
+        "needs_collection": "true" if plan.needs_collection else "false",
         "reason": plan.reason.replace("\n", " "),
         "anchor_sha": plan.anchor_sha,
         "anchor_run_id": plan.anchor_run_id,
@@ -497,9 +703,19 @@ def _write_github_outputs(plan: ReusePlan, output_path: str | None) -> None:
     print(json.dumps(kv, ensure_ascii=False, indent=2))
 
 
+def _write_step_summary(plan: ReusePlan, summary_out: str = "") -> None:
+    summary_md = plan.render_markdown_summary()
+    if summary_out:
+        Path(summary_out).write_text(summary_md, encoding="utf-8")
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with open(step_summary, "a", encoding="utf-8") as fh:
+            fh.write("\n" + summary_md)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fail-closed CI reuse planner")
-    parser.add_argument("--event-name", required=True)
+    parser.add_argument("--event-name", default="")
     parser.add_argument("--is-draft", default="false")
     parser.add_argument("--has-full-ci-label", default="false")
     parser.add_argument("--force-full-ci", default="false")
@@ -510,20 +726,48 @@ def main() -> int:
     parser.add_argument("--workflow-file", default="ci.yml")
     parser.add_argument("--total-shards", type=int, default=DEFAULT_TOTAL_SHARDS)
     parser.add_argument("--summary-out", default="")
+    parser.add_argument("--precheck-only", action="store_true")
+    parser.add_argument("--plan-json", default="")
+    parser.add_argument("--emit-plan-json", default="")
+    parser.add_argument("--anchor-candidates-out", default="")
+    parser.add_argument("--anchor-candidates-in", default="")
     args = parser.parse_args()
+
+    if args.emit_plan_json:
+        raw = json.loads(Path(args.emit_plan_json).read_text(encoding="utf-8"))
+        plan = ReusePlan.from_dict(raw)
+        _write_github_outputs(plan, os.environ.get("GITHUB_OUTPUT"))
+        _write_step_summary(plan, args.summary_out)
+        return 0
+
+    if not args.event_name:
+        parser.error("--event-name is required unless --emit-plan-json is used")
 
     is_draft = args.is_draft.strip().lower() == "true"
     has_full_ci_label = args.has_full_ci_label.strip().lower() == "true"
     force_full_ci = args.force_full_ci.strip().lower() == "true"
 
     candidates: list[AnchorRunCandidate] = []
-    if args.event_name == "pull_request" and not is_draft and not has_full_ci_label and not force_full_ci:
+    if args.anchor_candidates_in:
+        try:
+            loaded = json.loads(Path(args.anchor_candidates_in).read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                candidates = [AnchorRunCandidate.from_dict(item) for item in loaded]
+        except Exception:
+            candidates = []
+    elif args.event_name == "pull_request" and not is_draft and not has_full_ci_label and not force_full_ci:
         token = os.environ.get("GITHUB_TOKEN", "")
         candidates = fetch_github_anchor_candidates(
             repo=args.repo,
             branch=args.head_branch,
             workflow_file=args.workflow_file,
             token=token,
+        )
+
+    if args.anchor_candidates_out:
+        Path(args.anchor_candidates_out).write_text(
+            json.dumps([c.to_dict() for c in candidates], ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
 
     plan = plan_ci_execution(
@@ -539,16 +783,19 @@ def main() -> int:
         read_file_at_ref_fn=_git_read_file_at_ref,
         repo_root=Path.cwd(),
         total_shards=args.total_shards,
+        precheck_only=args.precheck_only,
     )
 
+    if args.plan_json:
+        Path(args.plan_json).write_text(
+            json.dumps(plan.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        _write_github_outputs(plan, os.environ.get("GITHUB_OUTPUT"))
+        return 0
+
     _write_github_outputs(plan, os.environ.get("GITHUB_OUTPUT"))
-    summary_md = plan.render_markdown_summary()
-    if args.summary_out:
-        Path(args.summary_out).write_text(summary_md, encoding="utf-8")
-    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if step_summary:
-        with open(step_summary, "a", encoding="utf-8") as fh:
-            fh.write("\n" + summary_md)
+    _write_step_summary(plan, args.summary_out)
     return 0
 
 

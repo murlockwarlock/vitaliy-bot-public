@@ -175,6 +175,7 @@ async def test_client_profile_children_keep_the_message_context_token():
         await session.commit()
 
     state = _state(ADMIN_ID)
+    await state.update_data(client_search_query=str(client_id))
     list_callback = _callback("admin_clients_list_2", message_id=713, chat_id=713)
     with patch("handlers.send_smart_content", new_callable=AsyncMock) as render:
         await handlers.admin_clients_list(list_callback, state)

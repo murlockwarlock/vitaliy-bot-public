@@ -67,7 +67,8 @@ import pytest
 
 sentinel = sys.argv[1]
 marker_name = sys.argv[2]
-targets = sys.argv[3:]
+rootdir = sys.argv[3]
+targets = sys.argv[4:]
 
 class _Collector:
     def __init__(self):
@@ -80,7 +81,11 @@ class _Collector:
             self.items.append({"nodeid": nodeid, "file": file_path, "postgres": has_pg})
 
 collector = _Collector()
-rc = pytest.main(["--collect-only", "-q", "--no-header", "--no-summary", *targets], plugins=[collector])
+pytest_args = ["--collect-only", "-q", "--no-header", "--no-summary"]
+if rootdir:
+    pytest_args.extend(["--rootdir", rootdir])
+pytest_args.extend(targets)
+rc = pytest.main(pytest_args, plugins=[collector])
 if rc not in (0, 5):
     sys.exit(rc)
 print(sentinel + json.dumps(collector.items, ensure_ascii=False))
@@ -116,7 +121,7 @@ class CollectedSuite:
         return set(self.regression_nodes_ordered)
 
 
-_COLLECTION_CACHE: dict[tuple[str, tuple[str, ...], str], CollectedSuite] = {}
+_COLLECTION_CACHE: dict[tuple[str, tuple[str, ...], str, str], CollectedSuite] = {}
 
 
 def clear_collection_cache() -> None:
@@ -145,16 +150,18 @@ def collect_suite(
     python_exe: str | None = None,
     *,
     use_cache: bool = True,
+    cwd: str | Path | None = None,
 ) -> CollectedSuite:
     """Collect all test items with marker metadata in ONE single pytest invocation."""
     exe = python_exe or sys.executable
     targets = tuple(_normalize_target_path(t) for t in (files if files is not None else [tests_dir]))
-    cache_key = (os.path.abspath(tests_dir), targets, exe)
+    resolved_cwd = str(Path(cwd).resolve()) if cwd is not None else ""
+    cache_key = (os.path.abspath(tests_dir), targets, exe, resolved_cwd)
     if use_cache and cache_key in _COLLECTION_CACHE:
         return _COLLECTION_CACHE[cache_key]
 
-    cmd = [exe, "-c", _COLLECT_INLINE_SCRIPT, _COLLECT_SENTINEL, POSTGRES_MARKER, *targets]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    cmd = [exe, "-c", _COLLECT_INLINE_SCRIPT, _COLLECT_SENTINEL, POSTGRES_MARKER, resolved_cwd, *targets]
+    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=resolved_cwd or None)
     if proc.returncode not in (0, 5):
         raise RuntimeError(
             f"pytest single-pass collection failed (rc={proc.returncode}):\n"
@@ -583,6 +590,7 @@ def run_targeted_sqlite(targets: list[str]) -> int:
     if expected == 0:
         print(f"No SQLite tests collected for targets: {expanded_targets}", file=sys.stderr)
         return 1
+    pytest_targets = list(suite.sqlite_nodes_ordered) if suite.pg_nodes_ordered else expanded_targets
     print(
         f"Running targeted SQLite suite: {len(expanded_targets)} targets, {expected} tests "
         f"({', '.join(expanded_targets)})",
@@ -598,7 +606,7 @@ def run_targeted_sqlite(targets: list[str]) -> int:
         "faulthandler_timeout=120",
         "-m",
         f"not {POSTGRES_EXPRESSION}",
-        *expanded_targets,
+        *pytest_targets,
     ]
     return _run_and_require_all(cmd, expected, "Targeted SQLite suite")
 
@@ -646,7 +654,9 @@ def main() -> int:
             print("No PostgreSQL tests collected", file=sys.stderr)
             return 1
         pg_files = sorted(_files_from_nodes(suite.pg_nodes_ordered))
-        cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-m", POSTGRES_EXPRESSION, *pg_files]
+        sqlite_files = _files_from_nodes(suite.sqlite_nodes_ordered)
+        pg_targets = list(suite.pg_nodes_ordered) if any(f in sqlite_files for f in pg_files) else pg_files
+        cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-m", POSTGRES_EXPRESSION, *pg_targets]
         return _run_and_require_all(cmd, expected, "PostgreSQL suite")
 
     if not args.run or args.shard is None or not 1 <= args.shard <= args.total_shards:
