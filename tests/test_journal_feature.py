@@ -1920,6 +1920,16 @@ class TestJournalPR4FinalFiveDefects(JournalFeatureBaseTest):
             self.assertNotIn("Late Primary Result", msg)
             self.assertIn("уже завершён или был восстановлен", msg)
 
+        # In production, CAS loss happens because recovery already transitioned Case A's op out of 'running'.
+        # Reflect that DB transition before Case B so DB-level logical_key dedup does not treat Case A as still active.
+        async with async_session_maker() as session:
+            await session.execute(
+                update(JournalAiOperation)
+                .where(JournalAiOperation.user_id == user.id, JournalAiOperation.status == "running")
+                .values(status="failed", lease_until=None)
+            )
+            await session.commit()
+
         # Case B: Fallback provider returns after CAS ownership lost
         fb_resp = StructuredAIResponse(
             text="Late Fallback Result",
