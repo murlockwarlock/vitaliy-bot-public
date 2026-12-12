@@ -33,12 +33,13 @@ from database import (
     JournalReward,
     JournalSettings,
     PaymentConfig,
+    SubscriptionConfig,
     Topic,
     User,
     UserSubscription,
     async_session_maker,
 )
-from time_utils import msk_now
+from time_utils import msk_now, normalize_msk_naive
 from universal_tests import get_answer_options, get_question_type
 
 logger = logging.getLogger("journal_service")
@@ -363,6 +364,91 @@ async def execute_transaction_a(
     }
 
 
+def build_journal_logical_key(
+    user_id: int,
+    operation_type: str,
+    *,
+    entry_id: int | None = None,
+    operation_key: str | None = None,
+) -> str | None:
+    """Build deterministic logical key for DB-level active-operation deduplication.
+
+    Independent of random callback tokens (`token8`):
+    - daily_summary / summary_retry on the same (user_id, entry_id) share `summary:{user_id}:{entry_id}`.
+    - dynamics_7 / dynamics_21 on the same (user_id, operation_type) share `dynamics:{user_id}:{operation_type}`.
+    - quick_note_ai on the same (user_id, note_id) shares `quick_note:{user_id}:{note_id}`.
+    Only active (`status = 'running'`) rows are constrained by the partial unique index,
+    so intentional re-generation after completion (`succeeded` / `failed`) is always allowed.
+    """
+    op_type = (operation_type or "").strip()
+    if op_type in ("daily_summary", "summary_retry") and entry_id is not None:
+        return f"summary:{user_id}:{entry_id}"
+    if op_type.startswith("dynamics_"):
+        return f"dynamics:{user_id}:{op_type}"
+    if op_type == "quick_note_ai":
+        if entry_id is not None:
+            return f"quick_note:{user_id}:{entry_id}"
+        if operation_key and operation_key.startswith("quick_note_ai:"):
+            parts = operation_key.split(":")
+            if len(parts) >= 2 and parts[1].strip():
+                return f"quick_note:{user_id}:{parts[1].strip()}"
+    return None
+
+
+async def _recover_single_stale_journal_op(
+    session: AsyncSession,
+    op_id: int,
+    now: datetime,
+) -> bool:
+    """Atomically transition one expired running operation to `failed` and refund tokens at most once."""
+    cas_stmt = (
+        update(JournalAiOperation)
+        .where(
+            JournalAiOperation.id == op_id,
+            JournalAiOperation.status == "running",
+            JournalAiOperation.lease_until != None,
+            JournalAiOperation.lease_until <= now,
+        )
+        .values(
+            status="failed",
+            completed_at=now,
+            lease_until=None,
+        )
+        .returning(
+            JournalAiOperation.id,
+            JournalAiOperation.user_id,
+            JournalAiOperation.token_cost,
+            JournalAiOperation.charged_at,
+            JournalAiOperation.refunded_at,
+        )
+    )
+    res = (await session.execute(cas_stmt)).fetchone()
+    if not res:
+        return False
+
+    _, uid, token_cost, charged_at, refunded_at = res
+    if charged_at is not None and refunded_at is None and token_cost > 0:
+        refund_stmt = (
+            update(JournalAiOperation)
+            .where(
+                JournalAiOperation.id == op_id,
+                JournalAiOperation.charged_at != None,
+                JournalAiOperation.refunded_at == None,
+            )
+            .values(refunded_at=now)
+            .returning(JournalAiOperation.token_cost)
+        )
+        refund_won = (await session.execute(refund_stmt)).scalar()
+        if refund_won:
+            await session.execute(
+                update(User)
+                .where(User.id == uid)
+                .values(balance=cast(func.round(cast(func.coalesce(User.balance, 0.0) + token_cost, Numeric(18, 4)), 4), Float))
+            )
+    await session.commit()
+    return True
+
+
 async def initiate_journal_ai_operation(
     session: AsyncSession,
     operation_key: str,
@@ -372,12 +458,18 @@ async def initiate_journal_ai_operation(
     topic_slug: str = "journal",
 ) -> tuple[JournalAiOperation, bool]:
     """
-    Initiate or reuse a JournalAiOperation:
-    - Checks duplicate operation_key;
-    - If running and leased, or succeeded, returns (op, False) [no bill, no AI call];
-    - If new, checks if billable (token mode & paid topic & non-admin);
-    - If billable, atomically CAS decrements balance and sets charged_at in ONE transaction;
-    - Returns (op, True) if caller won execution rights.
+    Initiate or reuse a JournalAiOperation with DB-level atomic deduplication:
+    - Exact duplicate `operation_key` returns `(existing_op, False)`;
+    - Active (`status='running'`) logical-key duplicates across different `operation_key`/`token8`
+      are prevented atomically by partial unique index `uq_journal_ai_ops_active_logical_key`
+      (PostgreSQL & SQLite), including across concurrent processes & sessions;
+    - Stale crashed operations (`status='running'` with `lease_until <= now`) colliding on
+      `logical_key` from a fresh `operation_key` are atomically recovered (with once-only refund)
+      so users are never permanently stuck after restart;
+    - Completed (`succeeded`/`failed`) operations do not hold the partial unique index,
+      preserving intentional re-generation;
+    - If billable, atomically CAS decrements balance and sets `charged_at` in ONE transaction;
+    - Returns `(op, True)` if caller won execution rights.
     """
     now = msk_now()
     existing_op = await session.scalar(
@@ -394,6 +486,13 @@ async def initiate_journal_ai_operation(
             # Stale op waiting for background recovery
             return existing_op, False
 
+    logical_key = build_journal_logical_key(
+        user_id,
+        operation_type,
+        entry_id=entry_id,
+        operation_key=operation_key,
+    )
+
     user = await session.get(User, user_id)
     if not user:
         raise ValueError("Пользователь не найден.")
@@ -405,10 +504,20 @@ async def initiate_journal_ai_operation(
         topic = await session.scalar(select(Topic).where(Topic.slug == "journal"))
     payment_cfg = await session.get(PaymentConfig, 1)
 
-    # Billable check
+    # Billable & subscription access check
     is_admin = bool(user.is_admin)
     is_topic_paid = bool(topic.is_paid) if topic else True
     payment_mode = payment_cfg.mode if payment_cfg else "free"
+
+    if not is_admin and is_topic_paid and payment_mode == "subscription":
+        sub_conf = await session.get(SubscriptionConfig, 1)
+        if sub_conf is None or sub_conf.subscriptions_enabled:
+            user_sub = await session.scalar(
+                select(UserSubscription).where(UserSubscription.user_id == user_id)
+            )
+            effective_end = user_sub.end_date if user_sub else user.subscription_end
+            if not effective_end or normalize_msk_naive(effective_end) <= now:
+                raise PermissionError("Подписка неактивна или истекла.")
 
     is_billable = (
         not is_admin
@@ -421,28 +530,62 @@ async def initiate_journal_ai_operation(
 
     cost = round_tokens(float(payment_cfg.cost_per_message)) if (is_billable and payment_cfg and payment_cfg.cost_per_message is not None) else 0.0
 
-    try:
-        async with session.begin_nested():
-            op = JournalAiOperation(
-                operation_key=operation_key,
-                user_id=user_id,
-                entry_id=entry_id,
-                operation_type=operation_type,
-                status="running",
-                token_cost=cost if is_billable else 0.0,
-                owner_token=owner_token,
-                started_at=now,
-                lease_until=lease_until,
-                charged_at=None,
+    op: JournalAiOperation | None = None
+    for _attempt in range(2):
+        try:
+            async with session.begin_nested():
+                op = JournalAiOperation(
+                    operation_key=operation_key,
+                    logical_key=logical_key,
+                    user_id=user_id,
+                    entry_id=entry_id,
+                    operation_type=operation_type,
+                    status="running",
+                    token_cost=cost if is_billable else 0.0,
+                    owner_token=owner_token,
+                    started_at=now,
+                    lease_until=lease_until,
+                    charged_at=None,
+                )
+                session.add(op)
+                await session.flush()
+            break
+        except IntegrityError:
+            op = None
+            existing_by_key = await session.scalar(
+                select(JournalAiOperation).where(JournalAiOperation.operation_key == operation_key)
             )
-            session.add(op)
-            await session.flush()
-    except IntegrityError:
-        # Duplicate key contention: another process inserted first
-        existing = await session.scalar(
-            select(JournalAiOperation).where(JournalAiOperation.operation_key == operation_key)
-        )
-        return existing, False
+            if existing_by_key is not None:
+                return existing_by_key, False
+            if logical_key is not None:
+                existing_active = await session.scalar(
+                    select(JournalAiOperation).where(
+                        JournalAiOperation.logical_key == logical_key,
+                        JournalAiOperation.status == "running",
+                    )
+                )
+                if existing_active is not None:
+                    if existing_active.lease_until is not None and normalize_msk_naive(existing_active.lease_until) <= now:
+                        # Crashed/expired op from a previous process/restart — recover atomically and retry once
+                        await _recover_single_stale_journal_op(session, existing_active.id, now)
+                        session.expire_all()
+                        if _attempt == 0:
+                            continue
+                    return existing_active, False
+                if _attempt == 0:
+                    # Winner finished and released the active slot between IntegrityError and SELECT — retry once
+                    session.expire_all()
+                    continue
+            raise
+
+    if op is None:
+        existing_fallback = await session.scalar(
+            select(JournalAiOperation).where(
+                JournalAiOperation.logical_key == logical_key,
+                JournalAiOperation.status == "running",
+            )
+        ) if logical_key is not None else None
+        return existing_fallback, False
 
     if not is_billable:
         await session.commit()
@@ -504,13 +647,27 @@ async def run_lease_heartbeat(
     interval_seconds: int = 30,
     lease_duration_seconds: int = 120,
 ) -> None:
-    """Background heartbeat loop while AI call is executing."""
+    """Background heartbeat loop while AI call is executing (resilient to transient DB errors)."""
+    consecutive_errors = 0
     try:
         while True:
             await asyncio.sleep(interval_seconds)
-            renewed = await renew_journal_ai_operation_lease(
-                operation_id, owner_token, lease_duration_seconds
-            )
+            try:
+                renewed = await renew_journal_ai_operation_lease(
+                    operation_id, owner_token, lease_duration_seconds
+                )
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.warning(
+                    "Heartbeat DB error for op %s (%s/3): error_type=%s",
+                    operation_id,
+                    consecutive_errors,
+                    type(exc).__name__,
+                )
+                if consecutive_errors >= 3:
+                    break
+                continue
             if not renewed:
                 logger.warning("Heartbeat lease renewal failed for op %s; stopping.", operation_id)
                 break
@@ -666,51 +823,8 @@ async def recover_stale_journal_ai_operations() -> int:
         )).scalars().all()
 
         for op_id in stale_ops:
-            cas_stmt = (
-                update(JournalAiOperation)
-                .where(
-                    JournalAiOperation.id == op_id,
-                    JournalAiOperation.status == "running",
-                    JournalAiOperation.lease_until <= now,
-                )
-                .values(
-                    status="failed",
-                    completed_at=now,
-                    lease_until=None,
-                )
-                .returning(
-                    JournalAiOperation.id,
-                    JournalAiOperation.user_id,
-                    JournalAiOperation.token_cost,
-                    JournalAiOperation.charged_at,
-                    JournalAiOperation.refunded_at,
-                )
-            )
-            res = (await session.execute(cas_stmt)).fetchone()
-            if not res:
-                continue
-
-            recovered_count += 1
-            _, uid, token_cost, charged_at, refunded_at = res
-            if charged_at is not None and refunded_at is None and token_cost > 0:
-                refund_stmt = (
-                    update(JournalAiOperation)
-                    .where(
-                        JournalAiOperation.id == op_id,
-                        JournalAiOperation.charged_at != None,
-                        JournalAiOperation.refunded_at == None,
-                    )
-                    .values(refunded_at=now)
-                    .returning(JournalAiOperation.token_cost)
-                )
-                refund_won = (await session.execute(refund_stmt)).scalar()
-                if refund_won:
-                    await session.execute(
-                        update(User)
-                        .where(User.id == uid)
-                        .values(balance=cast(func.round(cast(func.coalesce(User.balance, 0.0) + token_cost, Numeric(18, 4)), 4), Float))
-                    )
-            await session.commit()
+            if await _recover_single_stale_journal_op(session, op_id, now):
+                recovered_count += 1
 
     return recovered_count
 
@@ -767,13 +881,15 @@ async def build_journal_daily_summary_context(
         else "Пропущенных вопросов нет."
     )
 
-    # Previous entries
+    # Previous entries — filter non-empty summaries in SQL BEFORE LIMIT 7
     prev_stmt = (
         select(JournalEntry)
         .where(
             JournalEntry.user_id == user_id,
             JournalEntry.status == "completed",
             JournalEntry.reflection_date < entry.reflection_date,
+            JournalEntry.summary_text.is_not(None),
+            func.length(func.trim(JournalEntry.summary_text)) > 0,
         )
         .order_by(JournalEntry.reflection_date.desc())
         .limit(7)
@@ -937,6 +1053,7 @@ async def build_journal_dynamics_context(
     session: AsyncSession,
     user_id: int,
     days: int = 7,
+    max_context_chars: int = 32000,
 ) -> tuple[str, str, int]:
     """
     Build context for dynamics analysis (7 or 21 days).
@@ -1009,7 +1126,29 @@ async def build_journal_dynamics_context(
             day_lines.append(f"Фокус на завтра: {e.tomorrow_focus.strip()}")
         lines.append("\n".join(day_lines))
 
-    history_block = "\n---\n".join(lines)
+    # Bound dynamics context size while preserving the most recent entries
+    bounded_lines: list[str] = []
+    used_chars = 0
+    truncated_older = 0
+    for day_block in reversed(lines):
+        block_len = len(day_block) + (5 if bounded_lines else 0)
+        if bounded_lines and used_chars + block_len > max_context_chars:
+            truncated_older += 1
+            continue
+        if not bounded_lines and block_len > max_context_chars:
+            bounded_lines.append(day_block[:max_context_chars])
+            used_chars = max_context_chars
+        else:
+            bounded_lines.append(day_block)
+            used_chars += block_len
+    bounded_lines.reverse()
+    if truncated_older > 0:
+        bounded_lines.insert(
+            0,
+            f"[Примечание: {truncated_older} более ранних записей периода сокращены для соблюдения лимита контекста.]",
+        )
+
+    history_block = "\n---\n".join(bounded_lines)
     user_prompt = (
         f"Анализ динамики саморефлексии пользователя за период последних {days} дней "
         f"(с {start_date} по {today}, завершено записей: {len(entries)}).\n\n"

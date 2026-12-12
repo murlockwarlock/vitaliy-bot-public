@@ -26,7 +26,20 @@ COLOCATED_TEST_GROUPS = (
 # The v5 file is large enough to dominate a runner; its tests are isolated
 # unittest cases, so splitting its collected nodes keeps the suite balanced.
 SPLIT_TEST_FILES = {
-    "tests/test_v5_behavioral.py": 2,
+    "tests/test_v5_behavioral.py": 3,
+    "tests/test_v6_ai_dialogue.py": 3,
+    "tests/test_journal_feature.py": 3,
+    "tests/test_v8_behavioral_e2e.py": 3,
+    "tests/test_button_management.py": 3,
+}
+# Per-test runtime weight multipliers reflecting measured SQLite CI duration
+# (heavy DB-reset behavioral suites and subprocess collection verification).
+FILE_NODE_WEIGHT_MULTIPLIER = {
+    "tests/test_v5_behavioral.py": 4,
+    "tests/test_v6_ai_dialogue.py": 3,
+    "tests/test_journal_feature.py": 2,
+    "tests/test_v8_behavioral_e2e.py": 2,
+    "tests/test_ci_optimization.py": 15,
 }
 
 
@@ -165,29 +178,28 @@ def get_shard_selectors(
             _nodes_for_file(complete_collection, path) <= selected_nodes for path in selected
         )
         if group_is_complete:
-            units.append((selected, sum(os.path.getsize(path) for path in selected)))
+            units.append((selected, max(1, len(group_nodes))))
         else:
-            per_node_weight = max(1, sum(os.path.getsize(path) for path in selected) // max(1, len(group_nodes)))
-            units.extend(((node,), per_node_weight) for node in sorted(group_nodes))
+            units.extend(((node,), 1) for node in sorted(group_nodes))
         grouped_paths.update(selected)
 
     for path in sqlite_files:
         if path in grouped_paths:
             continue
         split_count = SPLIT_TEST_FILES.get(path)
+        node_mult = FILE_NODE_WEIGHT_MULTIPLIER.get(path, 1)
         nodes = [node for node in sqlite_nodes if node.split("::", 1)[0] == path]
         if not split_count:
             file_is_complete = _nodes_for_file(complete_collection, path) <= selected_nodes
             if file_is_complete:
-                units.append(((path,), os.path.getsize(path)))
+                units.append(((path,), max(1, len(nodes) * node_mult)))
             else:
-                per_node_weight = max(1, os.path.getsize(path) // max(1, len(nodes)))
-                units.extend(((node,), per_node_weight) for node in sorted(nodes))
+                units.extend(((node,), node_mult) for node in sorted(nodes))
             continue
         chunk_size = (len(nodes) + split_count - 1) // split_count
         for offset in range(0, len(nodes), chunk_size):
             chunk = tuple(nodes[offset : offset + chunk_size])
-            units.append((chunk, max(1, os.path.getsize(path) * len(chunk) // len(nodes))))
+            units.append((chunk, max(1, len(chunk) * node_mult)))
 
     shards: list[list[str]] = [[] for _ in range(total_shards)]
     shard_weights = [0] * total_shards
@@ -276,19 +288,21 @@ def verify_collection_coverage(
     ]
     shards = get_shard_selectors(total_shards, sqlite_nodes_ordered, all_sqlite_nodes=sqlite_nodes)
     assigned_nodes: set[str] = set()
+    shard_counts: list[int] = []
     for index, shard in enumerate(shards, start=1):
         shard_nodes = collect_node_ids(tests_dir, f"not {POSTGRES_EXPRESSION}", shard)
         duplicate = assigned_nodes.intersection(shard_nodes)
         if duplicate:
             return False, f"Shard {index} overlaps previous shard: {sorted(duplicate)[:5]}"
         assigned_nodes.update(shard_nodes)
+        shard_counts.append(len(shard_nodes))
     if assigned_nodes != regression_nodes:
         return False, "Not every SQLite test node is assigned to exactly one shard"
 
     audit_ok, audit_message = audit_postgres_tests(tests_dir)
     if not audit_ok:
         return False, audit_message
-    shard_summary = ", ".join(f"{len(collect_node_ids(tests_dir, f'not {POSTGRES_EXPRESSION}', shard))} tests" for shard in shards)
+    shard_summary = ", ".join(f"{count} tests" for count in shard_counts)
     return True, (
         f"Collection is exact: {len(all_nodes)} tests = {len(regression_nodes)} SQLite regression + "
         f"{len(preflight_nodes)} preflight + {len(pg_nodes)} PostgreSQL; "
@@ -308,9 +322,23 @@ def _summary_counts(output: str) -> dict[str, int]:
 
 
 def _run_and_require_all(cmd: list[str], expected: int, label: str) -> int:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    output = proc.stdout + proc.stderr
-    print(output, end="")
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        lines.append(line)
+    proc.wait()
+    output = "".join(lines)
     if proc.returncode != 0:
         return proc.returncode
     counts = _summary_counts(output)
@@ -318,9 +346,10 @@ def _run_and_require_all(cmd: list[str], expected: int, label: str) -> int:
         print(
             f"{label} did not execute the exact collection: expected={expected}, counts={counts}",
             file=sys.stderr,
+            flush=True,
         )
         return 1
-    print(f"{label}: verified {counts['passed']} passed tests with no skipped or deselected tests")
+    print(f"{label}: verified {counts['passed']} passed tests with no skipped or deselected tests", flush=True)
     return 0
 
 
@@ -400,9 +429,21 @@ def main() -> int:
         return 1
     print(
         f"Running SQLite shard {args.shard}/{args.total_shards}: "
-        f"{len(_files_from_nodes(set(selected)))} files, {expected} tests"
+        f"{len(_files_from_nodes(set(selected)))} files, {expected} tests",
+        flush=True,
     )
-    cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-m", f"not {POSTGRES_EXPRESSION}", *selected]
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-v",
+        "-rs",
+        "-o",
+        "faulthandler_timeout=120",
+        "-m",
+        f"not {POSTGRES_EXPRESSION}",
+        *selected,
+    ]
     return _run_and_require_all(cmd, expected, f"SQLite shard {args.shard}/{args.total_shards}")
 
 

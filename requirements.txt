@@ -11,3 +11,5 @@ python-docx
 openpyxl
 chromadb
 tiktoken
+
+socksio

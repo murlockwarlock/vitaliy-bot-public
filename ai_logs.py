@@ -423,6 +423,10 @@ async def record_ai_attempt_log(
     finish_reason: Optional[str] = None,
     diagnostics: Optional[Any] = None,
     provider_response_payload: Optional[str] = None,
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    total_tokens: Optional[int] = None,
+    cost_usd: Optional[float] = None,
     session: Optional[Any] = None,
     enforce_allowlist: bool = False,
 ) -> Optional[int]:
@@ -481,6 +485,24 @@ async def record_ai_attempt_log(
         if not eff_context_kind:
             eff_context_kind = AI_CONTEXT_TOPIC if (topic_slug or (topic_id not in (None, 0))) else AI_CONTEXT_MAIN
 
+        eff_prompt_tokens = prompt_tokens
+        eff_completion_tokens = completion_tokens
+        eff_total_tokens = total_tokens
+        eff_cost_usd = cost_usd
+        if isinstance(effective_diagnostics, dict):
+            diag_usage = effective_diagnostics.get("usage")
+            if isinstance(diag_usage, dict):
+                if eff_prompt_tokens is None and isinstance(diag_usage.get("prompt_tokens"), int):
+                    eff_prompt_tokens = diag_usage["prompt_tokens"]
+                if eff_completion_tokens is None and isinstance(diag_usage.get("completion_tokens"), int):
+                    eff_completion_tokens = diag_usage["completion_tokens"]
+                if eff_total_tokens is None and isinstance(diag_usage.get("total_tokens"), int):
+                    eff_total_tokens = diag_usage["total_tokens"]
+            if eff_cost_usd is None and isinstance(effective_diagnostics.get("cost_usd"), (int, float)) and not isinstance(effective_diagnostics.get("cost_usd"), bool):
+                eff_cost_usd = float(effective_diagnostics["cost_usd"])
+        if eff_total_tokens is None and eff_prompt_tokens is not None and eff_completion_tokens is not None:
+            eff_total_tokens = eff_prompt_tokens + eff_completion_tokens
+
         entry = AILog(
             user_id=user_id,
             dialogue_id=dialogue_id,
@@ -508,6 +530,10 @@ async def record_ai_attempt_log(
             finish_reason=finish_reason,
             diagnostics_json=diag_str,
             provider_response_payload=provider_resp_str,
+            prompt_tokens=eff_prompt_tokens,
+            completion_tokens=eff_completion_tokens,
+            total_tokens=eff_total_tokens,
+            cost_usd=eff_cost_usd,
             created_at=datetime.utcnow(),
         )
 

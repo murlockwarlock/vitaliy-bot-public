@@ -530,7 +530,7 @@ async def save_welcome_media(message: Message, state: FSMContext):
         session.add(media)
         await session.flush()
         cfg = await _get_or_create_config(session, slug)
-        cfg.welcome_media_id = media.id
+        cfg.welcome_media_id = str(media.id)
         cfg.welcome_media_type = file_type
         await session.commit()
         text = await render_dialogue_cfg_text(session, cfg)

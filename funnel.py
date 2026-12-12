@@ -1849,6 +1849,9 @@ async def deliver_analysis_core(
 ):
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
+        if user and user.is_blocked:
+            await bot.send_message(chat_id, "⛔️ Ты заблокирован(а) администратором.")
+            return
         funnel_state = await get_or_create_funnel_state(session, user_id)
         med_id = meditation_id or (funnel_state.meditation_id if funnel_state else None)
         meditation = await session.get(FunnelMeditation, med_id) if med_id else None
@@ -1902,16 +1905,40 @@ async def deliver_analysis_core(
     except Exception as exc:
         logger.warning("Failed to delete analysis waiting message for user_id=%s: %s", user_id, exc)
 
+    if not response_text or is_ai_error_response(response_text):
+        async with async_session_maker() as session:
+            orphan = await session.get(DBMessage, current_msg_id)
+            if orphan:
+                await session.delete(orphan)
+                await session.commit()
+        if crisis_was_detected_in_turn(user_id):
+            await send_crisis_contacts_if_active(bot, user_id, chat_id)
+        err_user_msg = (
+            getattr(response_text, "user_message", None)
+            or "⚠️ Не удалось сформировать разбор — произошёл временный сбой сервиса. Попробуй отправить текст ещё раз чуть позже."
+        )
+        await bot.send_message(chat_id, err_user_msg)
+        return
+
+    # Save clean human-readable reply in DBMessage when JSON parses cleanly (never leak raw JSON into dialogue history)
+    stored_reply = response_text
+    try:
+        parsed_preview = parse_funnel_analysis(response_text)
+        if parsed_preview and parsed_preview.reply:
+            stored_reply = parsed_preview.reply
+    except FunnelParseError:
+        pass
+
     async with async_session_maker() as session:
         funnel_state = await get_or_create_funnel_state(session, user_id)
         session.add(DBMessage(
             user_id=user_id,
             dialogue_id=dialogue_id,
             role="assistant",
-            content=response_text,
+            content=stored_reply,
             topic_slug="funnel_demo",
         ))
-        await set_stage(session, funnel_state, "post_analysis", active=True, reminder_enabled=False, ai_reply=response_text)
+        await set_stage(session, funnel_state, "post_analysis", active=True, reminder_enabled=False, ai_reply=stored_reply)
         await register_event(
             session,
             user_id,
@@ -2324,6 +2351,17 @@ async def _handle_funnel_dialogue_message(
                 message_id=getattr(message, "message_id", None),
             ):
                 return
+            async with async_session_maker() as blk_session:
+                blk_user = await blk_session.get(User, user_id)
+                if blk_user and blk_user.is_blocked:
+                    await message.answer("⛔️ Ты заблокирован(а) администратором.")
+                    return
+                funnel_topic = await blk_session.scalar(select(Topic).where(Topic.slug == topic_slug))
+                funnel_topic_is_paid = bool(funnel_topic and funnel_topic.is_paid)
+            if funnel_topic_is_paid:
+                from handlers import check_paid_access
+                if not await check_paid_access(message, message.bot, topic_slug=topic_slug):
+                    return
             data = await state.get_data() if state else {}
             dialogue_id = data.get(state_dialogue_key)
             if not dialogue_id:
@@ -2417,6 +2455,12 @@ async def _handle_funnel_dialogue_message(
                     logger.warning("Failed to delete %s wait message for user_id=%s: %s", wait_label, user_id, exc)
 
             if not response or is_ai_error_response(response):
+                if current_msg_id is not None:
+                    async with async_session_maker() as err_session:
+                        orphan = await err_session.get(DBMessage, current_msg_id)
+                        if orphan:
+                            await err_session.delete(orphan)
+                            await err_session.commit()
                 if crisis_was_detected_in_turn(user_id):
                     await send_crisis_contacts_if_active(getattr(message, "bot", None), user_id, chat_id)
                 err_user_msg = (
@@ -2692,6 +2736,9 @@ async def funnel_reflection_message(message: Message, state: FSMContext):
 
             async with async_session_maker() as session:
                 user = await session.get(User, user_id)
+                if user and user.is_blocked:
+                    await message.answer("⛔️ Ты заблокирован(а) администратором.")
+                    return
                 funnel_state = await get_or_create_funnel_state(session, user_id)
                 med_id = funnel_state.meditation_id if funnel_state else None
                 if not user or not user.ai_disclaimer_accepted_at or (user.ai_disclaimer_version or 0) < 1:

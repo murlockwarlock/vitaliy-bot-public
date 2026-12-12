@@ -2306,3 +2306,315 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     if s_cfg:
                         s_cfg.notifications_enabled = orig_sub_notifs
                 await session.commit()
+
+    async def test_ai007_ai022_postgresql_upserts_schema_and_persistent_fsm(self):
+        """AI-007 & AI-022: Verify dialect_upsert, CASE monotonic guard, float timeout, schema compat & SQLAlchemyFSMStorage on PostgreSQL 18."""
+        from aiogram.fsm.storage.base import StorageKey
+        from time_utils import msk_now
+        import ai_dialogue_service
+        import database as db_mod
+        import fsm_storage
+        from database import (
+            AIConfig,
+            AILog,
+            AiDisclaimerClaim,
+            FSMStateRecord,
+            FunnelConfig,
+            PendingAiFlow,
+            Topic,
+            User,
+            UserTopicSession,
+            dialect_upsert,
+        )
+
+        uid = self._unique_id(5500000)
+        key = StorageKey(bot_id=8811, chat_id=uid, user_id=uid)
+        orig_timeout = None
+
+        async with self.engine.begin() as conn:
+            await _ensure_postgresql_compat_schema(conn)
+            cols_ai_cfg = {
+                row[0]
+                for row in (
+                    await conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'ai_config'"
+                        )
+                    )
+                ).fetchall()
+            }
+            self.assertTrue({"max_tokens", "openrouter_api_key", "allow_fallback", "max_voice_duration_sec"}.issubset(cols_ai_cfg))
+
+            cols_ai_logs = {
+                row[0]
+                for row in (
+                    await conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'ai_logs'"
+                        )
+                    )
+                ).fetchall()
+            }
+            self.assertTrue({"prompt_tokens", "completion_tokens", "total_tokens", "cost_usd"}.issubset(cols_ai_logs))
+
+        try:
+            async with self.session_maker() as session:
+                session.add(User(id=uid, first_name="PgAiUser", username=f"pg_ai_{uid}"))
+                if (await session.scalar(select(Topic).where(Topic.slug == "stress"))) is None:
+                    session.add(Topic(slug="stress", name="Стресс", system_prompt="Ты помощник"))
+                f_cfg = await session.get(FunnelConfig, 1)
+                if f_cfg:
+                    orig_timeout = f_cfg.meditation_timeout_hours
+                    f_cfg.meditation_timeout_hours = 0.5
+                else:
+                    session.add(FunnelConfig(id=1, meditation_timeout_hours=0.5))
+                await session.commit()
+
+            # 1. Float meditation_timeout_hours persisted accurately on PostgreSQL
+            async with self.session_maker() as session:
+                f_cfg_reloaded = await session.get(FunnelConfig, 1)
+                self.assertAlmostEqual(float(f_cfg_reloaded.meditation_timeout_hours), 0.5, places=3)
+
+            # 2. dialect_upsert + SQL CASE monotonic guard on UserTopicSession & PendingAiFlow & AiDisclaimerClaim
+            async with self.session_maker() as session:
+                d5 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 5, monotonic=True)
+                self.assertEqual(d5, 5)
+                d3 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 3, monotonic=True)
+                self.assertEqual(d3, 5, "Monotonic CASE guard must not downgrade active_dialogue_id on PostgreSQL")
+                d7 = await ai_dialogue_service.set_active_topic_dialogue_id(session, uid, "stress", 7, monotonic=True)
+                self.assertEqual(d7, 7)
+
+                await ai_dialogue_service.store_pending_ai_flow(session, uid, "topic", {"topic_slug": "stress"})
+                await ai_dialogue_service.store_pending_ai_flow(session, uid, "topic", {"topic_slug": "relationships"})
+                flow = await session.get(PendingAiFlow, uid)
+                self.assertIn("relationships", flow.payload_json)
+
+                claim_stmt = dialect_upsert(session, AiDisclaimerClaim).values(
+                    user_id=uid,
+                    status="claimed",
+                    claimed_at=msk_now(),
+                ).on_conflict_do_nothing(index_elements=["user_id"])
+                await session.execute(claim_stmt)
+                await session.execute(claim_stmt)
+                await session.commit()
+
+            # 3. Persistent SQLAlchemyFSMStorage across a fresh storage instance on PostgreSQL 18
+            with patch.object(fsm_storage, "async_session_maker", self.session_maker), \
+                 patch.object(db_mod, "async_session_maker", self.session_maker):
+                st1 = fsm_storage.SQLAlchemyFSMStorage()
+                await st1.set_state(key, "UniversalTestStates:answering")
+                await st1.set_data(key, {"question_idx": 3, "topic": "stress"})
+
+                st2 = fsm_storage.SQLAlchemyFSMStorage()
+                self.assertEqual(await st2.get_state(key), "UniversalTestStates:answering")
+                self.assertEqual(await st2.get_data(key), {"question_idx": 3, "topic": "stress"})
+
+                await st2.set_state(key, None)
+                await st2.set_data(key, {})
+                self.assertIsNone(await st2.get_state(key))
+        finally:
+            async with self.session_maker() as session:
+                await session.execute(delete(FSMStateRecord).where(FSMStateRecord.key.like(f"%:{uid}:{uid}")))
+                await session.execute(delete(AiDisclaimerClaim).where(AiDisclaimerClaim.user_id == uid))
+                await session.execute(delete(PendingAiFlow).where(PendingAiFlow.user_id == uid))
+                await session.execute(delete(UserTopicSession).where(UserTopicSession.user_id == uid))
+                await session.execute(delete(User).where(User.id == uid))
+                if orig_timeout is not None:
+                    f_cfg = await session.get(FunnelConfig, 1)
+                    if f_cfg:
+                        f_cfg.meditation_timeout_hours = orig_timeout
+                await session.commit()
+
+    async def test_journal_06_logical_key_concurrent_dedup_stale_recovery_and_regen_postgres(self):
+        """PostgreSQL 18 MVCC: partial unique index uq_journal_ai_ops_active_logical_key prevents
+        concurrent duplicate daily_summary/summary_retry & dynamics operations across different token8s
+        in truly concurrent independent DB sessions, recovers expired leases after restart,
+        and allows intentional re-generation after completion."""
+        from database import JournalAiOperation, JournalEntry, PaymentConfig, Topic
+        from journal_service import (
+            finalize_journal_ai_operation_success,
+            initiate_journal_ai_operation,
+        )
+        from time_utils import msk_now
+
+        uid = self._unique_id(4950000)
+        today = msk_now().date()
+        today_iso = today.isoformat()
+        orig_pay_mode = None
+        orig_pay_cost = None
+        orig_topic_paid = None
+
+        # Verify partial unique index exists in PostgreSQL catalog
+        async with self.session_maker() as session:
+            idx_row = (
+                await session.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE tablename = 'journal_ai_operations' "
+                        "AND indexname = 'uq_journal_ai_ops_active_logical_key'"
+                    )
+                )
+            ).scalar()
+            self.assertIsNotNone(idx_row, "Partial unique index uq_journal_ai_ops_active_logical_key must exist on PostgreSQL")
+            self.assertIn("UNIQUE INDEX", idx_row.upper())
+
+        try:
+            async with self.session_maker() as session:
+                session.add(User(id=uid, first_name="PgJournalRace", balance=20.0))
+                p_cfg = await session.get(PaymentConfig, 1)
+                if p_cfg is None:
+                    p_cfg = PaymentConfig(id=1, mode="token", cost_per_message=3.0)
+                    session.add(p_cfg)
+                else:
+                    orig_pay_mode = p_cfg.mode
+                    orig_pay_cost = p_cfg.cost_per_message
+                    p_cfg.mode = "token"
+                    p_cfg.cost_per_message = 3.0
+                top = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+                if top is None:
+                    session.add(Topic(slug="journal", name="Дневник", system_prompt="sys", is_paid=True))
+                else:
+                    orig_topic_paid = top.is_paid
+                    top.is_paid = True
+                entry = JournalEntry(
+                    user_id=uid,
+                    reflection_date=today,
+                    status="completed",
+                    questions_snapshot_json="[]",
+                )
+                session.add(entry)
+                await session.commit()
+                entry_id = entry.id
+
+            # 1. 10 truly concurrent independent PG sessions racing daily_summary + summary_retry with distinct token8s
+            barrier_sum = asyncio.Barrier(10)
+
+            async def _pg_summary_worker(idx: int):
+                op_key = (
+                    f"daily_summary:{entry_id}"
+                    if idx == 0
+                    else f"summary_retry:{entry_id}:{uuid.uuid4().hex[:8]}"
+                )
+                op_type = "daily_summary" if idx == 0 else "summary_retry"
+                await barrier_sum.wait()
+                async with self.session_maker() as s:
+                    return await initiate_journal_ai_operation(
+                        session=s,
+                        operation_key=op_key,
+                        user_id=uid,
+                        operation_type=op_type,
+                        entry_id=entry_id,
+                    )
+
+            sum_results = await asyncio.gather(*(_pg_summary_worker(i) for i in range(10)))
+            sum_winners = [op for op, won in sum_results if won]
+            sum_losers = [op for op, won in sum_results if not won]
+            self.assertEqual(len(sum_winners), 1, "Strictly 1 concurrent summary/retry session may win on PG18")
+            self.assertEqual(len(sum_losers), 9)
+            for loser in sum_losers:
+                self.assertEqual(loser.id, sum_winners[0].id)
+
+            async with self.session_maker() as session:
+                running_sum = (
+                    await session.scalars(
+                        select(JournalAiOperation).where(
+                            JournalAiOperation.logical_key == f"summary:{uid}:{entry_id}",
+                            JournalAiOperation.status == "running",
+                        )
+                    )
+                ).all()
+                self.assertEqual(len(running_sum), 1)
+                self.assertEqual((await session.get(User, uid)).balance, 17.0)
+
+            # 2. 10 truly concurrent independent PG sessions racing dynamics_7 with distinct token8s
+            barrier_dyn = asyncio.Barrier(10)
+
+            async def _pg_dynamics_worker(_idx: int):
+                op_key = f"dynamics_7:{uid}:{today_iso}:{uuid.uuid4().hex[:8]}"
+                await barrier_dyn.wait()
+                async with self.session_maker() as s:
+                    return await initiate_journal_ai_operation(
+                        session=s,
+                        operation_key=op_key,
+                        user_id=uid,
+                        operation_type="dynamics_7",
+                        entry_id=None,
+                    )
+
+            dyn_results = await asyncio.gather(*(_pg_dynamics_worker(i) for i in range(10)))
+            dyn_winners = [op for op, won in dyn_results if won]
+            dyn_losers = [op for op, won in dyn_results if not won]
+            self.assertEqual(len(dyn_winners), 1, "Strictly 1 concurrent dynamics_7 session may win on PG18")
+            self.assertEqual(len(dyn_losers), 9)
+            active_dyn_op = dyn_winners[0]
+            async with self.session_maker() as session:
+                self.assertEqual((await session.get(User, uid)).balance, 14.0)
+
+            # 3. Crash / restart recovery under 6-way concurrent contention on PG18
+            async with self.session_maker() as session:
+                stale_row = await session.get(JournalAiOperation, active_dyn_op.id)
+                stale_row.lease_until = msk_now() - timedelta(minutes=5)
+                await session.commit()
+
+            barrier_rec = asyncio.Barrier(6)
+
+            async def _pg_recover_worker(_idx: int):
+                op_key = f"dynamics_7:{uid}:{today_iso}:rec_{uuid.uuid4().hex[:8]}"
+                await barrier_rec.wait()
+                async with self.session_maker() as s:
+                    return await initiate_journal_ai_operation(
+                        session=s,
+                        operation_key=op_key,
+                        user_id=uid,
+                        operation_type="dynamics_7",
+                        entry_id=None,
+                    )
+
+            rec_results = await asyncio.gather(*(_pg_recover_worker(i) for i in range(6)))
+            rec_winners = [op for op, won in rec_results if won]
+            self.assertEqual(len(rec_winners), 1, "Strictly 1 session must win after concurrent stale-lease recovery on PG18")
+            recovered_winner = rec_winners[0]
+            self.assertNotEqual(recovered_winner.id, active_dyn_op.id)
+            async with self.session_maker() as session:
+                old_stale = await session.get(JournalAiOperation, active_dyn_op.id)
+                self.assertEqual(old_stale.status, "failed")
+                self.assertIsNotNone(old_stale.refunded_at)
+                # Balance: 14.0 + 3.0 refund (exactly once) - 3.0 new debit = 14.0
+                self.assertEqual((await session.get(User, uid)).balance, 14.0)
+
+            # 4. Intentional re-generation after completion succeeds cleanly
+            async with self.session_maker() as session:
+                fin_ok = await finalize_journal_ai_operation_success(
+                    session, recovered_winner.id, recovered_winner.owner_token, "Готовый PG анализ"
+                )
+            self.assertTrue(fin_ok)
+
+            async with self.session_maker() as session:
+                regen_op, won_regen = await initiate_journal_ai_operation(
+                    session=session,
+                    operation_key=f"dynamics_7:{uid}:{today_iso}:regen_{uuid.uuid4().hex[:8]}",
+                    user_id=uid,
+                    operation_type="dynamics_7",
+                    entry_id=None,
+                )
+            self.assertTrue(won_regen, "Intentional re-generation after completion must succeed on PG18")
+            self.assertNotEqual(regen_op.id, recovered_winner.id)
+            async with self.session_maker() as session:
+                self.assertEqual((await session.get(User, uid)).balance, 11.0)
+        finally:
+            async with self.session_maker() as session:
+                await session.execute(delete(JournalAiOperation).where(JournalAiOperation.user_id == uid))
+                await session.execute(delete(JournalEntry).where(JournalEntry.user_id == uid))
+                await session.execute(delete(User).where(User.id == uid))
+                if orig_pay_mode is not None:
+                    p_cfg = await session.get(PaymentConfig, 1)
+                    if p_cfg:
+                        p_cfg.mode = orig_pay_mode
+                        p_cfg.cost_per_message = orig_pay_cost
+                if orig_topic_paid is not None:
+                    top = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+                    if top:
+                        top.is_paid = orig_topic_paid
+                await session.commit()

@@ -1,5 +1,9 @@
 from dataclasses import dataclass
+import os
+import re
 from typing import Optional
+
+_CUSTOM_OPENROUTER_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._:-]+$")
 
 
 class OpenRouterModelError(ValueError):
@@ -42,24 +46,38 @@ OPENROUTER_MODEL_SPECS: dict[str, OpenRouterModelSpec] = {
 OPENROUTER_MODELS = tuple(OPENROUTER_MODEL_SPECS.keys())
 
 
+def _get_extra_openrouter_models() -> set[str]:
+    """Optional operator-approved extra model slugs via OPENROUTER_EXTRA_MODELS env var."""
+    raw = os.getenv("OPENROUTER_EXTRA_MODELS", "").strip()
+    if not raw:
+        return set()
+    extras: set[str] = set()
+    for part in raw.split(","):
+        slug = part.strip()
+        if slug and _CUSTOM_OPENROUTER_SLUG_RE.match(slug):
+            extras.add(slug)
+    return extras
+
+
 def is_valid_openrouter_model(model: Optional[str]) -> bool:
-    """Return True if model is non-empty and present in the curated catalog."""
+    """Return True if model is non-empty and present in the curated catalog (or operator extra allowlist)."""
     if not model:
         return False
-    return str(model).strip() in OPENROUTER_MODEL_SPECS
+    cleaned = str(model).strip()
+    return cleaned in OPENROUTER_MODEL_SPECS or cleaned in _get_extra_openrouter_models()
 
 
 def resolve_openrouter_model(model: Optional[str]) -> str:
     """
     Resolve model according to strict rules:
     - None / empty / whitespace -> OPENROUTER_DEFAULT_MODEL
-    - non-empty and in curated catalog -> exact model
-    - non-empty but not in curated catalog -> raises OpenRouterModelError
+    - non-empty and in curated catalog (or OPENROUTER_EXTRA_MODELS) -> exact model
+    - non-empty and unapproved -> raises OpenRouterModelError
     """
     if model is None or not str(model).strip():
         return OPENROUTER_DEFAULT_MODEL
     cleaned = str(model).strip()
-    if cleaned in OPENROUTER_MODEL_SPECS:
+    if cleaned in OPENROUTER_MODEL_SPECS or cleaned in _get_extra_openrouter_models():
         return cleaned
     raise OpenRouterModelError(f"Недопустимая модель OpenRouter: '{cleaned}'. Модель отсутствует в каталоге.")
 
@@ -71,21 +89,22 @@ def resolve_openrouter_fallback_model(
     """
     Strict OpenRouter fallback resolution:
     A. fallback_model is non-empty:
-       - must be valid curated model, otherwise raise OpenRouterModelError.
+       - must be valid curated/approved model, otherwise raise OpenRouterModelError.
     B. fallback_model is empty:
        - use configured_primary_model if non-empty (must be valid, otherwise raise OpenRouterModelError).
     C. both empty:
        - return OPENROUTER_DEFAULT_MODEL.
     """
+    extras = _get_extra_openrouter_models()
     fb_clean = (configured_fallback_model or "").strip()
     if fb_clean:
-        if fb_clean in OPENROUTER_MODEL_SPECS:
+        if fb_clean in OPENROUTER_MODEL_SPECS or fb_clean in extras:
             return fb_clean
         raise OpenRouterModelError(f"Недопустимая резервная модель OpenRouter: '{fb_clean}'.")
 
     primary_clean = (configured_primary_model or "").strip()
     if primary_clean:
-        if primary_clean in OPENROUTER_MODEL_SPECS:
+        if primary_clean in OPENROUTER_MODEL_SPECS or primary_clean in extras:
             return primary_clean
         raise OpenRouterModelError(f"Недопустимая модель OpenRouter в конфигурации: '{primary_clean}'.")
 

@@ -35,6 +35,7 @@ from database import (
     User,
     ContentMedia,
     async_session_maker,
+    resolve_content_media_id,
 )
 from file_parser import parse_formulas_file, parse_questions_file
 from time_utils import msk_now
@@ -75,9 +76,10 @@ async def _send_topic_welcome(bot, user_id: int, cfg, reply_markup=None):
         "Добро пожаловать в сессию. Напиши, что хочешь обсудить."
     )
     media_row = None
-    if cfg and cfg.welcome_media_id:
+    welcome_mid = resolve_content_media_id(cfg.welcome_media_id if cfg else None)
+    if welcome_mid is not None:
         async with async_session_maker() as session:
-            media_row = await session.get(ContentMedia, cfg.welcome_media_id)
+            media_row = await session.get(ContentMedia, welcome_mid)
     if media_row and media_row.file_type == "photo":
         return await bot.send_photo(
             user_id,
@@ -622,6 +624,15 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                 alert_metadata={"entry": "universal_test_raw_answers", "test_set_id": test_set.id},
             )
 
+        if user and user.is_blocked:
+            try:
+                await loading.delete()
+            except TelegramBadRequest:
+                pass
+            await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
+            await state.clear()
+            return
+
         prompt_payload = build_prompt_payload(
             questions,
             answers,
@@ -715,7 +726,9 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
         return
 
     preliminary = None
+    ai_failed = False
     try:
+        from ai_integration import is_ai_error_response
         async with ai_typing_action(bot, user_id):
             if separate_enabled:
                 interp_system = result_prompt
@@ -728,7 +741,10 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                     bot=bot,
                     chat_id=user_id,
                     user_id=user_id,
+                    request_type="test_interpretation",
                 )
+                if is_ai_error_response(preliminary):
+                    preliminary = None
             handoff = build_result_handoff_prompt(prompt_payload, preliminary, user_name, profile_context=profile_str)
             result_text = await get_ai_response_for_topic(
                 user_id,
@@ -739,30 +755,39 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                 bot=bot,
                 chat_id=user_id,
             )
-        async with async_session_maker() as session:
-            session.add_all([
-                DBMessage(
-                    user_id=user_id,
-                    dialogue_id=dialogue_id,
-                    topic_slug=topic_slug,
-                    role="user",
-                    content=handoff,
-                    message_kind="test_handoff",
-                    test_attempt_id=attempt_id,
-                ),
-                DBMessage(
-                    user_id=user_id,
-                    dialogue_id=dialogue_id,
-                    topic_slug=topic_slug,
-                    role="assistant",
-                    content=result_text,
-                    message_kind="test_handoff",
-                    test_attempt_id=attempt_id,
-                ),
-            ])
-            await session.commit()
+        if not result_text or is_ai_error_response(result_text):
+            ai_failed = True
+            result_text = (
+                preliminary
+                or getattr(result_text, "user_message", None)
+                or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
+            )
+        else:
+            async with async_session_maker() as session:
+                session.add_all([
+                    DBMessage(
+                        user_id=user_id,
+                        dialogue_id=dialogue_id,
+                        topic_slug=topic_slug,
+                        role="user",
+                        content=handoff,
+                        message_kind="test_handoff",
+                        test_attempt_id=attempt_id,
+                    ),
+                    DBMessage(
+                        user_id=user_id,
+                        dialogue_id=dialogue_id,
+                        topic_slug=topic_slug,
+                        role="assistant",
+                        content=result_text,
+                        message_kind="test_handoff",
+                        test_attempt_id=attempt_id,
+                    ),
+                ])
+                await session.commit()
     except Exception:
         logger.exception("Universal test interpretation failed for user_id=%s", user_id)
+        ai_failed = True
         result_text = preliminary or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
 
     try:
@@ -903,6 +928,29 @@ async def exit_universal_test(callback: CallbackQuery, state: FSMContext, bot: B
     await callback.answer()
     from handlers import send_main_menu
     await send_main_menu(callback, bot=bot)
+
+
+@router.callback_query(F.data.startswith("test_opt_"))
+async def answer_test_option_recovery(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    """Fallback recovery handler when a user clicks a test option button after FSM loss/restart."""
+    user_id = callback.from_user.id
+    async with async_session_maker() as session:
+        test_session = await session.get(TestSession, user_id)
+    if not test_session:
+        await callback.answer("Тест уже завершён или сессия устарела.", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    await state.set_state(UniversalTestStates.answering)
+    await answer_test_option(callback, state, bot)
+
+
+@router.callback_query(F.data == "test_exit")
+async def exit_universal_test_recovery(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    """Fallback recovery handler when a user clicks test_exit outside UniversalTestStates.answering."""
+    await exit_universal_test(callback, state, bot)
 
 
 @router.message(UniversalTestStates.answering, F.text)
