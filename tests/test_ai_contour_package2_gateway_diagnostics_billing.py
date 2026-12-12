@@ -39,7 +39,7 @@ import main as main_module
 import openrouter_models
 import test_system_handlers
 import worker_supervisor
-from aiogram.types import ErrorEvent
+from aiogram.types import Chat as TgChat, ErrorEvent, Message as TgMessage, Update as TgUpdate, User as TgUser
 from admin_roles import AdminRole
 from database import (
     AIConfig,
@@ -1067,13 +1067,17 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         except ValueError as caught:
             captured_exc = caught
 
-        fake_update = SimpleNamespace(
-            message=SimpleNamespace(
-                from_user=SimpleNamespace(id=uid),
-                chat=SimpleNamespace(id=uid),
-            )
+        real_update = TgUpdate(
+            update_id=99001,
+            message=TgMessage(
+                message_id=101,
+                date=msk_now(),
+                chat=TgChat(id=uid, type="private"),
+                from_user=TgUser(id=uid, is_bot=False, first_name="TestClient"),
+                text="private message",
+            ),
         )
-        err_event = ErrorEvent(update=fake_update, exception=captured_exc)
+        err_event = ErrorEvent(update=real_update, exception=captured_exc)
         disp_bot = AsyncMock()
         with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})), \
              self.assertLogs("bot", level="ERROR") as captured_logs:
