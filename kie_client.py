@@ -26,7 +26,9 @@ KIE_IMAGE_EDIT_MODELS = (
 
 
 class KIEError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class KIEQuotaError(KIEError):
@@ -37,15 +39,33 @@ def model_base_url(base_url: str, model: str) -> str:
     return f"{base_url.rstrip('/')}/{model}/v1"
 
 
+def _safe_json(response: httpx.Response, context: str) -> dict[str, Any]:
+    try:
+        parsed = response.json()
+    except Exception as exc:
+        raise KIEError(
+            f"{context}: status={response.status_code} non-json response",
+            status_code=response.status_code,
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise KIEError(
+            f"{context}: status={response.status_code} unexpected JSON payload type",
+            status_code=response.status_code,
+        )
+    return parsed
+
+
 def _validate(status_code: int, payload: dict[str, Any], context: str) -> dict[str, Any]:
     detail = payload.get("msg") or payload.get("message") or str(payload)
     if status_code != 200:
-        raise KIEError(f"{context}: status={status_code} message={detail}")
+        if status_code == 402 or any(item in str(detail).lower() for item in ("billing", "quota", "balance", "credit")):
+            raise KIEQuotaError(f"KIE API Error: status={status_code} message={detail}", status_code=status_code)
+        raise KIEError(f"{context}: status={status_code} message={detail}", status_code=status_code)
     code = payload.get("code")
     if code not in (None, 200, "200"):
         if any(item in str(detail).lower() for item in ("billing", "quota", "balance", "credit")):
-            raise KIEQuotaError(f"KIE API Error: {detail}")
-        raise KIEError(f"{context}: {detail}")
+            raise KIEQuotaError(f"KIE API Error: {detail}", status_code=status_code)
+        raise KIEError(f"{context}: {detail}", status_code=status_code)
     return payload.get("data") if isinstance(payload.get("data"), dict) else payload
 
 
@@ -71,13 +91,14 @@ async def chat(
     messages: list[dict[str, Any]],
     *,
     temperature: float = 0.7,
+    max_tokens: int = 4096,
 ) -> str:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {"model": model, "messages": messages, "max_tokens": 4096, "temperature": temperature, "stream": False}
+    payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature, "stream": False}
     try:
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), trust_env=False) as client:
             response = await client.post(f"{model_base_url(base_url, model)}/chat/completions", headers=headers, json=payload)
-        text = _extract_chat_text(_validate(response.status_code, response.json(), "KIE chat failed"))
+        text = _extract_chat_text(_validate(response.status_code, _safe_json(response, "KIE chat failed"), "KIE chat failed"))
         if not text:
             raise KIEError("KIE chat returned empty content")
         return text
@@ -94,13 +115,14 @@ async def chat_structured(
     messages: list[dict[str, Any]],
     *,
     temperature: float = 0.7,
+    max_tokens: int = 4096,
 ) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {"model": model, "messages": messages, "max_tokens": 4096, "temperature": temperature, "stream": False}
+    payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature, "stream": False}
     try:
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), trust_env=False) as client:
             response = await client.post(f"{model_base_url(base_url, model)}/chat/completions", headers=headers, json=payload)
-        resp_json = response.json()
+        resp_json = _safe_json(response, "KIE chat failed")
         validated = _validate(response.status_code, resp_json, "KIE chat failed")
         text = _extract_chat_text(validated)
         if not text:
@@ -125,9 +147,9 @@ async def upload_file(api_key: str, upload_base_url: str, file_bytes: bytes, fil
     files = {"file": (filename, file_bytes, mimetypes.guess_type(filename)[0] or "application/octet-stream")}
     data = {"uploadPath": upload_path, "fileName": filename}
     try:
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), trust_env=False) as client:
             response = await client.post(f"{upload_base_url.rstrip('/')}/api/file-stream-upload", headers=headers, data=data, files=files)
-        payload = _validate(response.status_code, response.json(), "KIE upload failed")
+        payload = _validate(response.status_code, _safe_json(response, "KIE upload failed"), "KIE upload failed")
         url = payload.get("downloadUrl") or payload.get("fileUrl")
         if not url:
             raise KIEError("KIE upload returned no file URL")
@@ -141,9 +163,9 @@ async def upload_file(api_key: str, upload_base_url: str, file_bytes: bytes, fil
 async def create_task(api_key: str, base_url: str, model: str, input_payload: dict[str, Any]) -> str:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), trust_env=False) as client:
             response = await client.post(f"{base_url.rstrip('/')}/api/v1/jobs/createTask", headers=headers, json={"model": model, "input": input_payload})
-        task_id = _validate(response.status_code, response.json(), "KIE task creation failed").get("taskId")
+        task_id = _validate(response.status_code, _safe_json(response, "KIE task creation failed"), "KIE task creation failed").get("taskId")
         if not task_id:
             raise KIEError("KIE task creation returned no taskId")
         return str(task_id)
@@ -157,19 +179,24 @@ async def poll_task(api_key: str, base_url: str, task_id: str, timeout_sec: int 
     headers = {"Authorization": f"Bearer {api_key}"}
     deadline = asyncio.get_running_loop().time() + timeout_sec
     delay = 2.0
-    async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
-        while True:
-            response = await client.get(f"{base_url.rstrip('/')}/api/v1/jobs/recordInfo", headers=headers, params={"taskId": task_id})
-            payload = _validate(response.status_code, response.json(), f"KIE task polling failed: {task_id}")
-            state = str(payload.get("state") or payload.get("status") or "").lower()
-            if state in {"success", "succeed", "succeeded"} or payload.get("successFlag") == 1:
-                return payload
-            if state in {"fail", "failed", "error"}:
-                raise KIEError(str(payload.get("failMsg") or payload.get("errorMessage") or "KIE task failed"))
-            if asyncio.get_running_loop().time() >= deadline:
-                raise KIEError(f"KIE task timed out: {task_id}")
-            await asyncio.sleep(delay)
-            delay = min(delay * 1.5, 8.0)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), trust_env=False) as client:
+            while True:
+                response = await client.get(f"{base_url.rstrip('/')}/api/v1/jobs/recordInfo", headers=headers, params={"taskId": task_id})
+                payload = _validate(response.status_code, _safe_json(response, f"KIE task polling failed: {task_id}"), f"KIE task polling failed: {task_id}")
+                state = str(payload.get("state") or payload.get("status") or "").lower()
+                if state in {"success", "succeed", "succeeded"} or payload.get("successFlag") == 1:
+                    return payload
+                if state in {"fail", "failed", "error"}:
+                    raise KIEError(str(payload.get("failMsg") or payload.get("errorMessage") or "KIE task failed"))
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise KIEError(f"KIE task timed out: {task_id}")
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 8.0)
+    except (KIEError, KIEQuotaError):
+        raise
+    except Exception as exc:
+        raise KIEError(f"KIE task polling failed: {exc}") from exc
 
 
 def task_result(payload: dict[str, Any]) -> dict[str, Any]:

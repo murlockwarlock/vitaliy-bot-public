@@ -10,11 +10,11 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from aiogram import Bot
 from aiogram.fsm.context import FSMContext
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,23 +31,27 @@ from database import (
     User,
     UserTopicSession,
     async_session_maker,
+    dialect_upsert,
 )
 from time_utils import msk_now
 
 logger = logging.getLogger(__name__)
 
-_USER_CHAT_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = WeakKeyDictionary()
+_USER_CHAT_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, WeakValueDictionary[int, asyncio.Lock]] = WeakKeyDictionary()
 _SEEN_TELEGRAM_MESSAGES: OrderedDict[tuple[int, str, int, int, str], float] = OrderedDict()
 _TELEGRAM_DEDUP_TTL_SECONDS = 300.0
 _TELEGRAM_DEDUP_MAX_SIZE = 4096
 
 
 def get_user_chat_lock(user_id: int) -> asyncio.Lock:
-    """Return a per-event-loop FIFO asyncio.Lock serializing chat turns for one user."""
+    """Return a per-event-loop FIFO asyncio.Lock serializing chat turns for one user.
+
+    Uses WeakValueDictionary per event loop so idle user locks are automatically garbage-collected.
+    """
     loop = asyncio.get_running_loop()
     loop_locks = _USER_CHAT_LOCKS.get(loop)
     if loop_locks is None:
-        loop_locks = {}
+        loop_locks = WeakValueDictionary()
         _USER_CHAT_LOCKS[loop] = loop_locks
     uid = int(user_id)
     lock = loop_locks.get(uid)
@@ -241,12 +245,13 @@ async def set_active_topic_dialogue_id(
     dialogue_id: int,
     monotonic: bool = True,
 ) -> int:
-    """Sets active_dialogue_id with monotonic guard to prevent concurrency race overwriting."""
-    from sqlalchemy.dialects.sqlite import insert as sqlite_upsert
+    """Sets active_dialogue_id with monotonic guard to prevent concurrency race overwriting.
 
+    Dialect-safe across SQLite and PostgreSQL (uses dialect_upsert + SQL CASE instead of 2-arg func.max).
+    """
     now = msk_now()
     if monotonic:
-        stmt = sqlite_upsert(UserTopicSession).values(
+        stmt = dialect_upsert(session, UserTopicSession).values(
             user_id=user_id,
             topic_slug=topic_slug,
             active_dialogue_id=dialogue_id,
@@ -254,12 +259,15 @@ async def set_active_topic_dialogue_id(
         ).on_conflict_do_update(
             index_elements=['user_id', 'topic_slug'],
             set_={
-                'active_dialogue_id': func.max(UserTopicSession.active_dialogue_id, dialogue_id),
+                'active_dialogue_id': case(
+                    (UserTopicSession.active_dialogue_id > dialogue_id, UserTopicSession.active_dialogue_id),
+                    else_=dialogue_id,
+                ),
                 'updated_at': now,
             }
         )
     else:
-        stmt = sqlite_upsert(UserTopicSession).values(
+        stmt = dialect_upsert(session, UserTopicSession).values(
             user_id=user_id,
             topic_slug=topic_slug,
             active_dialogue_id=dialogue_id,
@@ -333,23 +341,29 @@ def group_messages_into_turns(messages: list[DBMessage]) -> list[DialogueTurn]:
 async def get_turn_aware_history(
     session: AsyncSession,
     user_id: int,
-    topic_slug: str,
+    topic_slug: str | None,
     dialogue_id: int,
     limit_first: int = 5,
     limit_recent: int = 5,
     exclude_message_id: int | None = None,
+    max_context_chars: int = 28000,
 ) -> list[DBMessage]:
-    """Loads historical messages grouped by turns.
+    """Loads historical messages grouped by turns with total character budget enforcement.
 
     Selects first N complete turns and last M complete turns,
-    deduplicates overlapping turns, and flattens them chronologically.
-    No half-turns caused by raw message limits.
+    deduplicates overlapping turns, enforces `max_context_chars` ceiling prioritizing
+    recent turns, and flattens them chronologically.
     """
+    topic_filter = (
+        or_(DBMessage.topic_slug.is_(None), DBMessage.topic_slug == "")
+        if not topic_slug
+        else (DBMessage.topic_slug == topic_slug)
+    )
     stmt = (
         select(DBMessage)
         .where(
             DBMessage.user_id == user_id,
-            DBMessage.topic_slug == topic_slug,
+            topic_filter,
             DBMessage.dialogue_id == dialogue_id,
         )
     )
@@ -377,6 +391,24 @@ async def get_turn_aware_history(
         turn_map[t.id] = t
 
     sorted_turns = sorted(turn_map.values(), key=lambda t: t.id)
+
+    # Enforce total character budget prioritizing most recent turns, then earliest turns
+    def _turn_chars(turn: DialogueTurn) -> int:
+        return sum(len(m.content or "") for m in turn.messages)
+
+    if max_context_chars and max_context_chars > 0:
+        total_chars = sum(_turn_chars(t) for t in sorted_turns)
+        if total_chars > max_context_chars:
+            selected_ids: set[int] = set()
+            used = 0
+            # Keep most recent turns first
+            for t in reversed(sorted_turns):
+                tc = _turn_chars(t)
+                if selected_ids and used + tc > max_context_chars:
+                    continue
+                selected_ids.add(t.id)
+                used += tc
+            sorted_turns = [t for t in sorted_turns if t.id in selected_ids]
 
     result_msgs = []
     for t in sorted_turns:
@@ -505,7 +537,7 @@ async def acquire_pre_test_claim(
     topic_slug: str,
     dialogue_id: int,
     test_set_id: int,
-    lease_seconds: int = 120,
+    lease_seconds: int = 86400,
 ) -> tuple[bool, PreTestClaim | None]:
     """Guard 3: DB-backed ownership for pre-dialogue test once-per-dialogue with atomic retry CAS and lease."""
     now = msk_now()
@@ -611,7 +643,7 @@ async def renew_pre_test_claim_lease(
     topic_slug: str,
     dialogue_id: int,
     test_set_id: int,
-    duration_seconds: int = 120,
+    duration_seconds: int = 86400,
 ) -> bool:
     """Renews PreTestClaim lease on real user activity (answer accepted / next question dispatched)."""
     now = msk_now()
@@ -739,7 +771,10 @@ async def _do_claim_summary(
             SummaryClaim.id == existing.id,
             or_(
                 SummaryClaim.status == "failed",
-                SummaryClaim.lease_until <= now,
+                and_(
+                    SummaryClaim.status == "in_progress",
+                    SummaryClaim.lease_until <= now,
+                ),
             ),
         )
         .values(
@@ -1013,19 +1048,47 @@ async def generate_session_summary(
                 await asyncio.wait_for(heartbeat_stop.wait(), timeout=hb_interval)
                 break
             except asyncio.TimeoutError:
-                async with async_session_maker() as h_session:
-                    ok = await renew_summary_claim_lease(h_session, claim.id, token, lease_seconds=120)
-                    if not ok:
-                        logger.warning("Heartbeat failed to renew summary claim lease for claim=%s token=%s", claim.id, token)
-                        lost_ownership = True
-                        break
+                try:
+                    async with async_session_maker() as h_session:
+                        ok = await renew_summary_claim_lease(h_session, claim.id, token, lease_seconds=120)
+                        if not ok:
+                            logger.warning("Heartbeat failed to renew summary claim lease for claim=%s token=%s", claim.id, token)
+                            lost_ownership = True
+                            break
+                except Exception as hb_exc:
+                    logger.warning(
+                        "Heartbeat DB error for summary claim=%s: error_type=%s",
+                        claim.id,
+                        type(hb_exc).__name__,
+                    )
 
     heartbeat_task = asyncio.create_task(_heartbeat_worker())
+    summary_group_id = uuid.uuid4().hex[:12]
+
+    # Resolve summary callable once BEFORE loop (prevents UnboundLocalError and forwards user/telemetry when unpatched)
+    custom_summary_fn = None
+    if get_ai_response is not _default_summary_chunk:
+        custom_summary_fn = get_ai_response
+    elif _generate_summary_chunk is not _default_summary_chunk:
+        custom_summary_fn = _generate_summary_chunk
+
+    async def _invoke_summary_ai(sys_p: str, usr_p: str) -> str:
+        if custom_summary_fn is not None:
+            return await custom_summary_fn(sys_p, usr_p)
+        return await get_standalone_ai_response(
+            sys_p,
+            usr_p,
+            user_id=user_id,
+            request_type="session_summary",
+            request_group_id=summary_group_id,
+        )
 
     try:
         # Step 1: Group messages into turns and chunk by 10 turns with 1-turn overlap
         turns = group_messages_into_turns(messages)
         if not turns:
+            async with async_session_maker() as session:
+                await finish_summary_claim(session, claim.id, token, status="failed", error_message="No dialogue turns")
             return None
 
         turn_chunks = []
@@ -1066,26 +1129,28 @@ async def generate_session_summary(
             if not chunk_text.strip():
                 continue
 
-            summary_fn = _generate_summary_chunk
-            if get_ai_response is not _default_summary_chunk:
-                summary_fn = get_ai_response
-            elif _generate_summary_chunk is not _default_summary_chunk:
-                summary_fn = _generate_summary_chunk
-
             if len(turn_chunks) > 1:
                 map_system = f"Ты психолог-аналитик.{profile_part}{GLOBAL_TONE_INSTRUCTION}"
                 map_prompt = (
                     f"Кратко выдели ключевые факты и инсайты из этой части сессии (часть {idx + 1}/{len(turn_chunks)}):\n\n"
                     f"{chunk_text}"
                 )
-                intermediate = await summary_fn(map_system, map_prompt)
+                intermediate = await _invoke_summary_ai(map_system, map_prompt)
                 if lost_ownership:
                     return None
-                intermediate_summaries.append(intermediate)
+                if intermediate and str(intermediate).strip():
+                    intermediate_summaries.append(str(intermediate).strip())
             else:
                 intermediate_summaries.append(chunk_text)
 
         if lost_ownership:
+            return None
+
+        if not intermediate_summaries:
+            async with async_session_maker() as session:
+                await finish_summary_claim(
+                    session, claim.id, token, status="failed", error_message="No non-empty dialogue content to summarize"
+                )
             return None
 
         # Renew lease before Reduce step and check return value
@@ -1103,7 +1168,10 @@ async def generate_session_summary(
             f"Материалы:\n{joined_material}\n\n"
             f"Инструкция по структуре:\n{summary_prompt}"
         )
-        final_summary_text = await summary_fn(reduce_system, reduce_prompt)
+        final_summary_text = await _invoke_summary_ai(reduce_system, reduce_prompt)
+        if not final_summary_text or not str(final_summary_text).strip():
+            raise ValueError("AI returned empty session summary")
+        final_summary_text = str(final_summary_text).strip()
 
         if lost_ownership:
             logger.warning("Lost summary claim ownership after reduce step. Aborting.")
@@ -1228,14 +1296,12 @@ async def store_pending_ai_flow(
     *args,
     **kwargs,
 ) -> None:
-    """Stores pending flow before disclaimer acceptance. Upsert by user_id.
+    """Stores pending flow before disclaimer acceptance. Upsert by user_id (SQLite & PostgreSQL safe).
 
     Supports:
       store_pending_ai_flow(session, user_id, flow_type, [payload])
       store_pending_ai_flow(user_id, flow_type, [payload])
     """
-    from sqlalchemy.dialects.sqlite import insert as sqlite_upsert
-
     if len(args) >= 3 and hasattr(args[0], 'execute'):
         session, user_id, flow_type = args[0], args[1], args[2]
         payload = args[3] if len(args) > 3 else kwargs.get('payload')
@@ -1253,25 +1319,39 @@ async def store_pending_ai_flow(
         owns_session = session is None
 
     payload_json = json.dumps(payload, ensure_ascii=False) if payload else None
-    stmt = sqlite_upsert(PendingAiFlow).values(
-        user_id=user_id,
-        flow_type=flow_type,
-        payload_json=payload_json,
-        created_at=msk_now(),
-    ).on_conflict_do_update(
-        index_elements=['user_id'],
-        set_={
-            'flow_type': flow_type,
-            'payload_json': payload_json,
-            'created_at': msk_now(),
-        }
-    )
+    now = msk_now()
 
     if owns_session:
         async with async_session_maker() as s:
+            stmt = dialect_upsert(s, PendingAiFlow).values(
+                user_id=user_id,
+                flow_type=flow_type,
+                payload_json=payload_json,
+                created_at=now,
+            ).on_conflict_do_update(
+                index_elements=['user_id'],
+                set_={
+                    'flow_type': flow_type,
+                    'payload_json': payload_json,
+                    'created_at': now,
+                }
+            )
             await s.execute(stmt)
             await s.commit()
     else:
+        stmt = dialect_upsert(session, PendingAiFlow).values(
+            user_id=user_id,
+            flow_type=flow_type,
+            payload_json=payload_json,
+            created_at=now,
+        ).on_conflict_do_update(
+            index_elements=['user_id'],
+            set_={
+                'flow_type': flow_type,
+                'payload_json': payload_json,
+                'created_at': now,
+            }
+        )
         await session.execute(stmt)
         await session.commit()
 

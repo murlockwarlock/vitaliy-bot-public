@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import copy
 import html
 import hashlib
@@ -10,20 +11,21 @@ import time
 import chromadb
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlencode, urlparse
+from weakref import WeakValueDictionary
 from aiohttp import ClientSession
 import secrets
 from aiogram import Router, F, Bot, BaseMiddleware
 from aiogram.types import Message, CallbackQuery, BufferedInputFile, InputMediaPhoto, InputMediaVideo, BotCommand, BotCommandScopeChat, LabeledPrice, PreCheckoutQuery, ContentType, InlineKeyboardButton, ReplyKeyboardRemove, LinkPreviewOptions, InlineKeyboardMarkup
 from aiogram.filters import CommandStart, Command
-from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
+from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select, update, func, delete, text, or_, and_, cast, String, case, union_all, Float, Numeric
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.dialects.sqlite import insert as sqlite_upsert
 from sqlalchemy.orm import selectinload
 from aiogram.utils.deep_linking import decode_payload
 from datetime import datetime, timedelta, date, timezone
@@ -50,7 +52,7 @@ from crisis_safety import (
     is_crisis_active,
     send_crisis_contacts_if_active,
 )
-from error_reporting import classify_external_error, sanitize_secret_values
+from error_reporting import classify_external_error, notify_admins_about_error, sanitize_secret_values
 from ai_logs import (
     build_safe_error_diagnostics,
     build_safe_error_summary,
@@ -78,7 +80,8 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     AdminNavigationContext, JournalEntry, JournalSettings, QuickNote, sync_book_menu_buttons, user_promo_association, \
     DEFAULT_HABIT_BROKEN_STREAK_MESSAGE, DEFAULT_HABIT_REMINDER_TEXT, DEFAULT_JOURNAL_REMINDER_TEXT, \
     DEFAULT_NOTIF_TRIAL_EXPIRING, DEFAULT_NOTIF_TRIAL_DISCOUNT, DEFAULT_NOTIF_TRIAL_FINISHED, \
-    DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE
+    DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE, \
+    dialect_upsert, resolve_content_media_id, FSMStateRecord
 from payment_integrity import (
     BLOCKED_MISMATCH_ISSUES,
     GENERIC_LEGACY_PROVIDERS,
@@ -145,8 +148,10 @@ from ai_integration import (
     get_ai_response,
     get_ai_response_for_topic,
     is_ai_error_response,
+    normalize_provider,
     transcribe_audio,
 )
+from openrouter_models import OPENROUTER_DEFAULT_MODEL
 from kie_client import KIE_CHAT_MODELS, KIE_IMAGE_EDIT_MODELS, KIE_IMAGE_MODELS, KIE_TRANSCRIPTION_MODELS, KIE_VISION_MODELS, remaining_credits
 from background_worker import build_habit_reminder_text, update_vector_index
 from subscription_notifications import render_notification_template
@@ -590,6 +595,10 @@ class AdminStates(StatesGroup):
     set_model_name = State()
     set_limit_first = State()
     set_limit_recent = State()
+    set_fallback_model = State()
+    set_ai_temperature = State()
+    set_ai_max_tokens = State()
+    set_max_voice_duration = State()
     add_habit_template = State()
     set_game_days = State()
     set_game_rewards = State()
@@ -2932,7 +2941,8 @@ class UserActivityMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-_ai_start_locks: dict[tuple[int, str], asyncio.Lock] = {}
+_ai_start_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
+_last_send_delivered: contextvars.ContextVar[bool] = contextvars.ContextVar("_last_send_delivered", default=True)
 
 
 async def _clear_event_message_reply_markup(event) -> None:
@@ -2954,29 +2964,29 @@ async def activate_ai_mode(
     from_start_button: bool = False,
     from_new_dialogue: bool = False,
     dialogue_id: int | None = None,
+    _already_locked: bool = False,
 ):
     user_id = event.from_user.id
-    lock = _ai_start_locks.setdefault((user_id, slug), asyncio.Lock()) if from_start_button else None
-    if lock is not None:
-        async with lock:
-            return await _activate_ai_mode_inner(
-                event,
-                slug,
-                state,
-                bot,
-                from_start_button=from_start_button,
-                from_new_dialogue=from_new_dialogue,
-                dialogue_id=dialogue_id,
-            )
-    return await _activate_ai_mode_inner(
-        event,
-        slug,
-        state,
-        bot,
-        from_start_button=from_start_button,
-        from_new_dialogue=from_new_dialogue,
-        dialogue_id=dialogue_id,
-    )
+    if _already_locked:
+        return await _activate_ai_mode_inner(
+            event,
+            slug,
+            state,
+            bot,
+            from_start_button=from_start_button,
+            from_new_dialogue=from_new_dialogue,
+            dialogue_id=dialogue_id,
+        )
+    async with get_user_chat_lock(user_id):
+        return await _activate_ai_mode_inner(
+            event,
+            slug,
+            state,
+            bot,
+            from_start_button=from_start_button,
+            from_new_dialogue=from_new_dialogue,
+            dialogue_id=dialogue_id,
+        )
 
 
 async def _activate_ai_mode_inner(
@@ -3209,8 +3219,8 @@ async def _activate_ai_mode_inner(
         welcome_text = (cfg.welcome_text if cfg and cfg.welcome_text else None) or "Добро пожаловать в сессию."
         btn_text = (cfg.start_dialogue_button_text if cfg and cfg.start_dialogue_button_text else None) or "Начать диалог"
         keyboard = kb.topic_start_dialogue_keyboard(slug, dialogue_id, btn_text)
-        media_id = cfg.welcome_media_id if cfg else None
-        if media_id:
+        media_id = resolve_content_media_id(cfg.welcome_media_id if cfg else None)
+        if media_id is not None:
             async with async_session_maker() as session:
                 media_row = await session.get(ContentMedia, media_id)
             if media_row:
@@ -3224,9 +3234,10 @@ async def _activate_ai_mode_inner(
         test_set_id = cfg.test_set_id
         if not from_start_button and cfg and cfg.welcome_text:
             media_rows = []
-            if cfg.welcome_media_id:
+            welcome_mid = resolve_content_media_id(cfg.welcome_media_id)
+            if welcome_mid is not None:
                 async with async_session_maker() as session:
-                    media_row = await session.get(ContentMedia, cfg.welcome_media_id)
+                    media_row = await session.get(ContentMedia, welcome_mid)
                 if media_row:
                     media_rows.append(media_row)
             await send_smart_content(event, cfg.welcome_text, media_rows or None, None, bot)
@@ -3249,9 +3260,10 @@ async def _activate_ai_mode_inner(
     if prerecorded_text:
         if not from_start_button and not start_btn_enabled and cfg and cfg.welcome_text:
             media_rows = []
-            if cfg.welcome_media_id:
+            welcome_mid = resolve_content_media_id(cfg.welcome_media_id)
+            if welcome_mid is not None:
                 async with async_session_maker() as session:
-                    media_row = await session.get(ContentMedia, cfg.welcome_media_id)
+                    media_row = await session.get(ContentMedia, welcome_mid)
                 if media_row:
                     media_rows.append(media_row)
             await send_smart_content(event, cfg.welcome_text, media_rows or None, None, bot)
@@ -3288,9 +3300,10 @@ async def _activate_ai_mode_inner(
         else:
             welcome_prompt = (cfg.welcome_text if cfg and cfg.welcome_text else None) or "Добро пожаловать в сессию. Напиши, что хочешь обсудить."
             media_rows = []
-            if cfg and cfg.welcome_media_id:
+            welcome_mid = resolve_content_media_id(cfg.welcome_media_id if cfg else None)
+            if welcome_mid is not None:
                 async with async_session_maker() as session:
-                    media_row = await session.get(ContentMedia, cfg.welcome_media_id)
+                    media_row = await session.get(ContentMedia, welcome_mid)
                 if media_row:
                     media_rows.append(media_row)
             sent_message = await send_smart_content(event, welcome_prompt, media_rows or None, markup, bot)
@@ -3312,7 +3325,7 @@ async def cb_accept_disclaimer(callback: CallbackQuery, state: FSMContext, bot: 
             user.ai_disclaimer_version = 1
             user.ai_disclaimer_shown = True
         stmt = (
-            sqlite_upsert(AiDisclaimerClaim)
+            dialect_upsert(session, AiDisclaimerClaim)
             .values(
                 user_id=user_id,
                 status="delivered",
@@ -3374,6 +3387,49 @@ async def cb_accept_disclaimer(callback: CallbackQuery, state: FSMContext, bot: 
                     answer=answer_func,
                 )
                 await _process_chat_messages(msg, state, bot, pending_messages=pending_chat_msgs)
+        elif payload.get("pending_media_type") in ("photo", "audio") and payload.get("pending_file_id"):
+            if state is not None and hasattr(state, "get_state"):
+                try:
+                    current_state = await state.get_state()
+                except Exception:
+                    current_state = None
+                if current_state == UserStates.chatting.state:
+                    chat = getattr(getattr(callback, "message", None), "chat", None)
+                    chat_id = chat.id if chat else user_id
+
+                    async def _answer(text, **kwargs):
+                        return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+
+                    answer_func = getattr(getattr(callback, "message", None), "answer", None) or _answer
+                    media_type = payload.get("pending_media_type")
+                    file_id = str(payload.get("pending_file_id"))
+                    caption_val = payload.get("pending_caption")
+                    if media_type == "photo":
+                        synth_msg = SimpleNamespace(
+                            from_user=callback.from_user,
+                            chat=chat or SimpleNamespace(id=chat_id),
+                            photo=[SimpleNamespace(file_id=file_id)],
+                            caption=caption_val,
+                            bot=bot,
+                            answer=answer_func,
+                        )
+                        await process_chat_photo(synth_msg, bot, state=state)
+                    elif media_type == "audio":
+                        voice_obj = SimpleNamespace(
+                            file_id=file_id,
+                            file_name=payload.get("pending_file_name") or "voice.ogg",
+                            duration=payload.get("pending_duration"),
+                        )
+                        synth_msg = SimpleNamespace(
+                            from_user=callback.from_user,
+                            chat=chat or SimpleNamespace(id=chat_id),
+                            voice=voice_obj,
+                            audio=None,
+                            caption=caption_val,
+                            bot=bot,
+                            answer=answer_func,
+                        )
+                        await process_chat_audio(synth_msg, bot, state=state)
     elif flow_type == "diagnostics":
         await activate_ai_mode(callback, "diagnostics", state, bot)
     elif flow_type == "funnel_reflection":
@@ -3688,26 +3744,50 @@ async def cb_ai_new_dialogue(callback: CallbackQuery, state: FSMContext, bot: Bo
     if not await check_paid_access(callback, bot, topic_slug=topic_slug):
         return
     user_id = callback.from_user.id
-    async with async_session_maker() as session:
-        new_dialogue_id = await allocate_next_dialogue_id(session, user_id, topic_slug)
-        await set_active_topic_dialogue_id(
-            session,
-            user_id,
+    async with get_user_chat_lock(user_id):
+        async with async_session_maker() as session:
+            new_dialogue_id = await allocate_next_dialogue_id(session, user_id, topic_slug)
+            await set_active_topic_dialogue_id(
+                session,
+                user_id,
+                topic_slug,
+                new_dialogue_id,
+                monotonic=False,
+            )
+            await session.commit()
+        await callback.answer("Начинаем новый разговор")
+        await activate_ai_mode(
+            callback,
             topic_slug,
-            new_dialogue_id,
-            monotonic=False,
+            state,
+            bot,
+            from_start_button=True,
+            from_new_dialogue=True,
+            dialogue_id=new_dialogue_id,
+            _already_locked=True,
         )
-        await session.commit()
-    await callback.answer("Начинаем новый разговор")
-    await activate_ai_mode(
-        callback,
-        topic_slug,
-        state,
-        bot,
-        from_start_button=True,
-        from_new_dialogue=True,
-        dialogue_id=new_dialogue_id,
-    )
+
+
+async def _check_summary_access(callback: CallbackQuery, bot: Bot, topic_slug: str) -> bool:
+    user_id = callback.from_user.id
+    async with async_session_maker() as session:
+        user = await session.get(User, user_id)
+        if user and user.is_blocked:
+            await callback.answer("⛔️ Ты заблокирован(а) администратором.", show_alert=True)
+            return False
+        cfg = (await session.execute(
+            select(TopicDialogueConfig).where(TopicDialogueConfig.topic_slug == topic_slug)
+        )).scalar_one_or_none()
+        if cfg is not None and not bool(cfg.summary_generation_enabled):
+            await callback.answer("Функция формирования итога отключена для этой темы.", show_alert=True)
+            return False
+        pay_conf = await session.get(PaymentConfig, 1)
+        pay_mode = pay_conf.mode if pay_conf else "free"
+    if user is None and pay_mode == "free":
+        return True
+    if not await check_paid_access(callback, bot, topic_slug=topic_slug):
+        return False
+    return True
 
 
 @router.callback_query(F.data.startswith("ai_gen_summary:"))
@@ -3716,6 +3796,8 @@ async def cb_ai_gen_summary(callback: CallbackQuery, state: FSMContext, bot: Bot
     topic_slug = parts[1] if len(parts) > 1 else "free_session"
     dialogue_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
     user_id = callback.from_user.id
+    if not await _check_summary_access(callback, bot, topic_slug):
+        return
     await callback.answer("Формирую итог сессии...")
     async with ai_typing_action(bot, user_id):
         waiting = await callback.message.answer("⏳ Анализирую диалог и формирую итог сессии…")
@@ -3747,6 +3829,8 @@ async def cb_ai_regen_summary(callback: CallbackQuery, state: FSMContext, bot: B
     topic_slug = parts[1] if len(parts) > 1 else "free_session"
     dialogue_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
     user_id = callback.from_user.id
+    if not await _check_summary_access(callback, bot, topic_slug):
+        return
     await callback.answer("Перегенерирую итог...")
     async with ai_typing_action(bot, user_id):
         waiting = await callback.message.answer("⏳ Формирую обновлённый итог сессии…")
@@ -4530,8 +4614,8 @@ async def habit_track_done(callback: CallbackQuery):
 
             await session.commit()
 
-        except Exception as e:
-            logging.error(f"Habit done error: {e}")
+        except Exception:
+            logger.exception("Habit done error: habit_id=%s user_id=%s", habit_id, callback.from_user.id)
             await callback.answer("Ошибка обработки", show_alert=True)
 
 
@@ -4733,11 +4817,14 @@ async def process_image_edit(message: Message, bot: Bot):
             pass
 
 
-async def _refund_user_tokens_atomic(user_id: int, amount: float) -> None:
-    """Atomically refund `amount` tokens after an AI/media processing failure."""
+async def _refund_user_tokens_atomic(user_id: int, amount: float, *, bot: Bot | None = None) -> bool:
+    """Atomically refund `amount` tokens after an AI/media processing failure.
+
+    Returns True when refund succeeded (or amount <= 0), False on DB error (after CRITICAL log & admin alert).
+    """
     refund_amount = round_tokens(amount)
     if refund_amount <= 0:
-        return
+        return True
     try:
         async with async_session_maker() as session:
             await session.execute(
@@ -4751,8 +4838,66 @@ async def _refund_user_tokens_atomic(user_id: int, amount: float) -> None:
                 )
             )
             await session.commit()
+        payments_logger.info(
+            "Refunded tokens atomically: user_id=%s amount=%s trace_id=%s",
+            user_id,
+            refund_amount,
+            get_trace_id(),
+        )
+        return True
+    except Exception as exc:
+        payments_logger.critical(
+            "CRITICAL: Failed to refund %s tokens for user_id=%s trace_id=%s",
+            refund_amount,
+            user_id,
+            get_trace_id(),
+            exc_info=True,
+        )
+        try:
+            await notify_admins_about_error(
+                source="token_refund",
+                exception=exc,
+                bot=bot,
+                user_id=user_id,
+                details=f"Не удалось вернуть {refund_amount:g} токенов пользователю {user_id}. Требуется ручная проверка.",
+            )
+        except Exception:
+            pass
+        return False
+
+
+def _format_refund_notice(refunded_amt: float, refund_ok: bool) -> str:
+    if refunded_amt <= 0:
+        return ""
+    if refund_ok:
+        return f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+    return "\n\n⚠️ Не удалось автоматически вернуть списанные токены — администратор уже уведомлён."
+
+
+async def _delete_orphan_user_messages(message_ids: list[int]) -> None:
+    clean_ids = [mid for mid in message_ids if isinstance(mid, int) and mid > 0]
+    if not clean_ids:
+        return
+    try:
+        async with async_session_maker() as session:
+            await session.execute(delete(DBMessage).where(DBMessage.id.in_(clean_ids)))
+            await session.commit()
+    except Exception as exc:
+        logger.warning("Failed to remove orphan user message(s) %s: %s", clean_ids, type(exc).__name__)
+
+
+async def _is_dialogue_still_active(user_id: int, topic_slug: str, dialogue_id: int) -> bool:
+    try:
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            if not user or user.current_topic_slug != topic_slug:
+                return False
+            active_did = await get_active_topic_dialogue_id(
+                session, user_id, topic_slug, default=user.current_dialogue_id or 1
+            )
+            return active_did == dialogue_id
     except Exception:
-        payments_logger.exception("Failed to refund %s tokens for user_id=%s", refund_amount, user_id)
+        return True
 
 
 async def _debit_user_tokens_atomic(
@@ -4900,7 +5045,12 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         user_id,
                         message.chat.id,
                         flow_type="topic",
-                        payload={"topic_slug": (user.current_topic_slug or "free_session") if user else "free_session"},
+                        payload={
+                            "topic_slug": (user.current_topic_slug or "free_session") if user else "free_session",
+                            "pending_media_type": "photo",
+                            "pending_file_id": photo_id,
+                            "pending_caption": caption_raw or None,
+                        },
                     )
                     return
 
@@ -5011,19 +5161,20 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                     )
 
                     if not response_text or is_ai_error_response(response_text):
+                        await _delete_orphan_user_messages([current_msg_id])
                         if crisis_was_detected_in_turn(user_id):
                             await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
                         refunded_amt = 0.0
+                        refund_ok = True
                         if debited_tokens > 0:
-                            await _refund_user_tokens_atomic(user_id, debited_tokens)
+                            refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                             refunded_amt = debited_tokens
                             debited_tokens = 0.0
                         err_user_msg = (
                             getattr(response_text, "user_message", None)
                             or "⚠️ Не удалось обработать изображение из-за временного сбоя. Попробуй чуть позже."
                         )
-                        if refunded_amt > 0:
-                            err_user_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                        err_user_msg += _format_refund_notice(refunded_amt, refund_ok)
                         await message.answer(err_user_msg)
                         return
 
@@ -5038,27 +5189,35 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         session.add(ai_msg)
                         await session.commit()
 
-                    debited_tokens = 0.0
+                    still_active = await _is_dialogue_still_active(
+                        snapshot.user_id, snapshot.topic_slug, snapshot.dialogue_id
+                    )
+                    _last_send_delivered.set(True)
                     await send_ai_response(
                         message.chat.id,
                         response_text,
                         bot,
-                        state,
+                        state if still_active else None,
                         await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                         user_id=snapshot.user_id,
                     )
+                    if _last_send_delivered.get():
+                        debited_tokens = 0.0
+                    elif debited_tokens > 0:
+                        await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                        debited_tokens = 0.0
                 except Exception:
                     if crisis_was_detected_in_turn(user_id):
                         await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
                     refunded_amt = 0.0
+                    refund_ok = True
                     if debited_tokens > 0:
-                        await _refund_user_tokens_atomic(user_id, debited_tokens)
+                        refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                         refunded_amt = debited_tokens
                         debited_tokens = 0.0
                     logger.exception("Photo processing failed")
                     err_msg = "Не удалось обработать изображение. Попробуй позже."
-                    if refunded_amt > 0:
-                        err_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                    err_msg += _format_refund_notice(refunded_amt, refund_ok)
                     await message.answer(err_msg)
                 finally:
                     try:
@@ -5130,7 +5289,14 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         user_id,
                         message.chat.id,
                         flow_type="topic",
-                        payload={"topic_slug": (user.current_topic_slug or "free_session") if user else "free_session"},
+                        payload={
+                            "topic_slug": (user.current_topic_slug or "free_session") if user else "free_session",
+                            "pending_media_type": "audio",
+                            "pending_file_id": audio_fp,
+                            "pending_file_name": getattr(source, "file_name", None) or "voice.ogg",
+                            "pending_duration": getattr(source, "duration", None),
+                            "pending_caption": caption_raw or None,
+                        },
                     )
                     await message.answer(
                         "🎙 Голосовые сообщения распознаются после подтверждения условий." + _AUDIO_CRISIS_SAFETY_NOTICE
@@ -5148,6 +5314,19 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         )
                         return
                     await message.answer("⛔️ Ты заблокирован(а) администратором." + _AUDIO_CRISIS_SAFETY_NOTICE)
+                    return
+
+                # Enforce max_voice_duration_sec BEFORE billing or downloading audio
+                ai_conf = await session.get(AIConfig, 1)
+                max_voice_sec = int(getattr(ai_conf, "max_voice_duration_sec", 180) or 180)
+                audio_duration = getattr(source, "duration", None)
+                if isinstance(audio_duration, (int, float)) and max_voice_sec > 0 and audio_duration > max_voice_sec:
+                    await message.answer(
+                        f"⚠️ Аудиосообщение слишком длинное ({int(audio_duration)} сек). "
+                        f"Максимальная длительность — {max_voice_sec} сек. "
+                        "Пожалуйста, запиши более короткое сообщение или напиши текстом."
+                        + _AUDIO_CRISIS_SAFETY_NOTICE
+                    )
                     return
 
                 current_slug = user.current_topic_slug or "free_session"
@@ -5266,19 +5445,20 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                     )
 
                     if not response_text or is_ai_error_response(response_text):
+                        await _delete_orphan_user_messages([current_msg_id])
                         if crisis_was_detected_in_turn(user_id):
                             await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
                         refunded_amt = 0.0
+                        refund_ok = True
                         if debited_tokens > 0:
-                            await _refund_user_tokens_atomic(user_id, debited_tokens)
+                            refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                             refunded_amt = debited_tokens
                             debited_tokens = 0.0
                         err_user_msg = (
                             getattr(response_text, "user_message", None)
                             or "⚠️ Не удалось сформировать ответ на аудио из-за временного сбоя. Попробуй чуть позже."
                         )
-                        if refunded_amt > 0:
-                            err_user_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                        err_user_msg += _format_refund_notice(refunded_amt, refund_ok)
                         await message.answer(err_user_msg)
                         return
 
@@ -5293,23 +5473,32 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         session.add(ai_msg)
                         await session.commit()
 
-                    debited_tokens = 0.0
+                    still_active = await _is_dialogue_still_active(
+                        snapshot.user_id, snapshot.topic_slug, snapshot.dialogue_id
+                    )
+                    _last_send_delivered.set(True)
                     await send_ai_response(
                         message.chat.id,
                         response_text,
                         bot,
-                        state,
+                        state if still_active else None,
                         await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                         user_id=snapshot.user_id,
                     )
+                    if _last_send_delivered.get():
+                        debited_tokens = 0.0
+                    elif debited_tokens > 0:
+                        await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                        debited_tokens = 0.0
                 except Exception as exc:
                     if crisis_was_detected_in_turn(user_id) or user_in_crisis:
                         await send_crisis_contacts_if_active(
                             bot, user_id, message.chat.id, allow_repeat_response=True
                         )
                     refunded_amt = 0.0
+                    refund_ok = True
                     if debited_tokens > 0:
-                        await _refund_user_tokens_atomic(user_id, debited_tokens)
+                        refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                         refunded_amt = debited_tokens
                         debited_tokens = 0.0
                     logger.error(
@@ -5322,8 +5511,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         "Не удалось распознать аудио. Попробуй отправить сообщение текстом или повторить позже."
                         + _AUDIO_CRISIS_SAFETY_NOTICE
                     )
-                    if refunded_amt > 0:
-                        err_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                    err_msg += _format_refund_notice(refunded_amt, refund_ok)
                     await message.answer(err_msg)
                 finally:
                     try:
@@ -5518,6 +5706,7 @@ async def _process_chat_messages(
                 user_name = (user.name or user.first_name or "пользователь").strip()
 
                 current_msg_id = None
+                persisted_user_msg_ids: list[int] = []
                 for text_item in messages_to_persist:
                     user_msg_db = DBMessage(
                         user_id=snapshot.user_id,
@@ -5529,6 +5718,7 @@ async def _process_chat_messages(
                     session.add(user_msg_db)
                     await session.flush()
                     current_msg_id = user_msg_db.id
+                    persisted_user_msg_ids.append(user_msg_db.id)
                 await session.commit()
                 persisted = True
 
@@ -5554,17 +5744,18 @@ async def _process_chat_messages(
                 if not ai_failed:
                     should_start_test, response_text = extract_test_start_directive(response_text)
             except Exception:
+                await _delete_orphan_user_messages(persisted_user_msg_ids)
                 if crisis_was_detected_in_turn(user_id):
                     await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
                 refunded_amt = 0.0
+                refund_ok = True
                 if debited_tokens > 0:
-                    await _refund_user_tokens_atomic(user_id, debited_tokens)
+                    refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                     refunded_amt = debited_tokens
                     debited_tokens = 0.0
                 try:
                     err_msg = "⚠️ Не удалось сформировать ответ из-за временной ошибки. Попробуй отправить сообщение ещё раз."
-                    if refunded_amt > 0:
-                        err_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                    err_msg += _format_refund_notice(refunded_amt, refund_ok)
                     await message.answer(err_msg)
                 except Exception:
                     pass
@@ -5576,27 +5767,22 @@ async def _process_chat_messages(
                     pass
 
             if ai_failed:
+                await _delete_orphan_user_messages(persisted_user_msg_ids)
                 if crisis_was_detected_in_turn(user_id):
                     await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
                 refunded_amt = 0.0
+                refund_ok = True
                 if debited_tokens > 0:
-                    await _refund_user_tokens_atomic(user_id, debited_tokens)
+                    refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                     refunded_amt = debited_tokens
                     debited_tokens = 0.0
                 err_user_msg = (
                     getattr(response_text, "user_message", None)
                     or "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. Попробуй отправить сообщение ещё раз чуть позже."
                 )
-                if refunded_amt > 0:
-                    err_user_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
+                err_user_msg += _format_refund_notice(refunded_amt, refund_ok)
                 await message.answer(err_user_msg)
                 return
-
-            if response_text:
-                debited_tokens = 0.0
-            elif debited_tokens > 0:
-                await _refund_user_tokens_atomic(user_id, debited_tokens)
-                debited_tokens = 0.0
 
             crisis_active_after_ai = False
             async with async_session_maker() as session:
@@ -5612,16 +5798,28 @@ async def _process_chat_messages(
                     await session.commit()
                 crisis_active_after_ai = await is_crisis_active(session, snapshot.user_id)
 
+            still_active = await _is_dialogue_still_active(
+                snapshot.user_id, snapshot.topic_slug, snapshot.dialogue_id
+            )
             if response_text:
+                _last_send_delivered.set(True)
                 await send_ai_response(
                     message.chat.id,
                     response_text,
                     bot,
-                    state,
+                    state if still_active else None,
                     await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                     user_id=snapshot.user_id,
                 )
-            if should_start_test and not crisis_active_after_ai:
+                if _last_send_delivered.get():
+                    debited_tokens = 0.0
+                elif debited_tokens > 0:
+                    await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                    debited_tokens = 0.0
+            elif debited_tokens > 0:
+                await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                debited_tokens = 0.0
+            if should_start_test and not crisis_active_after_ai and still_active:
                 await start_universal_test(
                     bot,
                     user_id,
@@ -8428,8 +8626,8 @@ async def admin_ai_settings(event, state: FSMContext | None = None):
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
 
-        provider = conf.provider
-        or_model = getattr(conf, "openrouter_model", None) or "openai/gpt-5.6-terra"
+        provider = normalize_provider(conf.provider)
+        or_model = getattr(conf, "openrouter_model", None) or OPENROUTER_DEFAULT_MODEL
         if provider == "OpenRouter":
             model_name = or_model
         else:
@@ -8439,11 +8637,20 @@ async def admin_ai_settings(event, state: FSMContext | None = None):
         ds_key = "✅ Установлен" if conf.deepseek_api_key else "❌ Не установлен"
         kie_key = "✅ Установлен" if getattr(conf, "kie_api_key", None) else "❌ Не установлен"
         or_key = "✅ Установлен" if getattr(conf, "openrouter_api_key", None) else "❌ Не установлен"
+        fb_status = (
+            f"🟢 Вкл ({conf.fallback_provider or 'не задан'} / {conf.fallback_model or 'по умолчанию'})"
+            if getattr(conf, "allow_fallback", False)
+            else "⚪️ Выкл"
+        )
+        temp_val = 0.7 if getattr(conf, "temperature", None) is None else float(conf.temperature)
+        max_tok = int(getattr(conf, "max_tokens", None) or 4096)
 
     text = (
         f"🤖 <b>Настройки ИИ</b>\n\n"
         f"▫️ Текущий провайдер: <b>{provider}</b>\n"
-        f"▫️ Активная модель: <code>{model_name}</code>\n\n"
+        f"▫️ Активная модель: <code>{model_name}</code>\n"
+        f"▫️ Fallback: <b>{fb_status}</b>\n"
+        f"▫️ Temperature: <b>{temp_val:g}</b> | Max Tokens: <b>{max_tok}</b>\n\n"
         f"🔑 <b>Ключи:</b>\n"
         f"▫️ OpenAI: <b>{oa_key}</b>\n"
         f"▫️ DeepSeek: <b>{ds_key}</b>\n"
@@ -8453,9 +8660,267 @@ async def admin_ai_settings(event, state: FSMContext | None = None):
     await send_smart_content(event, text, None, kb.ai_settings_keyboard(provider))
 
 
+@router.callback_query(F.data == "admin_ai_runtime_settings")
+async def admin_ai_runtime_settings(event, state: FSMContext | None = None):
+    await _clear_admin_navigation_state(state)
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        allow_fb = bool(getattr(conf, "allow_fallback", False))
+        fb_prov = getattr(conf, "fallback_provider", None)
+        fb_mod = getattr(conf, "fallback_model", None)
+        temp_val = 0.7 if getattr(conf, "temperature", None) is None else float(conf.temperature)
+        max_tok = int(getattr(conf, "max_tokens", None) or 4096)
+        trans_prov = normalize_provider(getattr(conf, "transcription_provider", "OpenAI") or "OpenAI")
+        max_voice = int(getattr(conf, "max_voice_duration_sec", 180) or 180)
+
+    text = (
+        "🛡 <b>Параметры и Fallback ИИ</b>\n\n"
+        f"▫️ Fallback: <b>{'Включён' if allow_fb else 'Выключен'}</b>\n"
+        f"▫️ Fallback провайдер: <b>{fb_prov or 'не задан'}</b>\n"
+        f"▫️ Fallback модель: <code>{fb_mod or 'по умолчанию'}</code>\n"
+        f"▫️ Temperature: <b>{temp_val:g}</b> (0.0 – 2.0)\n"
+        f"▫️ Max Tokens: <b>{max_tok}</b> (256 – 16384)\n"
+        f"▫️ Транскрибация аудио: <b>{trans_prov}</b>\n"
+        f"▫️ Лимит голосовых: <b>{max_voice} сек</b>"
+    )
+    markup = kb.ai_runtime_settings_keyboard(
+        allow_fallback=allow_fb,
+        fallback_provider=fb_prov,
+        fallback_model=fb_mod,
+        temperature=temp_val,
+        max_tokens=max_tok,
+        transcription_provider=trans_prov,
+        max_voice_duration_sec=max_voice,
+    )
+    await send_smart_content(event, text, None, markup)
+
+
+@router.callback_query(F.data == "admin_ai_toggle_fallback")
+async def admin_ai_toggle_fallback(callback: CallbackQuery, state: FSMContext | None = None):
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.allow_fallback = not bool(getattr(conf, "allow_fallback", False))
+        new_val = conf.allow_fallback
+        await session.commit()
+    await callback.answer(f"Fallback {'включён' if new_val else 'выключен'}")
+    await admin_ai_runtime_settings(callback, state=state)
+
+
+@router.callback_query(F.data == "admin_ai_fb_prov_menu")
+async def admin_ai_fb_prov_menu(callback: CallbackQuery, state: FSMContext | None = None):
+    await _clear_admin_navigation_state(state)
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        cur_fb = getattr(conf, "fallback_provider", None)
+    await send_smart_content(
+        callback,
+        "🔁 Выберите резервного провайдера (Fallback):",
+        None,
+        kb.ai_fallback_provider_keyboard(cur_fb),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_ai_fb_prov_"))
+async def admin_ai_fb_prov_select(callback: CallbackQuery, state: FSMContext | None = None):
+    raw_choice = callback.data.removeprefix("admin_ai_fb_prov_")
+    if raw_choice == "menu":
+        return
+    new_fb = None if raw_choice == "off" else normalize_provider(raw_choice)
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.fallback_provider = new_fb
+        await session.commit()
+    await callback.answer(f"Fallback провайдер: {new_fb or 'не задан'}")
+    await admin_ai_runtime_settings(callback, state=state)
+
+
+@router.callback_query(F.data == "admin_ai_set_fb_model")
+async def admin_ai_set_fb_model_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.set_fallback_model)
+    await state.update_data(message_id_to_edit=callback.message.message_id)
+    await callback.message.edit_text(
+        "🎯 Введите ID резервной модели (Fallback) или отправьте <code>-</code> чтобы использовать модель провайдера по умолчанию:",
+        reply_markup=kb.back_to_previous_menu("admin_ai_runtime_settings"),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.set_fallback_model, ~F.text.startswith('/'))
+async def save_ai_fallback_model(message: Message, state: FSMContext, bot: Bot):
+    raw_val = (message.text or "").strip()
+    new_val = None if raw_val in ("", "-", "none", "null") else raw_val
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.fallback_model = new_val
+        await session.commit()
+    data = await state.get_data()
+    msg_id = data.get("message_id_to_edit")
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    callback_mock = type("obj", (object,), {
+        "message": type("obj", (object,), {
+            "chat": message.chat,
+            "bot": bot,
+            "message_id": msg_id,
+            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
+        }),
+        "bot": bot,
+    })()
+    await admin_ai_runtime_settings(callback_mock)
+
+
+@router.callback_query(F.data == "admin_ai_set_temperature")
+async def admin_ai_set_temperature_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.set_ai_temperature)
+    await state.update_data(message_id_to_edit=callback.message.message_id)
+    await callback.message.edit_text(
+        "🌡 Введите значение <b>temperature</b> от <code>0.0</code> до <code>2.0</code> (рекомендуется 0.5–0.8):",
+        reply_markup=kb.back_to_previous_menu("admin_ai_runtime_settings"),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.set_ai_temperature, ~F.text.startswith('/'))
+async def save_ai_temperature(message: Message, state: FSMContext, bot: Bot):
+    try:
+        val = float((message.text or "").strip().replace(",", "."))
+        if not math.isfinite(val) or val < 0.0 or val > 2.0:
+            raise ValueError
+    except (ValueError, TypeError):
+        await message.answer("❌ Введите число от 0.0 до 2.0.")
+        return
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.temperature = round(val, 2)
+        await session.commit()
+    data = await state.get_data()
+    msg_id = data.get("message_id_to_edit")
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    callback_mock = type("obj", (object,), {
+        "message": type("obj", (object,), {
+            "chat": message.chat,
+            "bot": bot,
+            "message_id": msg_id,
+            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
+        }),
+        "bot": bot,
+    })()
+    await admin_ai_runtime_settings(callback_mock)
+
+
+@router.callback_query(F.data == "admin_ai_set_max_tokens")
+async def admin_ai_set_max_tokens_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.set_ai_max_tokens)
+    await state.update_data(message_id_to_edit=callback.message.message_id)
+    await callback.message.edit_text(
+        "📏 Введите лимит <b>max_tokens</b> ответа ИИ (целое число от <code>256</code> до <code>16384</code>, по умолчанию 4096):",
+        reply_markup=kb.back_to_previous_menu("admin_ai_runtime_settings"),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.set_ai_max_tokens, ~F.text.startswith('/'))
+async def save_ai_max_tokens(message: Message, state: FSMContext, bot: Bot):
+    try:
+        val = int((message.text or "").strip())
+        if val < 256 or val > 16384:
+            raise ValueError
+    except (ValueError, TypeError):
+        await message.answer("❌ Введите целое число от 256 до 16384.")
+        return
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.max_tokens = val
+        await session.commit()
+    data = await state.get_data()
+    msg_id = data.get("message_id_to_edit")
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    callback_mock = type("obj", (object,), {
+        "message": type("obj", (object,), {
+            "chat": message.chat,
+            "bot": bot,
+            "message_id": msg_id,
+            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
+        }),
+        "bot": bot,
+    })()
+    await admin_ai_runtime_settings(callback_mock)
+
+
+@router.callback_query(F.data == "admin_ai_toggle_transcription_provider")
+async def admin_ai_toggle_transcription_provider(callback: CallbackQuery, state: FSMContext | None = None):
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        cur = normalize_provider(getattr(conf, "transcription_provider", "OpenAI") or "OpenAI")
+        conf.transcription_provider = "KIE" if cur == "OpenAI" else "OpenAI"
+        new_prov = conf.transcription_provider
+        await session.commit()
+    await callback.answer(f"Транскрибация: {new_prov}")
+    await admin_ai_runtime_settings(callback, state=state)
+
+
+@router.callback_query(F.data == "admin_ai_set_max_voice_sec")
+async def admin_ai_set_max_voice_sec_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.set_max_voice_duration)
+    await state.update_data(message_id_to_edit=callback.message.message_id)
+    await callback.message.edit_text(
+        "⏱ Введите максимальную длительность голосового сообщения в секундах (от <code>10</code> до <code>3600</code>):",
+        reply_markup=kb.back_to_previous_menu("admin_ai_runtime_settings"),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.set_max_voice_duration, ~F.text.startswith('/'))
+async def save_max_voice_duration(message: Message, state: FSMContext, bot: Bot):
+    try:
+        val = int((message.text or "").strip())
+        if val < 10 or val > 3600:
+            raise ValueError
+    except (ValueError, TypeError):
+        await message.answer("❌ Введите целое число от 10 до 3600 секунд.")
+        return
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.max_voice_duration_sec = val
+        await session.commit()
+    data = await state.get_data()
+    msg_id = data.get("message_id_to_edit")
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    callback_mock = type("obj", (object,), {
+        "message": type("obj", (object,), {
+            "chat": message.chat,
+            "bot": bot,
+            "message_id": msg_id,
+            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
+        }),
+        "bot": bot,
+    })()
+    await admin_ai_runtime_settings(callback_mock)
+
+
 @router.callback_query(F.data.startswith("ai_provider_"))
 async def set_ai_provider(callback: CallbackQuery, bot: Bot):
-    provider = callback.data.split("_")[-1]
+    provider = normalize_provider(callback.data.split("_")[-1])
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
         conf.provider = provider
@@ -8470,7 +8935,7 @@ async def admin_ai_keys(callback: CallbackQuery, state: FSMContext | None = None
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
 
-    or_model = getattr(conf, "openrouter_model", None) or "openai/gpt-5.6-terra"
+    or_model = getattr(conf, "openrouter_model", None) or OPENROUTER_DEFAULT_MODEL
     text = (
         "⚙️ <b>Провайдеры и модели</b>\n\n"
         f"▫️ Модель OpenAI: <code>{conf.openai_model}</code>\n"
@@ -8481,8 +8946,8 @@ async def admin_ai_keys(callback: CallbackQuery, state: FSMContext | None = None
         f"▫️ Генерация KIE: <code>{conf.image_generation_model}</code>\n"
         f"▫️ Редактирование KIE: <code>{conf.image_edit_model}</code>\n"
         f"▫️ Транскрибация KIE: <code>{conf.kie_transcription_model}</code>\n"
-        f"▫️ Сообщений из начала диалога: <b>{conf.context_limit_first}</b>\n"
-        f"▫️ Последних сообщений: <b>{conf.context_limit_recent}</b>"
+        f"▫️ Первых ходов диалога (пар вопрос-ответ): <b>{conf.context_limit_first}</b>\n"
+        f"▫️ Последних ходов диалога (пар вопрос-ответ): <b>{conf.context_limit_recent}</b>"
     )
     await send_smart_content(
         callback,
@@ -8510,7 +8975,7 @@ async def set_mem_first_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.set_limit_first)
     await state.update_data(message_id_to_edit=callback.message.message_id)
     await callback.message.edit_text(
-        "Введите количество <b>ПЕРВЫХ</b> сообщений, которые бот должен помнить всегда.\n\nОбычно: 2-5.",
+        "Введите количество <b>ПЕРВЫХ ходов</b> (пар вопрос-ответ), которые бот должен помнить всегда.\n\nОбычно: 2–5.",
         reply_markup=kb.back_to_previous_menu("admin_ai_keys"),
         parse_mode='HTML'
     )
@@ -8553,7 +9018,7 @@ async def set_mem_recent_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.set_limit_recent)
     await state.update_data(message_id_to_edit=callback.message.message_id)
     await callback.message.edit_text(
-        "Введите количество <b>ПОСЛЕДНИХ</b> сообщений, которые бот должен помнить.\n\nОбычно: 10-20.",
+        "Введите количество <b>ПОСЛЕДНИХ ходов</b> (пар вопрос-ответ), которые бот должен помнить.\n\nОбычно: 10–20.",
         reply_markup=kb.back_to_previous_menu("admin_ai_keys"),
         parse_mode='HTML'
     )
@@ -8740,7 +9205,7 @@ async def set_model_openrouter_start(callback: CallbackQuery, state: FSMContext)
     await state.clear()
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
-        cur_model = getattr(conf, "openrouter_model", None) or "openai/gpt-5.6-terra"
+        cur_model = getattr(conf, "openrouter_model", None) or OPENROUTER_DEFAULT_MODEL
 
     await callback.message.edit_text(
         "📝 Выберите модель для <b>OpenRouter</b> из списка ниже:",
@@ -9597,38 +10062,86 @@ async def add_admin_save(message: Message, state: FSMContext, bot: Bot):
 async def send_safe_response(chat_id, text, bot, reply_markup=None):
     """
     Конвертирует markdown AI-ответ в Telegram HTML, разбивает на части
-    с корректным закрытием тегов и отправляет.
+    с корректным закрытием тегов и отправляет с обработкой RateLimit/Forbidden.
     """
     from md_utils import markdown_to_html, split_html_message, remove_markdown
 
     html_text = markdown_to_html(text)
     chunks = split_html_message(html_text, 4090)
     last_message = None
+    delivered_count = 0
 
     for i, chunk in enumerate(chunks):
         markup = reply_markup if i == len(chunks) - 1 else None
 
+        async def _send_chunk(content: str, *, mode: str | None) -> Any:
+            return await bot.send_message(chat_id, content, parse_mode=mode, reply_markup=markup)
+
         try:
-            last_message = await bot.send_message(chat_id, chunk, parse_mode='HTML', reply_markup=markup)
+            last_message = await _send_chunk(chunk, mode='HTML')
+            delivered_count += 1
+        except TelegramForbiddenError:
+            logger.info(
+                "Delivery skipped: user blocked bot chat_id=%s trace_id=%s",
+                chat_id,
+                get_trace_id(),
+            )
+            break
+        except TelegramRetryAfter as exc:
+            wait_s = min(float(getattr(exc, "retry_after", 1.0) or 1.0) + 0.5, 5.0)
+            logger.warning(
+                "Telegram rate-limited delivery chat_id=%s retry_after=%.1fs trace_id=%s",
+                chat_id,
+                wait_s,
+                get_trace_id(),
+            )
+            await asyncio.sleep(wait_s)
+            try:
+                last_message = await _send_chunk(chunk, mode='HTML')
+                delivered_count += 1
+            except TelegramForbiddenError:
+                logger.info("Delivery skipped after retry: user blocked bot chat_id=%s", chat_id)
+                break
+            except Exception as retry_exc:
+                logger.error(
+                    "Delivery failed after TelegramRetryAfter chat_id=%s error_type=%s trace_id=%s",
+                    chat_id,
+                    type(retry_exc).__name__,
+                    get_trace_id(),
+                )
         except TelegramBadRequest:
             # HTML сломан — отправляем без разметки
             try:
                 clean = remove_markdown(text)
                 plain_chunks = split_html_message(clean, 4090)
                 idx = min(i, len(plain_chunks) - 1)
-                last_message = await bot.send_message(
-                    chat_id,
+                last_message = await _send_chunk(
                     plain_chunks[idx] if plain_chunks else chunk,
-                    parse_mode=None,
-                    reply_markup=markup,
+                    mode=None,
                 )
+                delivered_count += 1
+            except TelegramForbiddenError:
+                logger.info("Delivery skipped (plain fallback): user blocked bot chat_id=%s", chat_id)
+                break
             except Exception as e:
-                logger.error(f"Failed to send message chunk: {e}")
+                logger.error(
+                    "Failed to send message chunk (plain fallback) chat_id=%s error_type=%s trace_id=%s",
+                    chat_id,
+                    type(e).__name__,
+                    get_trace_id(),
+                )
         except Exception as e:
-            logger.error(f"General send error: {e}")
+            logger.error(
+                "General send error chat_id=%s error_type=%s trace_id=%s",
+                chat_id,
+                type(e).__name__,
+                get_trace_id(),
+            )
 
-        await asyncio.sleep(0.3)
+        if i < len(chunks) - 1:
+            await asyncio.sleep(0.3)
 
+    _last_send_delivered.set(delivered_count > 0 or len(chunks) == 0)
     return last_message
 
 
@@ -10582,12 +11095,13 @@ async def edit_msg_cost(callback: CallbackQuery, state: FSMContext):
 @router.message(PaymentStates.set_token_price, ~F.text.startswith('/'))
 async def save_token_price(message: Message, state: FSMContext):
     try:
-        val = float(message.text)
-        if val < 0:
-            raise ValueError
+        raw_text = (message.text or "").strip().replace(",", ".")
+        val = float(raw_text)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError("Token price must be finite and positive")
         async with async_session_maker() as session:
             conf = await session.get(PaymentConfig, 1)
-            conf.cost_per_message = val
+            conf.cost_per_message = round_tokens(val)
             await session.commit()
         return_callback = await _admin_payment_state_return(state)
         resume_callback = await _admin_payment_state_resume(state, return_callback)
@@ -10597,8 +11111,8 @@ async def save_token_price(message: Message, state: FSMContext):
             admin_payment_resume_callback=resume_callback,
         )
         await _render_admin_payment_resume(message, state, resume_callback, return_callback)
-    except:
-        await message.answer("Введите число.")
+    except (ValueError, TypeError):
+        await message.answer("❌ Введите положительное конечное число (например, 1 или 2.5).")
 
 
 @router.callback_query(F.data == "open_payment_menu")
@@ -16633,7 +17147,22 @@ async def ureset_dialog(callback: CallbackQuery, state: FSMContext | None = None
                 completed_at=msk_now(),
             )
         )
+        # Clear persisted FSM state rows for target user so stale chatting/test states do not survive reset
+        await session.execute(
+            delete(FSMStateRecord).where(FSMStateRecord.key.like(f"%:{user_id}:{user_id}"))
+        )
         await session.commit()
+
+    # Also clear in-memory/active FSM storage for target user if accessible
+    if state is not None and getattr(state, "storage", None) is not None:
+        bot_id = getattr(getattr(callback, "bot", None), "id", None) or getattr(getattr(state, "key", None), "bot_id", None)
+        if bot_id is not None:
+            try:
+                target_key = StorageKey(bot_id=bot_id, chat_id=user_id, user_id=user_id)
+                await state.storage.set_state(target_key, None)
+                await state.storage.set_data(target_key, {})
+            except Exception as fsm_exc:
+                logger.warning("Failed to clear live FSM state for reset user_id=%s: %s", user_id, type(fsm_exc).__name__)
     await callback.answer("💬 Диалог очищен")
     new_cb = callback.model_copy(update={
         "data": f"admin_user_resets_{user_id}{_admin_client_action_suffix(callback.data)}",

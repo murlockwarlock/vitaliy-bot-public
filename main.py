@@ -1,14 +1,14 @@
 import asyncio
 import logging
 from aiogram import Bot
-from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat, ErrorEvent
 from sqlalchemy import select
 
 from config import BOT_TOKEN, OWNER_IDS
+from fsm_storage import SQLAlchemyFSMStorage
 from funnel import router as funnel_router, process_funnel_followups
 from landing_webhook import run_landing_webhook_server
-from logging_config import setup_logging, get_logger
+from logging_config import setup_logging, get_logger, get_trace_id
 from crisis_safety import CrisisSafetyMiddleware
 from handlers import payment_events_router, router, TraceContextMiddleware, UserActivityMiddleware
 from journal_handlers import router as journal_router
@@ -17,7 +17,15 @@ from test_system_handlers import router as test_system_router
 from topic_admin_handlers import router as topic_admin_router
 from test_set_admin_handlers import router as test_set_admin_router
 from database import init_db, async_session_maker, User
-from background_worker import process_queue, process_mailings, habits_worker, payment_monitor_worker, main_bot_reminder_worker, journal_reminder_worker
+from background_worker import (
+    ai_logs_retention_worker,
+    process_queue,
+    process_mailings,
+    habits_worker,
+    payment_monitor_worker,
+    main_bot_reminder_worker,
+    journal_reminder_worker,
+)
 from payment_integrity import (
     create_payment_durable_dispatcher,
     recover_pending_telegram_payments,
@@ -26,6 +34,7 @@ from payment_integrity import (
 )
 from subscription_scheduler import subscription_scheduler_worker
 from telegram_client import create_telegram_bot
+from worker_supervisor import supervise_worker
 
 logger = get_logger("bot")
 
@@ -75,12 +84,48 @@ async def main():
     await init_db()
 
     bot = create_telegram_bot(BOT_TOKEN)
-    from error_reporting import set_active_bot
+    from error_reporting import notify_admins_about_error, set_active_bot
     set_active_bot(bot)
     from followup_admin import router as followup_admin_router
     from ai_logs_admin import router as ai_logs_admin_router
     from automation_admin import router as automation_admin_router
-    dp = create_payment_durable_dispatcher(storage=MemoryStorage())
+    dp = create_payment_durable_dispatcher(storage=SQLAlchemyFSMStorage())
+
+    @dp.error()
+    async def global_dispatcher_error_handler(event: ErrorEvent):
+        exc = event.exception
+        update_obj = event.update
+        user_id = None
+        chat_id = None
+        if update_obj is not None:
+            for attr in ("message", "callback_query", "pre_checkout_query", "edited_message"):
+                inner = getattr(update_obj, attr, None)
+                if inner is not None:
+                    fu = getattr(inner, "from_user", None)
+                    user_id = getattr(fu, "id", None)
+                    ch = getattr(inner, "chat", None) or getattr(getattr(inner, "message", None), "chat", None)
+                    chat_id = getattr(ch, "id", None)
+                    break
+        logger.error(
+            "Unhandled dispatcher exception: trace=%s user_id=%s error_type=%s",
+            get_trace_id(),
+            user_id,
+            type(exc).__name__,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+        try:
+            await notify_admins_about_error(
+                source="dispatcher",
+                exception=exc,
+                bot=bot,
+                user_id=user_id,
+                chat_id=chat_id,
+                details="Неперехваченное исключение при обработке Telegram update.",
+            )
+        except Exception:
+            pass
+        return True
+
     trace_middleware = TraceContextMiddleware()
     crisis_middleware = CrisisSafetyMiddleware()
     activity_middleware = UserActivityMiddleware()
@@ -105,30 +150,29 @@ async def main():
 
     await set_commands(bot)
 
-    def _spawn_monitored_task(coro, name: str) -> asyncio.Task:
-        task = asyncio.create_task(coro, name=name)
+    background_tasks: set[asyncio.Task] = set()
 
-        def _on_done(finished: asyncio.Task) -> None:
-            if finished.cancelled():
-                return
-            exc = finished.exception()
-            if exc is not None:
-                logger.critical("Фоновая задача %s неожиданно завершилась с ошибкой: %s", name, exc, exc_info=exc)
-
-        task.add_done_callback(_on_done)
+    def _spawn_supervised_worker(factory, name: str) -> asyncio.Task:
+        task = asyncio.create_task(
+            supervise_worker(factory, name=name, bot=bot),
+            name=f"worker:{name}",
+        )
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
         return task
 
-    _spawn_monitored_task(process_queue(bot), "process_queue")
-    _spawn_monitored_task(process_mailings(bot), "process_mailings")
-    _spawn_monitored_task(habits_worker(bot), "habits_worker")
-    _spawn_monitored_task(payment_monitor_worker(bot), "payment_monitor_worker")
-    _spawn_monitored_task(process_funnel_followups(bot), "process_funnel_followups")
-    _spawn_monitored_task(main_bot_reminder_worker(bot), "main_bot_reminder_worker")
-    _spawn_monitored_task(subscription_scheduler_worker(bot), "subscription_scheduler_worker")
-    _spawn_monitored_task(run_landing_webhook_server(bot), "webhook_http_server")
+    _spawn_supervised_worker(lambda: process_queue(bot), "process_queue")
+    _spawn_supervised_worker(lambda: process_mailings(bot), "process_mailings")
+    _spawn_supervised_worker(lambda: habits_worker(bot), "habits_worker")
+    _spawn_supervised_worker(lambda: payment_monitor_worker(bot), "payment_monitor_worker")
+    _spawn_supervised_worker(lambda: process_funnel_followups(bot), "process_funnel_followups")
+    _spawn_supervised_worker(lambda: main_bot_reminder_worker(bot), "main_bot_reminder_worker")
+    _spawn_supervised_worker(lambda: subscription_scheduler_worker(bot), "subscription_scheduler_worker")
+    _spawn_supervised_worker(lambda: run_landing_webhook_server(bot), "webhook_http_server")
     from followups import followup_worker
-    _spawn_monitored_task(followup_worker(bot), "followup_worker")
-    _spawn_monitored_task(journal_reminder_worker(bot), "journal_reminder_worker")
+    _spawn_supervised_worker(lambda: followup_worker(bot), "followup_worker")
+    _spawn_supervised_worker(lambda: journal_reminder_worker(bot), "journal_reminder_worker")
+    _spawn_supervised_worker(lambda: ai_logs_retention_worker(bot), "ai_logs_retention_worker")
 
     try:
         async with async_session_maker() as session:
@@ -145,10 +189,18 @@ async def main():
             logger.info("Восстановлено незавершённых платежей Telegram после перезапуска: %s", recovered_tg_payments)
     except Exception as exc:
         logger.error("Ошибка первичного восстановления очереди платежей Telegram: %s", exc)
-    _spawn_monitored_task(telegram_payment_inbox_worker(bot), "telegram_payment_inbox_worker")
+    _spawn_supervised_worker(lambda: telegram_payment_inbox_worker(bot), "telegram_payment_inbox_worker")
 
     await bot.delete_webhook(drop_pending_updates=False)
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for task in list(background_tasks):
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+        await dp.storage.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

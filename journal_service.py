@@ -33,12 +33,13 @@ from database import (
     JournalReward,
     JournalSettings,
     PaymentConfig,
+    SubscriptionConfig,
     Topic,
     User,
     UserSubscription,
     async_session_maker,
 )
-from time_utils import msk_now
+from time_utils import msk_now, normalize_msk_naive
 from universal_tests import get_answer_options, get_question_type
 
 logger = logging.getLogger("journal_service")
@@ -394,6 +395,21 @@ async def initiate_journal_ai_operation(
             # Stale op waiting for background recovery
             return existing_op, False
 
+    # Prevent double-billing on concurrent summary_retry / daily_summary clicks with different random tokens
+    if operation_type in ("daily_summary", "summary_retry") and entry_id is not None:
+        live_same_entry = await session.scalar(
+            select(JournalAiOperation).where(
+                JournalAiOperation.user_id == user_id,
+                JournalAiOperation.entry_id == entry_id,
+                JournalAiOperation.operation_type.in_(["daily_summary", "summary_retry"]),
+                JournalAiOperation.status == "running",
+                JournalAiOperation.lease_until != None,
+                JournalAiOperation.lease_until > now,
+            )
+        )
+        if live_same_entry is not None:
+            return live_same_entry, False
+
     user = await session.get(User, user_id)
     if not user:
         raise ValueError("Пользователь не найден.")
@@ -405,10 +421,20 @@ async def initiate_journal_ai_operation(
         topic = await session.scalar(select(Topic).where(Topic.slug == "journal"))
     payment_cfg = await session.get(PaymentConfig, 1)
 
-    # Billable check
+    # Billable & subscription access check
     is_admin = bool(user.is_admin)
     is_topic_paid = bool(topic.is_paid) if topic else True
     payment_mode = payment_cfg.mode if payment_cfg else "free"
+
+    if not is_admin and is_topic_paid and payment_mode == "subscription":
+        sub_conf = await session.get(SubscriptionConfig, 1)
+        if sub_conf is None or sub_conf.subscriptions_enabled:
+            user_sub = await session.scalar(
+                select(UserSubscription).where(UserSubscription.user_id == user_id)
+            )
+            effective_end = user_sub.end_date if user_sub else user.subscription_end
+            if not effective_end or normalize_msk_naive(effective_end) <= now:
+                raise PermissionError("Подписка неактивна или истекла.")
 
     is_billable = (
         not is_admin
@@ -504,13 +530,27 @@ async def run_lease_heartbeat(
     interval_seconds: int = 30,
     lease_duration_seconds: int = 120,
 ) -> None:
-    """Background heartbeat loop while AI call is executing."""
+    """Background heartbeat loop while AI call is executing (resilient to transient DB errors)."""
+    consecutive_errors = 0
     try:
         while True:
             await asyncio.sleep(interval_seconds)
-            renewed = await renew_journal_ai_operation_lease(
-                operation_id, owner_token, lease_duration_seconds
-            )
+            try:
+                renewed = await renew_journal_ai_operation_lease(
+                    operation_id, owner_token, lease_duration_seconds
+                )
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.warning(
+                    "Heartbeat DB error for op %s (%s/3): error_type=%s",
+                    operation_id,
+                    consecutive_errors,
+                    type(exc).__name__,
+                )
+                if consecutive_errors >= 3:
+                    break
+                continue
             if not renewed:
                 logger.warning("Heartbeat lease renewal failed for op %s; stopping.", operation_id)
                 break
@@ -767,13 +807,15 @@ async def build_journal_daily_summary_context(
         else "Пропущенных вопросов нет."
     )
 
-    # Previous entries
+    # Previous entries — filter non-empty summaries in SQL BEFORE LIMIT 7
     prev_stmt = (
         select(JournalEntry)
         .where(
             JournalEntry.user_id == user_id,
             JournalEntry.status == "completed",
             JournalEntry.reflection_date < entry.reflection_date,
+            JournalEntry.summary_text.is_not(None),
+            func.length(func.trim(JournalEntry.summary_text)) > 0,
         )
         .order_by(JournalEntry.reflection_date.desc())
         .limit(7)
@@ -937,6 +979,7 @@ async def build_journal_dynamics_context(
     session: AsyncSession,
     user_id: int,
     days: int = 7,
+    max_context_chars: int = 32000,
 ) -> tuple[str, str, int]:
     """
     Build context for dynamics analysis (7 or 21 days).
@@ -1009,7 +1052,29 @@ async def build_journal_dynamics_context(
             day_lines.append(f"Фокус на завтра: {e.tomorrow_focus.strip()}")
         lines.append("\n".join(day_lines))
 
-    history_block = "\n---\n".join(lines)
+    # Bound dynamics context size while preserving the most recent entries
+    bounded_lines: list[str] = []
+    used_chars = 0
+    truncated_older = 0
+    for day_block in reversed(lines):
+        block_len = len(day_block) + (5 if bounded_lines else 0)
+        if bounded_lines and used_chars + block_len > max_context_chars:
+            truncated_older += 1
+            continue
+        if not bounded_lines and block_len > max_context_chars:
+            bounded_lines.append(day_block[:max_context_chars])
+            used_chars = max_context_chars
+        else:
+            bounded_lines.append(day_block)
+            used_chars += block_len
+    bounded_lines.reverse()
+    if truncated_older > 0:
+        bounded_lines.insert(
+            0,
+            f"[Примечание: {truncated_older} более ранних записей периода сокращены для соблюдения лимита контекста.]",
+        )
+
+    history_block = "\n---\n".join(bounded_lines)
     user_prompt = (
         f"Анализ динамики саморефлексии пользователя за период последних {days} дней "
         f"(с {start_date} по {today}, завершено записей: {len(entries)}).\n\n"

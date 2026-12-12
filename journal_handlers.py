@@ -6,6 +6,7 @@ import re
 import uuid
 from datetime import timedelta
 from typing import Any, Optional
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
@@ -60,12 +61,21 @@ from journal_service import (
 )
 from time_utils import msk_now
 from universal_tests import QUESTION_TYPE_SCALE, QUESTION_TYPE_TEXT, normalize_question_type
+from worker_supervisor import spawn_background_task
 
 logger = logging.getLogger("journal_handlers")
-_quick_note_save_locks: dict[int, asyncio.Lock] = {}
-_quick_note_msg_locks: dict[tuple[int, int], asyncio.Lock] = {}
-_quick_note_handoff_locks: dict[tuple[int, int], asyncio.Lock] = {}
+_quick_note_save_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_quick_note_msg_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
+_quick_note_handoff_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 _QUICK_NOTE_PAGE_SIZE = 10
+
+
+def _get_weak_lock(store: WeakValueDictionary, key: Any) -> asyncio.Lock:
+    lock = store.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        store[key] = lock
+    return lock
 
 
 def format_days_ru(days: int) -> str:
@@ -232,7 +242,11 @@ async def _continue_after_journal_answer(
         )
     celebration_msg += "\n⏳ <i>Формирую бережный персональный итог дня...</i>"
     await message.answer(celebration_msg, parse_mode="HTML")
-    asyncio.create_task(run_journal_summary_and_update(entry_id, user_id, message.chat.id, bot))
+    spawn_background_task(
+        run_journal_summary_and_update(entry_id, user_id, message.chat.id, bot),
+        name=f"journal_summary:{entry_id}",
+        bot=bot,
+    )
 
 
 async def show_journal_menu(
@@ -530,7 +544,7 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
         return
 
     user_id = message.from_user.id
-    lock = _quick_note_save_locks.setdefault(user_id, asyncio.Lock())
+    lock = _get_weak_lock(_quick_note_save_locks, user_id)
     async with lock:
         if await state.get_state() != JournalStates.quick_note_input.state:
             return
@@ -836,7 +850,7 @@ async def _ensure_quick_note_breakdown_message(
 
     note_kind = f"quick_note:{note_id}"
     msg_claim_key = f"quick_note_msg:{note_id}"
-    lock = _quick_note_msg_locks.setdefault((user_id, note_id), asyncio.Lock())
+    lock = _get_weak_lock(_quick_note_msg_locks, (user_id, note_id))
     async with lock:
         async with async_session_maker() as session:
             existing_asst = await session.scalar(
@@ -977,7 +991,7 @@ async def run_quick_note_continue_in_free_session(
     import keyboards as main_kb
 
     handoff_key = f"quick_note_handoff:{note_id}"
-    handoff_lock = _quick_note_handoff_locks.setdefault((user_id, note_id), asyncio.Lock())
+    handoff_lock = _get_weak_lock(_quick_note_handoff_locks, (user_id, note_id))
     async with handoff_lock:
         try:
             await bot.edit_message_reply_markup(
@@ -1182,7 +1196,11 @@ async def handle_journal_start(
             # Defensive self-recovery if all answered
             if snapshot and len(answered_positions) >= len(snapshot):
                 await execute_transaction_a(session, entry.id, user_id)
-                asyncio.create_task(run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot))
+                spawn_background_task(
+                    run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot),
+                    name=f"journal_summary:{entry.id}",
+                    bot=bot,
+                )
                 msg = "✅ Все ответы были сохранены! Рефлексия завершена.\n\n⏳ Формирую итог дня..."
                 kb = journal_completed_today_keyboard(entry.id)
                 await bot.send_message(chat_id=chat_id, text=msg, reply_markup=kb)
@@ -1256,7 +1274,11 @@ async def handle_journal_start(
             if snapshot and len(answered_positions) >= len(snapshot):
                 # Defensive self-recovery if all answered
                 await execute_transaction_a(session, entry.id, user_id)
-                asyncio.create_task(run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot))
+                spawn_background_task(
+                    run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot),
+                    name=f"journal_summary:{entry.id}",
+                    bot=bot,
+                )
                 msg = "✅ Все ответы были сохранены! Рефлексия завершена.\n\n⏳ Формирую итог дня..."
                 kb = journal_completed_today_keyboard(entry.id)
                 if isinstance(event, CallbackQuery) and not send_new_message:
@@ -1326,7 +1348,11 @@ async def cb_journal_resume(callback: CallbackQuery, state: FSMContext, bot: Bot
         if snapshot and len(answered_positions) >= len(snapshot):
             # Defensive self-recovery
             await execute_transaction_a(session, entry.id, user_id)
-            asyncio.create_task(run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot))
+            spawn_background_task(
+                run_journal_summary_and_update(entry.id, user_id, chat_id, bot=bot),
+                name=f"journal_summary:{entry.id}",
+                bot=bot,
+            )
             await callback.message.edit_text(
                 "✅ Все ответы были сохранены! Рефлексия завершена.\n\n⏳ Формирую итог дня...",
                 reply_markup=journal_completed_today_keyboard(entry.id),
@@ -1519,7 +1545,11 @@ async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> 
                     )
                 celebration_msg += "\n⏳ <i>Формирую бережный персональный итог дня...</i>"
                 await message.answer(celebration_msg, parse_mode="HTML")
-                asyncio.create_task(run_journal_summary_and_update(entry_id, user_id, chat_id, bot=bot))
+                spawn_background_task(
+                    run_journal_summary_and_update(entry_id, user_id, chat_id, bot=bot),
+                    name=f"journal_summary:{entry_id}",
+                    bot=bot,
+                )
                 return
 
             next_pos = unanswered_pos
@@ -1563,7 +1593,11 @@ async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> 
         status_msg = await message.answer(celebration_msg, parse_mode="HTML")
 
         # Trigger AI summary generation
-        asyncio.create_task(run_journal_summary_and_update(entry_id, user_id, chat_id, bot))
+        spawn_background_task(
+            run_journal_summary_and_update(entry_id, user_id, chat_id, bot),
+            name=f"journal_summary:{entry_id}",
+            bot=bot,
+        )
 
 
 @router.callback_query(F.data.startswith("j_opt:"))
@@ -1676,49 +1710,64 @@ async def run_journal_summary_and_update(
     - succeeded: render and send saved summary
     - already_running: idempotent duplicate, send nothing, winner produces final summary
     - insufficient_tokens: show standard token top-up alert
-    - failed: show approved retry-summary action with fresh token
+    - failed / unexpected error: log cleanly and show approved retry-summary action with fresh token
     """
     from ai_integration import generate_journal_daily_summary, JournalAiResult
 
-    ai_res = await generate_journal_daily_summary(
-        entry_id=entry_id,
-        user_id=user_id,
-        chat_id=chat_id,
-        bot=bot,
-    )
-
-    if crisis_was_detected_in_turn(user_id):
-        await send_crisis_contacts_if_active(bot, user_id, chat_id)
-        return
-
-    if ai_res == JournalAiResult.ALREADY_RUNNING:
-        # Idempotent duplicate: existing running operation remains owner, send nothing
-        return
-
-    if ai_res == JournalAiResult.INSUFFICIENT_TOKENS:
-        from keyboards import token_alert_keyboard
-        await bot.send_message(
+    try:
+        ai_res = await generate_journal_daily_summary(
+            entry_id=entry_id,
+            user_id=user_id,
             chat_id=chat_id,
-            text="❌ На твоем балансе недостаточно токенов для формирования итога дня. Пополни баланс, чтобы получить персональный анализ.",
-            reply_markup=token_alert_keyboard(),
+            bot=bot,
         )
-        return
 
-    async with async_session_maker() as final_session:
-        completed_entry = await final_session.get(JournalEntry, entry_id)
-        if ai_res == JournalAiResult.SUCCEEDED and completed_entry and completed_entry.summary_text:
-            summary_block = (
-                f"📔 <b>Итог дня ({completed_entry.reflection_date})</b>\n\n"
-                f"{html.escape(completed_entry.summary_text)}\n\n"
+        if crisis_was_detected_in_turn(user_id):
+            await send_crisis_contacts_if_active(bot, user_id, chat_id)
+            return
+
+        if ai_res == JournalAiResult.ALREADY_RUNNING:
+            # Idempotent duplicate: existing running operation remains owner, send nothing
+            return
+
+        if ai_res == JournalAiResult.INSUFFICIENT_TOKENS:
+            from keyboards import token_alert_keyboard
+            await bot.send_message(
+                chat_id=chat_id,
+                text="❌ На твоем балансе недостаточно токенов для формирования итога дня. Пополни баланс, чтобы получить персональный анализ.",
+                reply_markup=token_alert_keyboard(),
             )
-            if completed_entry.encouraging_message:
-                summary_block += f"💌 <b>Поддержка:</b>\n{html.escape(completed_entry.encouraging_message)}\n\n"
-            if completed_entry.tomorrow_focus:
-                summary_block += f"🎯 <b>Фокус на завтра:</b>\n{html.escape(completed_entry.tomorrow_focus)}\n\n"
+            return
 
-            kb = journal_completed_today_keyboard(entry_id)
-            await bot.send_message(chat_id=chat_id, text=summary_block, reply_markup=kb, parse_mode="HTML")
-        else:
+        async with async_session_maker() as final_session:
+            completed_entry = await final_session.get(JournalEntry, entry_id)
+            if ai_res == JournalAiResult.SUCCEEDED and completed_entry and completed_entry.summary_text:
+                summary_block = (
+                    f"📔 <b>Итог дня ({completed_entry.reflection_date})</b>\n\n"
+                    f"{html.escape(completed_entry.summary_text)}\n\n"
+                )
+                if completed_entry.encouraging_message:
+                    summary_block += f"💌 <b>Поддержка:</b>\n{html.escape(completed_entry.encouraging_message)}\n\n"
+                if completed_entry.tomorrow_focus:
+                    summary_block += f"🎯 <b>Фокус на завтра:</b>\n{html.escape(completed_entry.tomorrow_focus)}\n\n"
+
+                kb = journal_completed_today_keyboard(entry_id)
+                await bot.send_message(chat_id=chat_id, text=summary_block, reply_markup=kb, parse_mode="HTML")
+            else:
+                token8 = uuid.uuid4().hex[:8]
+                retry_kb = journal_entry_detail_keyboard(entry_id, has_summary=False, token8=token8)
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="⚠️ Не удалось сформировать итог дня прямо сейчас. Вы можете повторить формирование позже из деталей записи.",
+                    reply_markup=retry_kb,
+                )
+    except Exception:
+        logger.exception(
+            "Background run_journal_summary_and_update failed for entry_id=%s user_id=%s",
+            entry_id,
+            user_id,
+        )
+        try:
             token8 = uuid.uuid4().hex[:8]
             retry_kb = journal_entry_detail_keyboard(entry_id, has_summary=False, token8=token8)
             await bot.send_message(
@@ -1726,6 +1775,8 @@ async def run_journal_summary_and_update(
                 text="⚠️ Не удалось сформировать итог дня прямо сейчас. Вы можете повторить формирование позже из деталей записи.",
                 reply_markup=retry_kb,
             )
+        except Exception:
+            pass
 
 
 # History Handlers
@@ -1933,6 +1984,21 @@ async def cb_journal_run_dynamics(callback: CallbackQuery, bot: Bot) -> None:
     days = 7 if prefix == "j_d7" else 21
     days_label = format_days_ru(days)
     user_id = callback.from_user.id
+
+    # Cross-process / double-click dedup: reject if a live dynamics op of the same period is already running
+    async with async_session_maker() as check_session:
+        live_dyn = await check_session.scalar(
+            select(JournalAiOperation).where(
+                JournalAiOperation.user_id == user_id,
+                JournalAiOperation.operation_type == f"dynamics_{days}",
+                JournalAiOperation.status == "running",
+                JournalAiOperation.lease_until != None,
+                JournalAiOperation.lease_until > msk_now(),
+            )
+        )
+        if live_dyn is not None:
+            await callback.answer("⏳ Анализ динамики уже формируется, подожди немного.", show_alert=True)
+            return
 
     await callback.answer("⏳ Анализирую динамику...")
     await callback.message.edit_text(f"⏳ Анализирую записи за {days_label}, пожалуйста, подожди...")

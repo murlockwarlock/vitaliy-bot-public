@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import httpx
 from contextlib import asynccontextmanager
@@ -22,8 +23,9 @@ from database import (
     User,
     async_session_maker,
 )
-from logging_config import get_logger, get_trace_id
+from logging_config import get_logger, get_trace_id, _log_user_id
 from config import should_capture_ai_log_content
+from openrouter_models import OPENROUTER_DEFAULT_MODEL, OPENROUTER_MODEL_SPECS
 from vector_store import get_collection
 from kie_client import (
     KIEError,
@@ -43,6 +45,7 @@ from error_reporting import (
     notify_admins_about_error,
     get_active_bot,
     sanitize_secret_values,
+    send_ai_service_recovered_alert,
     send_terminal_ai_failure_alert,
     send_ai_fallback_used_alert,
     classify_external_error,
@@ -120,8 +123,197 @@ DEFAULT_PROVIDER_MODELS = {
     "OpenAI": "gpt-4o-mini",
     "DeepSeek": "deepseek-chat",
     "KIE": "gemini-2.5-flash",
-    "OpenRouter": "openai/gpt-5.6-terra",
+    "OpenRouter": OPENROUTER_DEFAULT_MODEL,
 }
+
+def build_openai_sdk_timeout(read: float = 45.0, connect: float = 10.0) -> Any:
+    """Return a Timeout object compatible with whichever HTTP library `openai` SDK binds (`httpx2` or `httpx`)."""
+    candidates = []
+    # 1. Exact runtime Timeout class used by openai._constants.DEFAULT_TIMEOUT / _base_client.DEFAULT_TIMEOUT
+    for _mod_name in ("openai._constants", "openai._base_client"):
+        try:
+            _mod = __import__(_mod_name, fromlist=["DEFAULT_TIMEOUT"])
+            _dt = getattr(_mod, "DEFAULT_TIMEOUT", None)
+            if _dt is not None and not isinstance(_dt, (int, float, tuple)):
+                candidates.append(type(_dt))
+            for _http_attr in ("httpx2", "httpx"):
+                _sdk_http = getattr(_mod, _http_attr, None)
+                if _sdk_http is not None and hasattr(_sdk_http, "Timeout"):
+                    candidates.append(_sdk_http.Timeout)
+        except Exception:
+            pass
+    try:
+        import openai as _openai_mod
+        _oai_timeout = getattr(_openai_mod, "Timeout", None)
+        if isinstance(_oai_timeout, type):
+            candidates.append(_oai_timeout)
+    except Exception:
+        pass
+    try:
+        import httpx2 as _httpx2
+        if hasattr(_httpx2, "Timeout"):
+            candidates.append(_httpx2.Timeout)
+    except Exception:
+        pass
+
+    seen: set[int] = set()
+    for _timeout_cls in candidates:
+        if id(_timeout_cls) in seen:
+            continue
+        seen.add(id(_timeout_cls))
+        for _factory in (
+            lambda cls: cls(read, connect=connect),
+            lambda cls: cls(timeout=read, connect=connect),
+            lambda cls: cls(connect=connect, read=read, write=read, pool=connect),
+        ):
+            try:
+                obj = _factory(_timeout_cls)
+                if getattr(obj, "connect", None) == connect:
+                    return obj
+            except Exception:
+                continue
+    return float(read)
+
+
+DEFAULT_AI_HTTP_TIMEOUT = httpx.Timeout(45.0, connect=10.0)
+DEFAULT_AI_OPENAI_TIMEOUT = build_openai_sdk_timeout(45.0, connect=10.0)
+DEFAULT_AI_MAX_RETRIES = 1
+DEFAULT_AI_MAX_TOKENS = 4096
+_REASONING_NO_TEMP_TOKENS = ("o1", "o3", "o4-mini", "deepseek-reasoner")
+
+
+class EmptyAIResponseError(RuntimeError):
+    """Raised when an AI provider returns 200 OK with empty choices or empty visible content."""
+    pass
+
+
+class InvalidAIResponseError(RuntimeError):
+    """Raised when an AI provider returns an error envelope inside HTTP 200 OK or finish_reason=error."""
+    pass
+
+
+async def _close_ai_client(client: Any) -> None:
+    """Safely close AsyncOpenAI / httpx clients to prevent socket & FD leaks."""
+    if client is None or isinstance(client, str):
+        return
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        try:
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
+
+
+def _snapshot_ai_config(ai_config: AIConfig) -> AIConfig:
+    raw_temp = getattr(ai_config, "temperature", None)
+    temp_val = 0.7 if raw_temp is None else float(raw_temp)
+    raw_max = getattr(ai_config, "max_tokens", None)
+    max_tok_val = DEFAULT_AI_MAX_TOKENS if raw_max is None else int(raw_max)
+    return AIConfig(
+        provider=getattr(ai_config, "provider", "OpenAI"),
+        openai_api_key=getattr(ai_config, "openai_api_key", None),
+        openai_model=getattr(ai_config, "openai_model", None),
+        deepseek_api_key=getattr(ai_config, "deepseek_api_key", None),
+        deepseek_model=getattr(ai_config, "deepseek_model", None),
+        kie_api_key=getattr(ai_config, "kie_api_key", None),
+        kie_base_url=getattr(ai_config, "kie_base_url", None),
+        kie_upload_base_url=getattr(ai_config, "kie_upload_base_url", None),
+        kie_model=getattr(ai_config, "kie_model", None),
+        kie_transcription_model=getattr(ai_config, "kie_transcription_model", None),
+        openrouter_api_key=getattr(ai_config, "openrouter_api_key", None),
+        openrouter_model=getattr(ai_config, "openrouter_model", None),
+        transcription_provider=getattr(ai_config, "transcription_provider", "OpenAI") or "OpenAI",
+        vision_provider=getattr(ai_config, "vision_provider", "KIE") or "KIE",
+        vision_model=getattr(ai_config, "vision_model", "gemini-3-flash") or "gemini-3-flash",
+        image_generation_provider=getattr(ai_config, "image_generation_provider", "KIE") or "KIE",
+        image_generation_model=getattr(ai_config, "image_generation_model", None),
+        image_edit_provider=getattr(ai_config, "image_edit_provider", "KIE") or "KIE",
+        image_edit_model=getattr(ai_config, "image_edit_model", None),
+        max_voice_duration_sec=int(getattr(ai_config, "max_voice_duration_sec", 180) or 180),
+        temperature=temp_val,
+        max_tokens=max_tok_val,
+        allow_fallback=bool(getattr(ai_config, "allow_fallback", False)),
+        fallback_provider=getattr(ai_config, "fallback_provider", None),
+        fallback_model=getattr(ai_config, "fallback_model", None),
+        context_limit_first=getattr(ai_config, "context_limit_first", 2),
+        context_limit_recent=getattr(ai_config, "context_limit_recent", 10),
+    )
+
+
+def _resolve_effective_temperature(ai_config: Any, model_name: Optional[str]) -> Optional[float]:
+    model_l = (model_name or "").strip().lower()
+    tail = model_l.split("/")[-1]
+    if any(tail == tok or tail.startswith(f"{tok}-") for tok in _REASONING_NO_TEMP_TOKENS):
+        return None
+    raw_temp = getattr(ai_config, "temperature", None)
+    if raw_temp is None:
+        return 0.7
+    try:
+        val = float(raw_temp)
+    except (TypeError, ValueError):
+        return 0.7
+    return max(0.0, min(2.0, val))
+
+
+def _resolve_effective_max_tokens(ai_config: Any, model_name: Optional[str]) -> int:
+    raw_max = getattr(ai_config, "max_tokens", None)
+    try:
+        eff = int(raw_max) if raw_max is not None else DEFAULT_AI_MAX_TOKENS
+    except (TypeError, ValueError):
+        eff = DEFAULT_AI_MAX_TOKENS
+    eff = max(256, min(16384, eff))
+    spec = OPENROUTER_MODEL_SPECS.get((model_name or "").strip())
+    if spec and spec.output_limit:
+        eff = min(eff, int(spec.output_limit))
+    return eff
+
+
+async def _record_and_alert_config_error(
+    *,
+    bot: Optional[Any],
+    user_id: Optional[int],
+    chat_id: Optional[int],
+    request_type: str,
+    provider: Optional[str],
+    model: Optional[str],
+    error_text: str,
+    topic_slug: Optional[str] = None,
+    dialogue_id: Optional[int] = None,
+) -> None:
+    """Record AILog and dispatch real admin alert on AI configuration errors (no false 'admin knows')."""
+    safe_msg = sanitize_secret_values(str(error_text))[:300]
+    log_id = await record_ai_attempt_log(
+        user_id=user_id,
+        dialogue_id=dialogue_id,
+        topic_slug=topic_slug,
+        request_type=request_type,
+        provider=provider or "unknown",
+        model=model or "unknown",
+        status="error",
+        latency_ms=0,
+        error_type="AIConfigurationError",
+        error_message=safe_msg,
+        error_classification="configuration",
+        diagnostics={"provider": provider or "unknown", "error_classification": "configuration", "redacted": True},
+        enforce_allowlist=True,
+    )
+    try:
+        await send_terminal_ai_failure_alert(
+            bot=bot,
+            user_id=user_id,
+            chat_id=chat_id,
+            request_type=request_type,
+            primary_provider=provider or "unknown",
+            primary_model=model or "—",
+            classification="configuration",
+            error_type="AIConfigurationError",
+            error_message=safe_msg,
+            ai_log_ids=[log_id] if log_id is not None else [],
+        )
+    except Exception as alert_exc:
+        logger.warning("Failed to dispatch AI config error alert: %s", type(alert_exc).__name__)
 
 
 def normalize_provider(name: Optional[str]) -> str:
@@ -178,10 +370,11 @@ async def search_relevant_chunks(query, doc_ids, client):
 
 def resolve_openrouter_proxy() -> Optional[str]:
     """Resolve proxy URL for OpenRouter with deterministic precedence:
-    OPENROUTER_PROXY > HTTPS_PROXY > HTTP_PROXY > direct (None).
+    OPENROUTER_PROXY > HTTPS_PROXY > HTTP_PROXY > direct (None), supporting quotes & lowercase env.
     """
-    for env_var in ("OPENROUTER_PROXY", "HTTPS_PROXY", "HTTP_PROXY"):
-        val = os.getenv(env_var, "").strip()
+    for env_var in ("OPENROUTER_PROXY", "openrouter_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        raw = os.getenv(env_var, "")
+        val = raw.strip().strip('"').strip("'").strip()
         if val:
             return val
     return None
@@ -194,34 +387,46 @@ def build_openrouter_client(
     proxy_url: Optional[str] = None,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     max_retries: Optional[int] = None,
+    timeout: Optional[httpx.Timeout] = None,
 ) -> AsyncOpenAI:
-    """Construct AsyncOpenAI client for OpenRouter with explicit deterministic egress route.
+    """Construct AsyncOpenAI client for OpenRouter with explicit deterministic egress route and timeout.
 
     Guarantees:
-    - Never relies on implicit SDK or environment defaults.
+    - Never relies on implicit SDK or environment defaults (explicit 45s timeout, bounded retries).
     - Explicitly sets trust_env=False on the underlying httpx client.
     - Supports provider-specific OPENROUTER_PROXY with fallback to HTTPS_PROXY / HTTP_PROXY.
     - If proxy is configured, uses httpx.AsyncHTTPTransport(proxy=proxy_url).
     - If proxy connection fails, fails closed without silent fallback to direct production IP.
     """
+    eff_timeout = timeout if timeout is not None else DEFAULT_AI_HTTP_TIMEOUT
+    eff_sdk_timeout = (
+        DEFAULT_AI_OPENAI_TIMEOUT
+        if timeout is None
+        else build_openai_sdk_timeout(
+            float(getattr(timeout, "read", 45.0) or 45.0),
+            connect=float(getattr(timeout, "connect", 10.0) or 10.0),
+        )
+    )
     eff_proxy = proxy_url if proxy_url is not None else resolve_openrouter_proxy()
     if transport is not None:
-        http_client = httpx.AsyncClient(transport=transport, trust_env=False)
+        http_client = httpx.AsyncClient(transport=transport, trust_env=False, timeout=eff_timeout)
     elif eff_proxy:
         http_client = httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(proxy=eff_proxy),
             trust_env=False,
+            timeout=eff_timeout,
         )
     else:
-        http_client = httpx.AsyncClient(trust_env=False)
+        http_client = httpx.AsyncClient(trust_env=False, timeout=eff_timeout)
 
+    eff_retries = DEFAULT_AI_MAX_RETRIES if max_retries is None else max_retries
     kwargs: Dict[str, Any] = {
         "api_key": api_key,
         "base_url": base_url,
         "http_client": http_client,
+        "timeout": eff_sdk_timeout,
+        "max_retries": eff_retries,
     }
-    if max_retries is not None:
-        kwargs["max_retries"] = max_retries
     return AsyncOpenAI(**kwargs)
 
 
@@ -232,10 +437,15 @@ async def _prepare_clients(session):
 
     canonical_provider = normalize_provider(ai_config.provider)
     ai_config.provider = canonical_provider
+    eff_retries = 0 if bool(getattr(ai_config, "allow_fallback", False)) else DEFAULT_AI_MAX_RETRIES
 
     embedding_client = None
     if ai_config.openai_api_key:
-        embedding_client = AsyncOpenAI(api_key=ai_config.openai_api_key)
+        embedding_client = AsyncOpenAI(
+            api_key=ai_config.openai_api_key,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=DEFAULT_AI_MAX_RETRIES,
+        )
 
     if canonical_provider == 'KIE':
         if not ai_config.kie_api_key:
@@ -249,7 +459,9 @@ async def _prepare_clients(session):
 
         chat_client = AsyncOpenAI(
             api_key=ai_config.deepseek_api_key,
-            base_url="https://api.deepseek.com"
+            base_url="https://api.deepseek.com",
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=eff_retries,
         )
         model_name = ai_config.deepseek_model or DEFAULT_PROVIDER_MODELS['DeepSeek']
         return ai_config, embedding_client, chat_client, model_name, None
@@ -258,7 +470,11 @@ async def _prepare_clients(session):
         if not ai_config.openai_api_key:
             return ai_config, embedding_client, None, None, "⚠️ API ключ OpenAI не настроен."
 
-        chat_client = embedding_client
+        chat_client = AsyncOpenAI(
+            api_key=ai_config.openai_api_key,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=eff_retries,
+        )
         model_name = ai_config.openai_model or DEFAULT_PROVIDER_MODELS['OpenAI']
         return ai_config, embedding_client, chat_client, model_name, None
 
@@ -272,43 +488,85 @@ async def _prepare_clients(session):
         except OpenRouterModelError as e:
             return ai_config, embedding_client, None, None, f"⚠️ Ошибка конфигурации OpenRouter: {e}"
 
-        chat_client = build_openrouter_client(
-            api_key=ai_config.openrouter_api_key,
-            base_url="https://openrouter.ai/api/v1",
-        )
+        try:
+            chat_client = build_openrouter_client(
+                api_key=ai_config.openrouter_api_key,
+                base_url="https://openrouter.ai/api/v1",
+                max_retries=eff_retries,
+            )
+        except Exception as proxy_exc:
+            logger.error("OpenRouter client initialization failed: error_type=%s", type(proxy_exc).__name__)
+            return ai_config, embedding_client, None, None, f"⚠️ Ошибка инициализации клиента OpenRouter ({type(proxy_exc).__name__})."
         return ai_config, embedding_client, chat_client, model_name, None
 
     return ai_config, embedding_client, None, None, f"⚠️ Неизвестный AI провайдер: {canonical_provider}"
 
 
-def _prepare_fallback_client(ai_config: AIConfig) -> tuple[Optional[str], Optional[str], Any]:
+def _prepare_fallback_client(
+    ai_config: AIConfig,
+    *,
+    primary_provider: Optional[str] = None,
+    primary_model: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str], Any]:
     """
     Prepare fallback provider, model, and client if allow_fallback is enabled.
     Returns (fallback_provider, fallback_model, fallback_client).
+    Never silently defaults empty fallback_provider to OpenAI and skips identical (provider, model).
     """
     allow_fallback = bool(getattr(ai_config, "allow_fallback", False))
     if not allow_fallback:
         return None, None, None
 
     cfg_fb_prov = (getattr(ai_config, "fallback_provider", None) or "").strip()
+    if not cfg_fb_prov:
+        logger.warning("AI Fallback is enabled in admin config, but fallback_provider is empty; skipping fallback")
+        return None, None, None
+
     norm_fb_prov = normalize_provider(cfg_fb_prov)
-    cfg_fb_model = getattr(ai_config, "fallback_model", None)
+    cfg_fb_model = (getattr(ai_config, "fallback_model", None) or "").strip() or None
+    norm_primary_prov = normalize_provider(primary_provider) if primary_provider else None
+
+    def _is_same_target(fb_p: str, fb_m: str) -> bool:
+        return bool(
+            norm_primary_prov
+            and primary_model
+            and fb_p == norm_primary_prov
+            and fb_m.strip() == str(primary_model).strip()
+        )
 
     if norm_fb_prov == "OpenAI" and ai_config.openai_api_key:
         fallback_provider = "OpenAI"
         fallback_model = cfg_fb_model or ai_config.openai_model or DEFAULT_PROVIDER_MODELS["OpenAI"]
-        fallback_client = AsyncOpenAI(api_key=ai_config.openai_api_key)
+        if _is_same_target(fallback_provider, fallback_model):
+            logger.warning("Skipping fallback because target matches primary (%s/%s)", fallback_provider, fallback_model)
+            return None, None, None
+        fallback_client = AsyncOpenAI(
+            api_key=ai_config.openai_api_key,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=0,
+        )
         return fallback_provider, fallback_model, fallback_client
 
     if norm_fb_prov == "DeepSeek" and ai_config.deepseek_api_key:
         fallback_provider = "DeepSeek"
         fallback_model = cfg_fb_model or ai_config.deepseek_model or DEFAULT_PROVIDER_MODELS["DeepSeek"]
-        fallback_client = AsyncOpenAI(api_key=ai_config.deepseek_api_key, base_url="https://api.deepseek.com")
+        if _is_same_target(fallback_provider, fallback_model):
+            logger.warning("Skipping fallback because target matches primary (%s/%s)", fallback_provider, fallback_model)
+            return None, None, None
+        fallback_client = AsyncOpenAI(
+            api_key=ai_config.deepseek_api_key,
+            base_url="https://api.deepseek.com",
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=0,
+        )
         return fallback_provider, fallback_model, fallback_client
 
     if norm_fb_prov == "KIE" and ai_config.kie_api_key:
         fallback_provider = "KIE"
         fallback_model = cfg_fb_model or getattr(ai_config, "kie_model", None) or DEFAULT_PROVIDER_MODELS["KIE"]
+        if _is_same_target(fallback_provider, fallback_model):
+            logger.warning("Skipping fallback because target matches primary (%s/%s)", fallback_provider, fallback_model)
+            return None, None, None
         fallback_client = "KIE"
         return fallback_provider, fallback_model, fallback_client
 
@@ -320,13 +578,17 @@ def _prepare_fallback_client(ai_config: AIConfig) -> tuple[Optional[str], Option
                 getattr(ai_config, "openrouter_model", None),
             )
             fallback_provider = "OpenRouter"
+            if _is_same_target(fallback_provider, fallback_model):
+                logger.warning("Skipping fallback because target matches primary (%s/%s)", fallback_provider, fallback_model)
+                return None, None, None
             fallback_client = build_openrouter_client(
                 api_key=ai_config.openrouter_api_key,
                 base_url="https://openrouter.ai/api/v1",
+                max_retries=0,
             )
             return fallback_provider, fallback_model, fallback_client
-        except OpenRouterModelError as e:
-            logger.warning("OpenRouter fallback configuration error: %s", e)
+        except (OpenRouterModelError, Exception) as e:
+            logger.warning("OpenRouter fallback configuration error: %s", type(e).__name__)
             return None, None, None
 
     logger.warning(
@@ -585,14 +847,28 @@ async def _generate_chat_response(
     ai_config: AIConfig, chat_client, model_name: str, messages: list[dict]
 ) -> StructuredAIResponse:
     canonical_provider = normalize_provider(ai_config.provider)
+    eff_temp = _resolve_effective_temperature(ai_config, model_name)
+    eff_max_tokens = _resolve_effective_max_tokens(ai_config, model_name)
+
     if canonical_provider == 'KIE':
         data = await kie_chat_structured(
             ai_config.kie_api_key,
             _kie_base_url(ai_config),
             model_name,
             messages,
-            temperature=float(getattr(ai_config, 'temperature', 0.7) or 0.7),
+            temperature=0.7 if eff_temp is None else eff_temp,
+            max_tokens=eff_max_tokens,
         )
+        text = str(data.get("text") or "")
+        if not text.strip():
+            raise EmptyAIResponseError("KIE returned empty content")
+        finish_reason = data.get("finish_reason")
+        if str(finish_reason or "").lower() == "length":
+            logger.warning(
+                "AI response truncated by max_tokens: provider=KIE model=%s finish_reason=length trace_id=%s",
+                model_name,
+                get_trace_id(),
+            )
         usage, cost_usd = _extract_usage_and_cost(data.get("raw_payload"))
         diagnostics = _merge_ai_diagnostics(
             data.get("diagnostics"),
@@ -602,17 +878,22 @@ async def _generate_chat_response(
             cost_usd=cost_usd,
         )
         return StructuredAIResponse(
-            text=data["text"],
+            text=text,
             raw_payload=data.get("raw_payload"),
             http_status=data.get("http_status"),
-            finish_reason=data.get("finish_reason"),
+            finish_reason=finish_reason,
             diagnostics=diagnostics,
         )
 
-    response = await chat_client.chat.completions.create(model=model_name, messages=messages)
-    choice = response.choices[0]
-    content = choice.message.content or ""
-    finish_reason = getattr(choice, "finish_reason", None)
+    create_kwargs: Dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "max_tokens": eff_max_tokens,
+    }
+    if eff_temp is not None:
+        create_kwargs["temperature"] = eff_temp
+
+    response = await chat_client.chat.completions.create(**create_kwargs)
 
     try:
         raw_payload = response.model_dump()
@@ -621,6 +902,36 @@ async def _generate_chat_response(
             raw_payload = response.to_dict()
         except Exception:
             raw_payload = str(response)
+
+    if isinstance(raw_payload, dict) and raw_payload.get("error"):
+        err_obj = raw_payload.get("error")
+        err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+        exc = InvalidAIResponseError(f"Provider returned error in HTTP 200 payload (code={err_code})")
+        if isinstance(err_code, int):
+            exc.status_code = err_code
+        raise exc
+
+    choices = getattr(response, "choices", None)
+    if not choices:
+        raise EmptyAIResponseError(f"{canonical_provider} returned empty choices")
+
+    choice = choices[0]
+    msg_obj = getattr(choice, "message", None)
+    content = (getattr(msg_obj, "content", None) or "")
+    finish_reason = getattr(choice, "finish_reason", None)
+    if str(finish_reason or "").lower() == "error":
+        raise InvalidAIResponseError(f"{canonical_provider} returned finish_reason=error")
+    if not str(content).strip():
+        raise EmptyAIResponseError(
+            f"{canonical_provider} returned empty content (finish_reason={finish_reason or 'none'})"
+        )
+    if str(finish_reason or "").lower() == "length":
+        logger.warning(
+            "AI response truncated by max_tokens: provider=%s model=%s finish_reason=length trace_id=%s",
+            canonical_provider,
+            model_name,
+            get_trace_id(),
+        )
 
     usage, cost_usd = _extract_usage_and_cost(raw_payload, response=response)
     diagnostics = _merge_ai_diagnostics(
@@ -755,103 +1066,75 @@ async def get_standalone_ai_response(
     chat_id: Optional[int] = None,
     user_id: int | None = None,
     request_type: str = "standalone",
+    request_group_id: Optional[str] = None,
 ) -> str:
-    """Run an isolated interpretation without leaking the dialogue history into it."""
+    """Run an isolated interpretation without leaking dialogue history, with full fallback & DB release."""
     async with ai_typing_action(bot, chat_id):
-        async with async_session_maker() as session:
-            if user_id is not None:
-                await _apply_crisis_marker_protection(
-                    session,
-                    user_id=user_id,
-                    user_text=user_prompt,
-                    bot=bot,
-                    dialogue_id=1,
-                    scope="main",
-                    topic_slug=None,
-                )
-            ai_config, _, chat_client, model_name, error_text = await _prepare_clients(session)
-            if error_text:
-                raise RuntimeError(error_text)
-            primary_prov = normalize_provider(ai_config.provider)
+        embedding_client = None
+        chat_client = None
+        fallback_client = None
+        try:
+            async with async_session_maker() as session:
+                if user_id is not None:
+                    await _apply_crisis_marker_protection(
+                        session,
+                        user_id=user_id,
+                        user_text=user_prompt,
+                        bot=bot,
+                        dialogue_id=1,
+                        scope="main",
+                        topic_slug=None,
+                    )
+                ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
+                if error_text:
+                    prov_label = normalize_provider(ai_config.provider) if ai_config else "unknown"
+                    await _record_and_alert_config_error(
+                        bot=bot,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        request_type=request_type,
+                        provider=prov_label,
+                        model=model_name,
+                        error_text=error_text,
+                    )
+                    raise RuntimeError(error_text)
+                ai_cfg_snapshot = _snapshot_ai_config(ai_config)
+
+            primary_prov = normalize_provider(ai_cfg_snapshot.provider)
             primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
             effective_system = f"{system_prompt}{GLOBAL_TONE_INSTRUCTION}"
-            request_group_id = uuid.uuid4().hex[:12]
-            start_ts = time.monotonic()
+            eff_group_id = request_group_id or uuid.uuid4().hex[:12]
             req_messages = [{"role": "system", "content": effective_system}, {"role": "user", "content": user_prompt}]
+            capture_raw = should_capture_ai_log_content()
+
+            start_ts = time.monotonic()
+            used_provider = primary_prov
+            used_model = primary_mod
+            used_attempt_no = 1
+            used_role = "primary"
+            log_id_1: Optional[int] = None
+            primary_err: Optional[Exception] = None
+            safe_primary_err: Optional[str] = None
+            primary_attempt_info: Optional[Dict[str, Any]] = None
+
+            # Phase 1: LLM call ONLY (DB session is NOT held open during HTTP I/O!)
             try:
                 ai_res = await _generate_chat_response(
-                    ai_config,
+                    ai_cfg_snapshot,
                     chat_client,
                     model_name,
                     req_messages,
                 )
-                raw_resp = ai_res.text or ""
-                resp = await _process_ai_automation_and_clean_text(
-                    session,
-                    raw_text=raw_resp,
-                    user_id=user_id,
-                    dialogue_id=1,
-                    scope="main",
-                    topic_slug=None,
-                    bot=bot,
-                    user_text=user_prompt,
-                )
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                payload_str = (
-                    json.dumps(ai_res.raw_payload, ensure_ascii=False)
-                    if isinstance(ai_res.raw_payload, (dict, list))
-                    else str(ai_res.raw_payload) if ai_res.raw_payload is not None else None
-                )
-                safe_fields = _build_safe_ai_log_fields(
-                    scenario=request_type,
-                    messages=req_messages,
-                    prompt_text=user_prompt,
-                    raw_response=raw_resp,
-                    clean_text=resp,
-                    provider_response_payload=payload_str,
-                    http_status=ai_res.http_status,
-                    finish_reason=ai_res.finish_reason,
-                    diagnostics=ai_res.diagnostics,
-                )
-                await record_ai_attempt_log(
-                    user_id=user_id,
-                    request_type=request_type,
-                    provider=primary_prov,
-                    model=primary_mod,
-                    status="success",
-                    latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
-                    clean_text=safe_fields["clean_text"],
-                    raw_response=safe_fields["raw_response"],
-                    request_capture=safe_fields["request_capture"],
-                    provider_response_payload=safe_fields["provider_response_payload"],
-                    http_status=ai_res.http_status,
-                    finish_reason=ai_res.finish_reason,
-                    diagnostics=safe_fields["diagnostics"],
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    enforce_allowlist=not should_capture_ai_log_content(),
-                )
-                _log_ai_attempt_telemetry(
-                    scenario=request_type,
-                    user_id=user_id,
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    latency_ms=latency_ms,
-                    status="success",
-                    diagnostics=safe_fields["diagnostics"],
-                )
-                return resp
+                raw_resp = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                if not raw_resp.strip():
+                    raise EmptyAIResponseError(f"{primary_prov} returned empty response")
             except Exception as e:
+                primary_err = e
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 err_cls, _ = classify_external_error(e, provider=primary_prov)
                 err_http = getattr(e, "status_code", getattr(e, "http_status", None))
-                capture_raw = should_capture_ai_log_content()
-                safe_err_msg = build_safe_error_summary(
+                safe_primary_err = build_safe_error_summary(
                     e,
                     error_classification=err_cls,
                     http_status=err_http,
@@ -865,26 +1148,26 @@ async def get_standalone_ai_response(
                     error_classification=err_cls,
                     http_status=err_http,
                 )
-                safe_fields = _build_safe_ai_log_fields(
+                safe_err_fields = _build_safe_ai_log_fields(
                     scenario=request_type,
                     messages=req_messages,
                     prompt_text=user_prompt,
                 )
-                await record_ai_attempt_log(
+                log_id_1 = await record_ai_attempt_log(
                     user_id=user_id,
                     request_type=request_type,
                     provider=primary_prov,
                     model=primary_mod,
                     status="error",
                     latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
+                    prompt_summary=safe_err_fields["prompt_summary"],
                     error_type=type(e).__name__,
-                    error_message=safe_err_msg,
+                    error_message=safe_primary_err,
                     error_classification=err_cls,
                     http_status=err_http,
-                    request_capture=safe_fields["request_capture"],
+                    request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_err_diag,
-                    request_group_id=request_group_id,
+                    request_group_id=eff_group_id,
                     attempt_no=1,
                     attempt_role="primary",
                     enforce_allowlist=not capture_raw,
@@ -892,7 +1175,7 @@ async def get_standalone_ai_response(
                 _log_ai_attempt_telemetry(
                     scenario=request_type,
                     user_id=user_id,
-                    request_group_id=request_group_id,
+                    request_group_id=eff_group_id,
                     attempt_no=1,
                     attempt_role="primary",
                     provider=primary_prov,
@@ -900,9 +1183,239 @@ async def get_standalone_ai_response(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=err_cls,
-                    error_message=safe_err_msg,
+                    error_message=safe_primary_err,
                 )
-                raise
+                primary_attempt_info = {
+                    "provider": primary_prov,
+                    "model": primary_mod,
+                    "status": "error",
+                    "classification": err_cls,
+                }
+
+                # Attempt configured fallback lazily ONLY on primary LLM failure
+                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(
+                    ai_cfg_snapshot,
+                    primary_provider=primary_prov,
+                    primary_model=primary_mod,
+                )
+                if fallback_client and fallback_provider:
+                    fb_start = time.monotonic()
+                    try:
+                        logger.info("Attempting standalone AI fallback to %s (%s)", fallback_provider, fallback_model)
+                        fb_cfg = AIConfig(
+                            provider=fallback_provider,
+                            kie_api_key=ai_cfg_snapshot.kie_api_key,
+                            kie_base_url=ai_cfg_snapshot.kie_base_url,
+                            temperature=ai_cfg_snapshot.temperature,
+                            max_tokens=ai_cfg_snapshot.max_tokens,
+                        )
+                        fb_client_arg = None if fallback_provider == "KIE" else fallback_client
+                        ai_res = await _generate_chat_response(fb_cfg, fb_client_arg, fallback_model, req_messages)
+                        latency_ms = int((time.monotonic() - fb_start) * 1000)
+                        raw_resp = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                        if not raw_resp.strip():
+                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback response")
+                        used_provider = fallback_provider
+                        used_model = fallback_model
+                        used_attempt_no = 2
+                        used_role = "fallback"
+                    except Exception as fb_err:
+                        fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
+                        fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
+                        safe_fb_err = build_safe_error_summary(
+                            fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            provider=fallback_provider,
+                            allow_raw=capture_raw,
+                        )
+                        safe_fb_diag = build_safe_error_diagnostics(
+                            fb_err,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                        )
+                        log_id_2 = await record_ai_attempt_log(
+                            user_id=user_id,
+                            request_type=request_type,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            status="error",
+                            latency_ms=fb_latency,
+                            prompt_summary=safe_err_fields["prompt_summary"],
+                            error_type=type(fb_err).__name__,
+                            error_message=safe_fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            request_capture=safe_err_fields["request_capture"],
+                            diagnostics=safe_fb_diag,
+                            request_group_id=eff_group_id,
+                            attempt_no=2,
+                            attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
+                        )
+                        _log_ai_attempt_telemetry(
+                            scenario=request_type,
+                            user_id=user_id,
+                            request_group_id=eff_group_id,
+                            attempt_no=2,
+                            attempt_role="fallback",
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            latency_ms=fb_latency,
+                            status="error",
+                            error_category=fb_cls,
+                            error_message=safe_fb_err,
+                            fallback_used=True,
+                        )
+                        try:
+                            await send_terminal_ai_failure_alert(
+                                bot=bot,
+                                user_id=user_id,
+                                chat_id=chat_id,
+                                request_type=request_type,
+                                primary_provider=primary_prov,
+                                primary_model=primary_mod,
+                                fallback_provider=fallback_provider,
+                                fallback_model=fallback_model,
+                                exception=fb_err,
+                                classification=fb_cls,
+                                error_message=f"Primary: {safe_primary_err} | Fallback: {safe_fb_err}",
+                                ai_log_ids=[i for i in (log_id_1, log_id_2) if i is not None],
+                                provider_attempts=[
+                                    primary_attempt_info,
+                                    {"provider": fallback_provider, "model": fallback_model, "status": "error", "classification": fb_cls},
+                                ],
+                            )
+                        except Exception as alert_exc:
+                            logger.warning("Failed to dispatch standalone terminal AI alert: %s", type(alert_exc).__name__)
+                        raise
+                else:
+                    try:
+                        await send_terminal_ai_failure_alert(
+                            bot=bot,
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            request_type=request_type,
+                            primary_provider=primary_prov,
+                            primary_model=primary_mod,
+                            exception=e,
+                            classification=err_cls,
+                            error_message=safe_primary_err,
+                            ai_log_ids=[log_id_1] if log_id_1 is not None else [],
+                            provider_attempts=[primary_attempt_info],
+                        )
+                    except Exception as alert_exc:
+                        logger.warning("Failed to dispatch standalone terminal AI alert: %s", type(alert_exc).__name__)
+                    raise
+
+            # Phase 2: Post-LLM processing & logging in short DB session (OUTSIDE fallback try/except!)
+            raw_payload = None if isinstance(ai_res, str) else getattr(ai_res, "raw_payload", None)
+            payload_str = (
+                json.dumps(raw_payload, ensure_ascii=False)
+                if isinstance(raw_payload, (dict, list))
+                else str(raw_payload) if raw_payload is not None else None
+            )
+            res_http = None if isinstance(ai_res, str) else getattr(ai_res, "http_status", None)
+            res_finish = None if isinstance(ai_res, str) else getattr(ai_res, "finish_reason", None)
+            res_diag = None if isinstance(ai_res, str) else getattr(ai_res, "diagnostics", None)
+
+            async with async_session_maker() as post_session:
+                resp = await _process_ai_automation_and_clean_text(
+                    post_session,
+                    raw_text=raw_resp,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="main",
+                    topic_slug=None,
+                    bot=bot,
+                    user_text=user_prompt,
+                )
+                safe_fields = _build_safe_ai_log_fields(
+                    scenario=request_type,
+                    messages=req_messages,
+                    prompt_text=user_prompt,
+                    raw_response=raw_resp,
+                    clean_text=resp,
+                    provider_response_payload=payload_str,
+                    http_status=res_http,
+                    finish_reason=res_finish,
+                    diagnostics=res_diag,
+                )
+                log_id_ok = await record_ai_attempt_log(
+                    session=post_session,
+                    user_id=user_id,
+                    request_type=request_type,
+                    provider=used_provider,
+                    model=used_model,
+                    status="success",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_fields["prompt_summary"],
+                    clean_text=safe_fields["clean_text"],
+                    raw_response=safe_fields["raw_response"],
+                    request_capture=safe_fields["request_capture"],
+                    provider_response_payload=safe_fields["provider_response_payload"],
+                    http_status=res_http,
+                    finish_reason=res_finish,
+                    diagnostics=safe_fields["diagnostics"],
+                    request_group_id=eff_group_id,
+                    attempt_no=used_attempt_no,
+                    attempt_role=used_role,
+                    enforce_allowlist=not capture_raw,
+                )
+                await post_session.commit()
+
+            _log_ai_attempt_telemetry(
+                scenario=request_type,
+                user_id=user_id,
+                request_group_id=eff_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                provider=used_provider,
+                model=used_model,
+                latency_ms=latency_ms,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(used_role == "fallback"),
+            )
+            if used_role == "fallback" and primary_attempt_info is not None:
+                try:
+                    await send_ai_fallback_used_alert(
+                        bot=bot,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        request_type=request_type,
+                        primary_provider=primary_prov,
+                        primary_model=primary_mod,
+                        fallback_provider=used_provider,
+                        fallback_model=used_model,
+                        primary_error=safe_primary_err,
+                        ai_log_ids=[i for i in (log_id_1, log_id_ok) if i is not None],
+                        provider_attempts=[
+                            primary_attempt_info,
+                            {"provider": used_provider, "model": used_model, "status": "success"},
+                        ],
+                    )
+                except Exception as alert_exc:
+                    logger.warning("Failed to dispatch standalone fallback alert: %s", type(alert_exc).__name__)
+            else:
+                try:
+                    await send_ai_service_recovered_alert(
+                        bot=bot,
+                        provider=used_provider,
+                        model=used_model,
+                        request_type=request_type,
+                    )
+                except Exception:
+                    pass
+            return resp
+        finally:
+            await _close_ai_client(chat_client)
+            if embedding_client is not chat_client:
+                await _close_ai_client(embedding_client)
+            await _close_ai_client(fallback_client)
 
 
 def normalize_llm_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -975,68 +1488,112 @@ async def get_ai_response_for_topic(
 ) -> str:
     effective_chat_id = chat_id if chat_id is not None else user_id
     async with ai_typing_action(bot, effective_chat_id):
-        async with async_session_maker() as session:
-            user = await session.scalar(select(User).where(User.id == user_id).options(selectinload(User.current_topic)))
-            if not user:
-                logger.warning("AI request for missing user_id=%s topic=%s", user_id, topic_slug or "current")
-                return "⚠️ Пользователь не найден."
-
-            active_dialogue_id = dialogue_id if dialogue_id is not None else user.current_dialogue_id
-            active_topic_slug = topic_slug if topic_slug is not None else user.current_topic_slug
-            await _apply_crisis_marker_protection(
-                session,
-                user_id=user_id,
-                user_text=alert_user_text or user_prompt,
-                bot=bot,
-                dialogue_id=active_dialogue_id,
-                scope="topic" if active_topic_slug else "main",
-                topic_slug=active_topic_slug,
-                alert_metadata=alert_metadata,
-            )
-
-            ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
-            if error_text:
-                logger.warning("AI config error for user_id=%s topic=%s: %s", user_id, topic_slug or "current", error_text)
-                return AIErrorResponse(
-                    error_text,
-                    user_message=(
-                        "⚠️ ИИ-помощник временно недоступен из-за настроек сервиса. "
-                        "Администратор уже в курсе, попробуй немного позже."
-                    ),
-                    error_code="ai_config_error",
+        embedding_client = None
+        chat_client = None
+        fallback_client = None
+        try:
+            # Phase 1: Short DB session for user/topic/history/config loading (released before any HTTP I/O!)
+            async with async_session_maker() as session:
+                user = await session.scalar(
+                    select(User).where(User.id == user_id).options(selectinload(User.current_topic))
                 )
-
-            effective_name = (user.name or user_name or user.first_name or "пользователь").strip()
-
-            topic = None
-            if topic_slug:
-                topic = await session.scalar(
-                    select(Topic).where(Topic.slug == topic_slug).options(selectinload(Topic.knowledge_base_files))
-                )
-            else:
-                topic = user.current_topic
-                if topic:
-                    topic = await session.scalar(
-                        select(Topic).where(Topic.id == topic.id).options(selectinload(Topic.knowledge_base_files))
+                if not user:
+                    logger.warning("AI request for missing user_id=%s topic=%s", user_id, topic_slug or "current")
+                    return AIErrorResponse(
+                        "⚠️ Пользователь не найден.",
+                        user_message="⚠️ Пользователь не найден.",
+                        error_code="user_not_found",
                     )
 
-            if topic and topic.system_prompt and topic.system_prompt.strip():
-                system_prompt_text = topic.system_prompt
-            elif active_topic_slug == "journal_note":
-                system_prompt_text = JOURNAL_NOTE_DEFAULT_PROMPT
-            else:
-                system_prompt_text = "Ты полезный помощник."
-            if topic_slug == "funnel_demo" and prompt_variables:
-                for variable_name, variable_value in prompt_variables.items():
-                    placeholder = "{" + str(variable_name) + "}"
-                    if placeholder in system_prompt_text:
-                        system_prompt_text = system_prompt_text.replace(
-                            placeholder,
-                            "" if variable_value is None else str(variable_value),
+                active_dialogue_id = dialogue_id if dialogue_id is not None else user.current_dialogue_id
+                active_topic_slug = topic_slug if topic_slug is not None else user.current_topic_slug
+                await _apply_crisis_marker_protection(
+                    session,
+                    user_id=user_id,
+                    user_text=alert_user_text or user_prompt,
+                    bot=bot,
+                    dialogue_id=active_dialogue_id,
+                    scope="topic" if active_topic_slug else "main",
+                    topic_slug=active_topic_slug,
+                    alert_metadata=alert_metadata,
+                )
+
+                ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
+                if error_text:
+                    logger.warning("AI config error for user_id=%s topic=%s: %s", user_id, topic_slug or "current", error_text)
+                    prov_label = normalize_provider(ai_config.provider) if ai_config else "unknown"
+                    await _record_and_alert_config_error(
+                        bot=bot,
+                        user_id=user_id,
+                        chat_id=effective_chat_id,
+                        request_type="chat",
+                        provider=prov_label,
+                        model=model_name,
+                        error_text=error_text,
+                        topic_slug=active_topic_slug,
+                        dialogue_id=active_dialogue_id,
+                    )
+                    return AIErrorResponse(
+                        error_text,
+                        user_message=(
+                            "⚠️ ИИ-помощник временно недоступен из-за настроек сервиса. "
+                            "Администратор уже в курсе, попробуй немного позже."
+                        ),
+                        error_code="ai_config_error",
+                    )
+
+                effective_name = (user.name or user_name or user.first_name or "пользователь").strip()
+                real_username = getattr(user, "username", None)
+
+                topic = None
+                if topic_slug:
+                    topic = await session.scalar(
+                        select(Topic).where(Topic.slug == topic_slug).options(selectinload(Topic.knowledge_base_files))
+                    )
+                else:
+                    topic = user.current_topic
+                    if topic:
+                        topic = await session.scalar(
+                            select(Topic).where(Topic.id == topic.id).options(selectinload(Topic.knowledge_base_files))
                         )
 
-            docs_ids = [f.id for f in topic.knowledge_base_files] if topic else []
+                if topic and topic.system_prompt and topic.system_prompt.strip():
+                    system_prompt_text = topic.system_prompt
+                elif active_topic_slug == "journal_note":
+                    system_prompt_text = JOURNAL_NOTE_DEFAULT_PROMPT
+                else:
+                    system_prompt_text = "Ты полезный помощник."
+                if topic_slug == "funnel_demo" and prompt_variables:
+                    for variable_name, variable_value in prompt_variables.items():
+                        placeholder = "{" + str(variable_name) + "}"
+                        if placeholder in system_prompt_text:
+                            system_prompt_text = system_prompt_text.replace(
+                                placeholder,
+                                "" if variable_value is None else str(variable_value),
+                            )
 
+                docs_ids = [f.id for f in topic.knowledge_base_files] if topic else []
+
+                from ai_dialogue_service import build_ai_user_profile_context, get_turn_aware_history
+
+                history_msgs = await get_turn_aware_history(
+                    session=session,
+                    user_id=user_id,
+                    topic_slug=active_topic_slug,
+                    dialogue_id=active_dialogue_id,
+                    limit_first=ai_config.context_limit_first,
+                    limit_recent=ai_config.context_limit_recent,
+                    exclude_message_id=current_message_id,
+                )
+                history_pairs = [
+                    (m.role, m.content)
+                    for m in history_msgs
+                    if m.content and not (current_message_id is not None and m.id is not None and m.id >= current_message_id)
+                ]
+                profile_context = build_ai_user_profile_context(user)
+                ai_cfg_snapshot = _snapshot_ai_config(ai_config)
+
+            # Phase 2: External I/O (RAG embeddings + LLM call) with NO DB session held open!
             rag_context = ""
             if docs_ids and embedding_client:
                 chunks = await search_relevant_chunks(user_prompt, docs_ids, embedding_client)
@@ -1049,21 +1606,6 @@ async def get_ai_response_for_topic(
                         f"Если в базе нет ответа, отвечай, опираясь на свои знания, но придерживайся роли."
                     )
 
-            from ai_dialogue_service import build_ai_user_profile_context, get_turn_aware_history
-
-            history_msgs = await get_turn_aware_history(
-                session=session,
-                user_id=user_id,
-                topic_slug=active_topic_slug or "",
-                dialogue_id=active_dialogue_id,
-                limit_first=ai_config.context_limit_first,
-                limit_recent=ai_config.context_limit_recent,
-                exclude_message_id=current_message_id,
-            )
-
-            messages = []
-
-            profile_context = build_ai_user_profile_context(user)
             full_system = system_prompt_text
             if profile_context:
                 full_system += f"\n\nПрофиль пользователя:\n{profile_context}"
@@ -1073,22 +1615,27 @@ async def get_ai_response_for_topic(
                 full_system += f"\n\n{extra_system}"
             full_system += GLOBAL_TONE_INSTRUCTION
 
-            messages.append({"role": "system", "content": full_system})
-
-            for m in history_msgs:
-                if current_message_id is not None and m.id is not None and m.id >= current_message_id:
-                    continue
-                if m.content:
-                    messages.append({"role": m.role, "content": m.content})
-
+            messages: list[dict[str, Any]] = [{"role": "system", "content": full_system}]
+            for h_role, h_content in history_pairs:
+                messages.append({"role": h_role, "content": h_content})
             messages.append({"role": "user", "content": user_prompt})
             messages = normalize_llm_messages(messages)
 
             request_group_id = uuid.uuid4().hex[:12]
             start_ts = time.monotonic()
-            primary_prov = normalize_provider(ai_config.provider)
+            primary_prov = normalize_provider(ai_cfg_snapshot.provider)
             primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
-            real_username = getattr(user, "username", None)
+            capture_raw = should_capture_ai_log_content()
+
+            used_provider = primary_prov
+            used_model = primary_mod
+            used_attempt_no = 1
+            used_role = "primary"
+            log_id_1: Optional[int] = None
+            safe_primary_err: Optional[str] = None
+            primary_attempt_info: Optional[Dict[str, Any]] = None
+
+            # Narrow try/except wrapping ONLY the LLM network invocation and non-empty check
             try:
                 logger.info(
                     "AI request: user_id=%s topic=%s provider=%s model=%s dialogue_id=%s history=%s rag_docs=%s group=%s",
@@ -1097,12 +1644,15 @@ async def get_ai_response_for_topic(
                     primary_prov,
                     primary_mod,
                     active_dialogue_id,
-                    len(history_msgs),
+                    len(history_pairs),
                     len(docs_ids),
                     request_group_id,
                 )
-                ai_res = await _generate_chat_response(ai_config, chat_client, model_name, messages)
+                ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                if not raw_text.strip():
+                    raise EmptyAIResponseError(f"{primary_prov} returned empty response")
                 logger.info(
                     "AI response success: user_id=%s topic=%s provider=%s model=%s latency=%sms",
                     user_id,
@@ -1111,88 +1661,10 @@ async def get_ai_response_for_topic(
                     primary_mod,
                     latency_ms,
                 )
-                if isinstance(ai_res, str):
-                    raw_text = ai_res
-                    payload_str = None
-                    res_http_status = None
-                    res_finish_reason = None
-                    res_diagnostics = None
-                else:
-                    raw_text = getattr(ai_res, "text", "") or ""
-                    raw_payload = getattr(ai_res, "raw_payload", None)
-                    payload_str = (
-                        json.dumps(raw_payload, ensure_ascii=False)
-                        if isinstance(raw_payload, (dict, list))
-                        else str(raw_payload) if raw_payload is not None else None
-                    )
-                    res_http_status = getattr(ai_res, "http_status", None)
-                    res_finish_reason = getattr(ai_res, "finish_reason", None)
-                    res_diagnostics = getattr(ai_res, "diagnostics", None)
-
-                clean_text = await _process_ai_automation_and_clean_text(
-                    session,
-                    raw_text=raw_text,
-                    user_id=user_id,
-                    dialogue_id=active_dialogue_id,
-                    scope="topic" if active_topic_slug else "main",
-                    topic_slug=active_topic_slug,
-                    bot=bot,
-                    user_text=alert_user_text or user_prompt,
-                    alert_metadata=alert_metadata,
-                )
-                safe_fields = _build_safe_ai_log_fields(
-                    scenario="chat",
-                    messages=messages,
-                    prompt_text=user_prompt,
-                    raw_response=raw_text,
-                    clean_text=clean_text,
-                    provider_response_payload=payload_str,
-                    http_status=res_http_status,
-                    finish_reason=res_finish_reason,
-                    diagnostics=res_diagnostics,
-                )
-                await record_ai_attempt_log(
-                    session=session,
-                    user_id=user_id,
-                    dialogue_id=active_dialogue_id,
-                    topic_slug=active_topic_slug,
-                    request_type="chat",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    status="success",
-                    latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
-                    clean_text=safe_fields["clean_text"],
-                    raw_response=safe_fields["raw_response"],
-                    request_capture=safe_fields["request_capture"],
-                    provider_response_payload=safe_fields["provider_response_payload"],
-                    http_status=res_http_status,
-                    finish_reason=res_finish_reason,
-                    diagnostics=safe_fields["diagnostics"],
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    enforce_allowlist=not should_capture_ai_log_content(),
-                )
-                await session.commit()
-                _log_ai_attempt_telemetry(
-                    scenario=f"chat:{active_topic_slug or 'main'}",
-                    user_id=user_id,
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    latency_ms=latency_ms,
-                    status="success",
-                    diagnostics=safe_fields["diagnostics"],
-                )
-                return clean_text
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
-                capture_raw = should_capture_ai_log_content()
                 safe_primary_err = build_safe_error_summary(
                     e,
                     error_classification=primary_cls,
@@ -1226,7 +1698,6 @@ async def get_ai_response_for_topic(
                     prompt_text=user_prompt,
                 )
                 log_id_1 = await record_ai_attempt_log(
-                    session=session,
                     user_id=user_id,
                     dialogue_id=active_dialogue_id,
                     topic_slug=active_topic_slug,
@@ -1247,8 +1718,6 @@ async def get_ai_response_for_topic(
                     attempt_role="primary",
                     enforce_allowlist=not capture_raw,
                 )
-                await session.commit()
-
                 primary_attempt_info = {
                     "provider": primary_prov,
                     "model": primary_mod,
@@ -1257,127 +1726,33 @@ async def get_ai_response_for_topic(
                 }
 
                 # Strictly honor admin configuration for fallback
-                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(ai_config)
+                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(
+                    ai_cfg_snapshot,
+                    primary_provider=primary_prov,
+                    primary_model=primary_mod,
+                )
 
                 if fallback_client and fallback_provider:
                     fb_start = time.monotonic()
                     try:
                         logger.info("Attempting configured AI fallback to %s (%s)", fallback_provider, fallback_model)
-                        if fallback_provider == "KIE":
-                            dummy_cfg = AIConfig(
-                                provider="KIE",
-                                kie_api_key=ai_config.kie_api_key,
-                                kie_base_url=ai_config.kie_base_url,
-                                temperature=getattr(ai_config, "temperature", 0.7) or 0.7,
-                            )
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, None, fallback_model, messages)
-                        else:
-                            dummy_cfg = AIConfig(provider=fallback_provider)
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, fallback_client, fallback_model, messages)
-                        fb_latency = int((time.monotonic() - fb_start) * 1000)
-
-                        if isinstance(fb_ai_res, str):
-                            fb_raw_text = fb_ai_res
-                            fb_payload_str = None
-                            fb_http_status = None
-                            fb_finish_reason = None
-                            fb_diagnostics = None
-                        else:
-                            fb_raw_text = getattr(fb_ai_res, "text", "") or ""
-                            fb_raw_payload = getattr(fb_ai_res, "raw_payload", None)
-                            fb_payload_str = (
-                                json.dumps(fb_raw_payload, ensure_ascii=False)
-                                if isinstance(fb_raw_payload, (dict, list))
-                                else str(fb_raw_payload) if fb_raw_payload is not None else None
-                            )
-                            fb_http_status = getattr(fb_ai_res, "http_status", None)
-                            fb_finish_reason = getattr(fb_ai_res, "finish_reason", None)
-                            fb_diagnostics = getattr(fb_ai_res, "diagnostics", None)
-
-                        fb_clean_text = await _process_ai_automation_and_clean_text(
-                            session,
-                            raw_text=fb_raw_text,
-                            user_id=user_id,
-                            dialogue_id=active_dialogue_id,
-                            scope="topic" if active_topic_slug else "main",
-                            topic_slug=active_topic_slug,
-                            bot=bot,
-                            user_text=alert_user_text or user_prompt,
-                            alert_metadata=alert_metadata,
-                        )
-                        fb_safe_fields = _build_safe_ai_log_fields(
-                            scenario="chat",
-                            messages=messages,
-                            prompt_text=user_prompt,
-                            raw_response=fb_raw_text,
-                            clean_text=fb_clean_text,
-                            provider_response_payload=fb_payload_str,
-                            http_status=fb_http_status,
-                            finish_reason=fb_finish_reason,
-                            diagnostics=fb_diagnostics,
-                        )
-                        log_id_2 = await record_ai_attempt_log(
-                            session=session,
-                            user_id=user_id,
-                            dialogue_id=active_dialogue_id,
-                            topic_slug=active_topic_slug,
-                            request_type="chat",
+                        dummy_cfg = AIConfig(
                             provider=fallback_provider,
-                            model=fallback_model,
-                            status="success",
-                            latency_ms=fb_latency,
-                            prompt_summary=fb_safe_fields["prompt_summary"],
-                            clean_text=fb_safe_fields["clean_text"],
-                            raw_response=fb_safe_fields["raw_response"],
-                            request_capture=fb_safe_fields["request_capture"],
-                            provider_response_payload=fb_safe_fields["provider_response_payload"],
-                            http_status=fb_http_status,
-                            finish_reason=fb_finish_reason,
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            enforce_allowlist=not capture_raw,
+                            kie_api_key=ai_cfg_snapshot.kie_api_key,
+                            kie_base_url=ai_cfg_snapshot.kie_base_url,
+                            temperature=ai_cfg_snapshot.temperature,
+                            max_tokens=ai_cfg_snapshot.max_tokens,
                         )
-                        await session.commit()
-                        _log_ai_attempt_telemetry(
-                            scenario=f"chat:{active_topic_slug or 'main'}",
-                            user_id=user_id,
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            provider=fallback_provider,
-                            model=fallback_model,
-                            latency_ms=fb_latency,
-                            status="success",
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            fallback_used=True,
-                        )
-
-                        ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
-                        provider_attempts = [
-                            primary_attempt_info,
-                            {"provider": fallback_provider, "model": fallback_model, "status": "success"},
-                        ]
-                        try:
-                            await send_ai_fallback_used_alert(
-                                bot=bot,
-                                user_id=user_id,
-                                chat_id=effective_chat_id,
-                                username=real_username,
-                                full_name=effective_name,
-                                primary_provider=primary_prov,
-                                primary_model=primary_mod,
-                                fallback_provider=fallback_provider,
-                                fallback_model=fallback_model,
-                                primary_error=safe_primary_err,
-                                ai_log_ids=ai_log_ids,
-                                provider_attempts=provider_attempts,
-                            )
-                        except Exception as alert_exc:
-                            logger.warning("Failed to dispatch AI fallback alert: %s", alert_exc)
-
-                        return fb_clean_text
+                        fb_client_arg = None if fallback_provider == "KIE" else fallback_client
+                        ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
+                        latency_ms = int((time.monotonic() - fb_start) * 1000)
+                        raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                        if not raw_text.strip():
+                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback response")
+                        used_provider = fallback_provider
+                        used_model = fallback_model
+                        used_attempt_no = 2
+                        used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
@@ -1410,13 +1785,7 @@ async def get_ai_response_for_topic(
                             error_message=safe_fb_err,
                             fallback_used=True,
                         )
-                        fb_err_fields = _build_safe_ai_log_fields(
-                            scenario="chat",
-                            messages=messages,
-                            prompt_text=user_prompt,
-                        )
                         log_id_2 = await record_ai_attempt_log(
-                            session=session,
                             user_id=user_id,
                             dialogue_id=active_dialogue_id,
                             topic_slug=active_topic_slug,
@@ -1425,20 +1794,18 @@ async def get_ai_response_for_topic(
                             model=fallback_model,
                             status="error",
                             latency_ms=fb_latency,
-                            prompt_summary=fb_err_fields["prompt_summary"],
+                            prompt_summary=safe_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
-                            request_capture=fb_err_fields["request_capture"],
+                            request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
                             enforce_allowlist=not capture_raw,
                         )
-                        await session.commit()
-
                         ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
                         provider_attempts = [
                             primary_attempt_info,
@@ -1462,7 +1829,7 @@ async def get_ai_response_for_topic(
                                 provider_attempts=provider_attempts,
                             )
                         except Exception as alert_exc:
-                            logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
+                            logger.warning("Failed to dispatch terminal AI alert: %s", type(alert_exc).__name__)
 
                         return AIErrorResponse(
                             f"Произошла ошибка при генерации ответа ({primary_prov} -> {fallback_provider}).\nКод: {safe_fb_err}",
@@ -1472,12 +1839,123 @@ async def get_ai_response_for_topic(
                             ),
                             error_code=str(fb_cls or "ai_terminal_error"),
                         )
+                else:
+                    ai_log_ids = [log_id_1] if log_id_1 is not None else []
+                    provider_attempts = [primary_attempt_info]
+                    try:
+                        await send_terminal_ai_failure_alert(
+                            bot=bot,
+                            user_id=user_id,
+                            chat_id=effective_chat_id,
+                            username=real_username,
+                            full_name=effective_name,
+                            primary_provider=primary_prov,
+                            primary_model=primary_mod,
+                            exception=e,
+                            classification=primary_cls,
+                            error_message=safe_primary_err,
+                            ai_log_ids=ai_log_ids,
+                            provider_attempts=provider_attempts,
+                        )
+                    except Exception as alert_exc:
+                        logger.warning("Failed to dispatch terminal AI alert: %s", type(alert_exc).__name__)
 
-                # Terminal error without fallback
-                ai_log_ids = [log_id_1] if log_id_1 is not None else []
-                provider_attempts = [primary_attempt_info]
+                    return AIErrorResponse(
+                        f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {safe_primary_err}",
+                        user_message=(
+                            "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
+                            "Попробуй отправить сообщение ещё раз через минуту."
+                        ),
+                        error_code=str(primary_cls or "ai_terminal_error"),
+                    )
+
+            # Phase 3: Post-LLM processing & logging in short DB session (OUTSIDE fallback try/except!)
+            if isinstance(ai_res, str):
+                payload_str = None
+                res_http_status = None
+                res_finish_reason = None
+                res_diagnostics = None
+            else:
+                raw_payload = getattr(ai_res, "raw_payload", None)
+                payload_str = (
+                    json.dumps(raw_payload, ensure_ascii=False)
+                    if isinstance(raw_payload, (dict, list))
+                    else str(raw_payload) if raw_payload is not None else None
+                )
+                res_http_status = getattr(ai_res, "http_status", None)
+                res_finish_reason = getattr(ai_res, "finish_reason", None)
+                res_diagnostics = getattr(ai_res, "diagnostics", None)
+
+            async with async_session_maker() as post_session:
+                clean_text = await _process_ai_automation_and_clean_text(
+                    post_session,
+                    raw_text=raw_text,
+                    user_id=user_id,
+                    dialogue_id=active_dialogue_id,
+                    scope="topic" if active_topic_slug else "main",
+                    topic_slug=active_topic_slug,
+                    bot=bot,
+                    user_text=alert_user_text or user_prompt,
+                    alert_metadata=alert_metadata,
+                )
+                safe_fields = _build_safe_ai_log_fields(
+                    scenario="chat",
+                    messages=messages,
+                    prompt_text=user_prompt,
+                    raw_response=raw_text,
+                    clean_text=clean_text,
+                    provider_response_payload=payload_str,
+                    http_status=res_http_status,
+                    finish_reason=res_finish_reason,
+                    diagnostics=res_diagnostics,
+                )
+                log_id_ok = await record_ai_attempt_log(
+                    session=post_session,
+                    user_id=user_id,
+                    dialogue_id=active_dialogue_id,
+                    topic_slug=active_topic_slug,
+                    request_type="chat",
+                    provider=used_provider,
+                    model=used_model,
+                    status="success",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_fields["prompt_summary"],
+                    clean_text=safe_fields["clean_text"],
+                    raw_response=safe_fields["raw_response"],
+                    request_capture=safe_fields["request_capture"],
+                    provider_response_payload=safe_fields["provider_response_payload"],
+                    http_status=res_http_status,
+                    finish_reason=res_finish_reason,
+                    diagnostics=safe_fields["diagnostics"],
+                    request_group_id=request_group_id,
+                    attempt_no=used_attempt_no,
+                    attempt_role=used_role,
+                    enforce_allowlist=not capture_raw,
+                )
+                await post_session.commit()
+
+            _log_ai_attempt_telemetry(
+                scenario=f"chat:{active_topic_slug or 'main'}",
+                user_id=user_id,
+                request_group_id=request_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                provider=used_provider,
+                model=used_model,
+                latency_ms=latency_ms,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(used_role == "fallback"),
+            )
+
+            if used_role == "fallback" and primary_attempt_info is not None:
+                ai_log_ids = [i for i in (log_id_1, log_id_ok) if i is not None]
+                provider_attempts = [
+                    primary_attempt_info,
+                    {"provider": used_provider, "model": used_model, "status": "success"},
+                ]
                 try:
-                    await send_terminal_ai_failure_alert(
+                    await send_ai_fallback_used_alert(
                         bot=bot,
                         user_id=user_id,
                         chat_id=effective_chat_id,
@@ -1485,23 +1963,31 @@ async def get_ai_response_for_topic(
                         full_name=effective_name,
                         primary_provider=primary_prov,
                         primary_model=primary_mod,
-                        exception=e,
-                        classification=primary_cls,
-                        error_message=safe_primary_err,
+                        fallback_provider=used_provider,
+                        fallback_model=used_model,
+                        primary_error=safe_primary_err,
                         ai_log_ids=ai_log_ids,
                         provider_attempts=provider_attempts,
                     )
                 except Exception as alert_exc:
-                    logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
+                    logger.warning("Failed to dispatch AI fallback alert: %s", type(alert_exc).__name__)
+            else:
+                try:
+                    await send_ai_service_recovered_alert(
+                        bot=bot,
+                        provider=used_provider,
+                        model=used_model,
+                        request_type="chat",
+                    )
+                except Exception:
+                    pass
 
-                return AIErrorResponse(
-                    f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {safe_primary_err}",
-                    user_message=(
-                        "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
-                        "Попробуй отправить сообщение ещё раз через минуту."
-                    ),
-                    error_code=str(primary_cls or "ai_terminal_error"),
-                )
+            return clean_text
+        finally:
+            await _close_ai_client(chat_client)
+            if embedding_client is not chat_client:
+                await _close_ai_client(embedding_client)
+            await _close_ai_client(fallback_client)
 
 
 async def get_ai_response(
@@ -1532,70 +2018,494 @@ async def get_ai_response(
 
 async def analyze_image(image_bytes: bytes, prompt: str) -> str:
     async with async_session_maker() as session:
-        config = await session.get(AIConfig, 1)
-        if not config or config.vision_provider != 'KIE' or not config.kie_api_key:
-            raise RuntimeError('Для анализа изображений нужен настроенный KIE.')
-        from kie_client import upload_file
-        filename = 'photo.jpg'
-        url = await upload_file(config.kie_api_key, _kie_upload_base_url(config), image_bytes, filename, 'images')
-        raw_result = await kie_chat(
-            config.kie_api_key,
-            _kie_base_url(config),
-            config.vision_model or 'gemini-3-flash',
-            [
-                {'role': 'system', 'content': 'Ты аналитический модуль технического зрения. Твоя задача — объективно, точно и детально описать, что изображено на фотографии: объекты, действия, людей, обстановку, эмоции, текст на картинке, без интерпретаций и советов.'},
-                {'role': 'user', 'content': [{'type': 'text', 'text': prompt or 'Опиши детально и фактически, что изображено на фото.'}, {'type': 'image_url', 'image_url': {'url': url}}]},
-            ],
-            temperature=float(config.temperature or 0.7),
+        raw_config = await session.get(AIConfig, 1)
+        if not raw_config:
+            raise RuntimeError("Для анализа изображений нужен настроенный ИИ-провайдер.")
+        config = _snapshot_ai_config(raw_config)
+
+    vision_prov = normalize_provider(config.vision_provider or "KIE")
+    vision_model = (config.vision_model or "").strip() or (
+        "gemini-3-flash" if vision_prov == "KIE" else (config.openrouter_model or OPENROUTER_DEFAULT_MODEL if vision_prov == "OpenRouter" else (config.openai_model or "gpt-4o"))
+    )
+    eff_user_id = _log_user_id.get()
+    request_group_id = uuid.uuid4().hex[:12]
+    capture_raw = should_capture_ai_log_content()
+    sys_content = (
+        "Ты аналитический модуль технического зрения. Твоя задача — объективно, точно и детально описать, "
+        "что изображено на фотографии: объекты, действия, людей, обстановку, эмоции, текст на картинке, "
+        "без интерпретаций и советов."
+    )
+    user_text = prompt or "Опиши детально и фактически, что изображено на фото."
+    start_ts = time.monotonic()
+
+    async def _run_vision_provider(prov: str, model: str) -> tuple[str, Optional[Dict[str, Any]]]:
+        if prov == "KIE":
+            if not config.kie_api_key:
+                raise RuntimeError("Для анализа изображений нужен настроенный KIE.")
+            from kie_client import upload_file
+            url = await upload_file(config.kie_api_key, _kie_upload_base_url(config), image_bytes, "photo.jpg", "images")
+            res = await kie_chat_structured(
+                config.kie_api_key,
+                _kie_base_url(config),
+                model,
+                [
+                    {"role": "system", "content": sys_content},
+                    {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": url}}]},
+                ],
+                temperature=_resolve_effective_temperature(config, model) or 0.7,
+                max_tokens=_resolve_effective_max_tokens(config, model),
+            )
+            txt = str(res.get("text") or "")
+            if not txt.strip():
+                raise EmptyAIResponseError("KIE vision returned empty content")
+            usage, cost_usd = _extract_usage_and_cost(res.get("raw_payload"))
+            diag = _merge_ai_diagnostics(res.get("diagnostics"), provider="KIE", model=model, usage=usage, cost_usd=cost_usd)
+            return txt, diag
+
+        if prov == "OpenRouter":
+            if not config.openrouter_api_key:
+                raise RuntimeError("Для анализа изображений через OpenRouter не настроен API-ключ.")
+            data_url = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode('ascii')}"
+            client = build_openrouter_client(api_key=config.openrouter_api_key, max_retries=DEFAULT_AI_MAX_RETRIES)
+            try:
+                res = await _generate_chat_response(
+                    AIConfig(provider="OpenRouter", temperature=config.temperature, max_tokens=config.max_tokens),
+                    client,
+                    model,
+                    [
+                        {"role": "system", "content": sys_content},
+                        {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": data_url}}]},
+                    ],
+                )
+                return res.text, res.diagnostics
+            finally:
+                await _close_ai_client(client)
+
+        if prov == "OpenAI":
+            if not config.openai_api_key:
+                raise RuntimeError("Для анализа изображений через OpenAI не настроен API-ключ.")
+            data_url = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode('ascii')}"
+            client = AsyncOpenAI(
+                api_key=config.openai_api_key,
+                timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+                max_retries=DEFAULT_AI_MAX_RETRIES,
+            )
+            try:
+                res = await _generate_chat_response(
+                    AIConfig(provider="OpenAI", temperature=config.temperature, max_tokens=config.max_tokens),
+                    client,
+                    model,
+                    [
+                        {"role": "system", "content": sys_content},
+                        {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": data_url}}]},
+                    ],
+                )
+                return res.text, res.diagnostics
+            finally:
+                await _close_ai_client(client)
+
+        raise RuntimeError(f"Для анализа изображений провайдер {prov} не поддерживается.")
+
+    try:
+        raw_result, res_diag = await _run_vision_provider(vision_prov, vision_model)
+        latency_ms = int((time.monotonic() - start_ts) * 1000)
+        clean_text = extract_service_data(raw_result)[0]
+        safe_fields = _build_safe_ai_log_fields(
+            scenario="vision",
+            prompt_text=user_text,
+            raw_response=raw_result,
+            clean_text=clean_text,
+            diagnostics=res_diag,
+            extra_capture={"image_bytes": len(image_bytes)},
         )
-        return extract_service_data(raw_result)[0]
+        await record_ai_attempt_log(
+            user_id=eff_user_id,
+            request_type="vision",
+            provider=vision_prov,
+            model=vision_model,
+            status="success",
+            latency_ms=latency_ms,
+            prompt_summary=safe_fields["prompt_summary"],
+            clean_text=safe_fields["clean_text"],
+            raw_response=safe_fields["raw_response"],
+            request_capture=safe_fields["request_capture"],
+            diagnostics=safe_fields["diagnostics"],
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            enforce_allowlist=not capture_raw,
+        )
+        _log_ai_attempt_telemetry(
+            scenario="vision",
+            user_id=eff_user_id,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            provider=vision_prov,
+            model=vision_model,
+            latency_ms=latency_ms,
+            status="success",
+            diagnostics=safe_fields["diagnostics"],
+        )
+        return clean_text
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - start_ts) * 1000)
+        err_cls, _ = classify_external_error(exc, provider=vision_prov)
+        err_http = getattr(exc, "status_code", getattr(exc, "http_status", None))
+        safe_err = build_safe_error_summary(
+            exc, error_classification=err_cls, http_status=err_http, provider=vision_prov, allow_raw=capture_raw
+        )
+        safe_diag = build_safe_error_diagnostics(
+            exc, provider=vision_prov, model=vision_model, error_classification=err_cls, http_status=err_http
+        )
+        await record_ai_attempt_log(
+            user_id=eff_user_id,
+            request_type="vision",
+            provider=vision_prov,
+            model=vision_model,
+            status="error",
+            latency_ms=latency_ms,
+            error_type=type(exc).__name__,
+            error_message=safe_err,
+            error_classification=err_cls,
+            http_status=err_http,
+            diagnostics=safe_diag,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            enforce_allowlist=not capture_raw,
+        )
+        _log_ai_attempt_telemetry(
+            scenario="vision",
+            user_id=eff_user_id,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            provider=vision_prov,
+            model=vision_model,
+            latency_ms=latency_ms,
+            status="error",
+            error_category=err_cls,
+            error_message=safe_err,
+        )
+        # Honor explicit admin fallback config for vision (never silently switch to unconfigured provider)
+        fb_prov = normalize_provider(config.fallback_provider) if (config.allow_fallback and config.fallback_provider) else None
+        if fb_prov in ("OpenRouter", "OpenAI") and fb_prov != vision_prov:
+            fb_model = (
+                (config.fallback_model or config.openrouter_model or OPENROUTER_DEFAULT_MODEL)
+                if fb_prov == "OpenRouter"
+                else (config.fallback_model or config.openai_model or "gpt-4o")
+            )
+            has_key = bool(config.openrouter_api_key if fb_prov == "OpenRouter" else config.openai_api_key)
+            if has_key:
+                fb_start = time.monotonic()
+                try:
+                    fb_raw, fb_diag = await _run_vision_provider(fb_prov, fb_model)
+                    fb_latency = int((time.monotonic() - fb_start) * 1000)
+                    fb_clean = extract_service_data(fb_raw)[0]
+                    fb_safe_fields = _build_safe_ai_log_fields(
+                        scenario="vision",
+                        prompt_text=user_text,
+                        raw_response=fb_raw,
+                        clean_text=fb_clean,
+                        diagnostics=fb_diag,
+                        extra_capture={"image_bytes": len(image_bytes)},
+                    )
+                    await record_ai_attempt_log(
+                        user_id=eff_user_id,
+                        request_type="vision",
+                        provider=fb_prov,
+                        model=fb_model,
+                        status="success",
+                        latency_ms=fb_latency,
+                        prompt_summary=fb_safe_fields["prompt_summary"],
+                        clean_text=fb_safe_fields["clean_text"],
+                        raw_response=fb_safe_fields["raw_response"],
+                        request_capture=fb_safe_fields["request_capture"],
+                        diagnostics=fb_safe_fields["diagnostics"],
+                        request_group_id=request_group_id,
+                        attempt_no=2,
+                        attempt_role="fallback",
+                        enforce_allowlist=not capture_raw,
+                    )
+                    _log_ai_attempt_telemetry(
+                        scenario="vision",
+                        user_id=eff_user_id,
+                        request_group_id=request_group_id,
+                        attempt_no=2,
+                        attempt_role="fallback",
+                        provider=fb_prov,
+                        model=fb_model,
+                        latency_ms=fb_latency,
+                        status="success",
+                        diagnostics=fb_safe_fields["diagnostics"],
+                        fallback_used=True,
+                    )
+                    return fb_clean
+                except Exception as fb_exc:
+                    fb_latency = int((time.monotonic() - fb_start) * 1000)
+                    fb_cls, _ = classify_external_error(fb_exc, provider=fb_prov)
+                    fb_http = getattr(fb_exc, "status_code", getattr(fb_exc, "http_status", None))
+                    safe_fb_err = build_safe_error_summary(
+                        fb_exc, error_classification=fb_cls, http_status=fb_http, provider=fb_prov, allow_raw=capture_raw
+                    )
+                    await record_ai_attempt_log(
+                        user_id=eff_user_id,
+                        request_type="vision",
+                        provider=fb_prov,
+                        model=fb_model,
+                        status="error",
+                        latency_ms=fb_latency,
+                        error_type=type(fb_exc).__name__,
+                        error_message=safe_fb_err,
+                        error_classification=fb_cls,
+                        http_status=fb_http,
+                        diagnostics=build_safe_error_diagnostics(
+                            fb_exc, provider=fb_prov, model=fb_model, error_classification=fb_cls, http_status=fb_http
+                        ),
+                        request_group_id=request_group_id,
+                        attempt_no=2,
+                        attempt_role="fallback",
+                        enforce_allowlist=not capture_raw,
+                    )
+                    raise
+        raise
 
 
 async def generate_image(prompt: str) -> bytes:
     async with async_session_maker() as session:
-        config = await session.get(AIConfig, 1)
-        if not config or config.image_generation_provider != 'KIE' or not config.kie_api_key:
+        raw_config = await session.get(AIConfig, 1)
+        if not raw_config or raw_config.image_generation_provider != 'KIE' or not raw_config.kie_api_key:
             raise RuntimeError('Для генерации изображений нужен настроенный KIE.')
-        return await kie_generate_image(config.kie_api_key, _kie_base_url(config), config.image_generation_model, prompt)
+        config = _snapshot_ai_config(raw_config)
+    return await kie_generate_image(config.kie_api_key, _kie_base_url(config), config.image_generation_model, prompt)
 
 
 async def edit_image(image_bytes: bytes, prompt: str) -> bytes:
     async with async_session_maker() as session:
-        config = await session.get(AIConfig, 1)
-        if not config or config.image_edit_provider != 'KIE' or not config.kie_api_key:
+        raw_config = await session.get(AIConfig, 1)
+        if not raw_config or raw_config.image_edit_provider != 'KIE' or not raw_config.kie_api_key:
             raise RuntimeError('Для редактирования изображений нужен настроенный KIE.')
-        return await kie_edit_image(config.kie_api_key, _kie_base_url(config), _kie_upload_base_url(config), config.image_edit_model, prompt, image_bytes)
+        config = _snapshot_ai_config(raw_config)
+    return await kie_edit_image(
+        config.kie_api_key,
+        _kie_base_url(config),
+        _kie_upload_base_url(config),
+        config.image_edit_model,
+        prompt,
+        image_bytes,
+    )
 
 
 async def transcribe_audio(audio_bytes: bytes, filename: str) -> str:
     async with async_session_maker() as session:
-        config = await session.get(AIConfig, 1)
-        if not config or config.transcription_provider != 'KIE' or not config.kie_api_key:
-            raise RuntimeError('Для транскрибации нужен настроенный KIE.')
+        raw_config = await session.get(AIConfig, 1)
+        if not raw_config:
+            raise RuntimeError("Для транскрибации не найдены настройки ИИ.")
+        config = _snapshot_ai_config(raw_config)
+
+    prov = normalize_provider(config.transcription_provider or "OpenAI")
+    eff_user_id = _log_user_id.get()
+    request_group_id = uuid.uuid4().hex[:12]
+    capture_raw = should_capture_ai_log_content()
+
+    async def _run_whisper(attempt_no: int, attempt_role: str) -> str:
+        if not config.openai_api_key:
+            raise RuntimeError("Для транскрибации через OpenAI не настроен API-ключ.")
+        w_start = time.monotonic()
+        client = AsyncOpenAI(
+            api_key=config.openai_api_key,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
+            max_retries=DEFAULT_AI_MAX_RETRIES if attempt_no == 1 else 0,
+        )
         try:
-            raw_result = await kie_transcribe(
-                config.kie_api_key,
-                _kie_base_url(config),
-                _kie_upload_base_url(config),
-                config.kie_transcription_model,
-                audio_bytes,
-                filename,
+            result = await client.audio.transcriptions.create(model="whisper-1", file=(filename, audio_bytes))
+            raw_text = str(getattr(result, "text", "") or "")
+            clean_text = extract_service_data(raw_text)[0]
+            w_latency = int((time.monotonic() - w_start) * 1000)
+            safe_fields = _build_safe_ai_log_fields(
+                scenario="transcription",
+                raw_response=raw_text,
+                clean_text=clean_text,
+                diagnostics={"provider": "OpenAI", "model": "whisper-1", "trace_id": get_trace_id()},
+                extra_capture={"audio_bytes": len(audio_bytes), "filename": filename},
             )
-            return extract_service_data(raw_result)[0]
-        except KIEError as exc:
-            if not config.openai_api_key:
-                raise
-            logger.warning(
-                "KIE transcription failed; falling back to OpenAI Whisper error_type=%s trace_id=%s",
-                type(exc).__name__,
-                get_trace_id(),
+            await record_ai_attempt_log(
+                user_id=eff_user_id,
+                request_type="transcription",
+                provider="OpenAI",
+                model="whisper-1",
+                status="success",
+                latency_ms=w_latency,
+                clean_text=safe_fields["clean_text"],
+                raw_response=safe_fields["raw_response"],
+                request_capture=safe_fields["request_capture"],
+                diagnostics=safe_fields["diagnostics"],
+                request_group_id=request_group_id,
+                attempt_no=attempt_no,
+                attempt_role=attempt_role,
+                enforce_allowlist=not capture_raw,
             )
-            client = AsyncOpenAI(api_key=config.openai_api_key)
-            try:
-                result = await client.audio.transcriptions.create(model="whisper-1", file=(filename, audio_bytes))
-                return extract_service_data(result.text)[0]
-            finally:
-                await client.close()
+            _log_ai_attempt_telemetry(
+                scenario="transcription",
+                user_id=eff_user_id,
+                request_group_id=request_group_id,
+                attempt_no=attempt_no,
+                attempt_role=attempt_role,
+                provider="OpenAI",
+                model="whisper-1",
+                latency_ms=w_latency,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(attempt_role == "fallback"),
+            )
+            return clean_text
+        except Exception as w_exc:
+            w_latency = int((time.monotonic() - w_start) * 1000)
+            w_cls, _ = classify_external_error(w_exc, provider="OpenAI")
+            w_http = getattr(w_exc, "status_code", getattr(w_exc, "http_status", None))
+            safe_w_err = build_safe_error_summary(
+                w_exc, error_classification=w_cls, http_status=w_http, provider="OpenAI", allow_raw=capture_raw
+            )
+            await record_ai_attempt_log(
+                user_id=eff_user_id,
+                request_type="transcription",
+                provider="OpenAI",
+                model="whisper-1",
+                status="error",
+                latency_ms=w_latency,
+                error_type=type(w_exc).__name__,
+                error_message=safe_w_err,
+                error_classification=w_cls,
+                http_status=w_http,
+                diagnostics=build_safe_error_diagnostics(
+                    w_exc, provider="OpenAI", model="whisper-1", error_classification=w_cls, http_status=w_http
+                ),
+                request_group_id=request_group_id,
+                attempt_no=attempt_no,
+                attempt_role=attempt_role,
+                enforce_allowlist=not capture_raw,
+            )
+            _log_ai_attempt_telemetry(
+                scenario="transcription",
+                user_id=eff_user_id,
+                request_group_id=request_group_id,
+                attempt_no=attempt_no,
+                attempt_role=attempt_role,
+                provider="OpenAI",
+                model="whisper-1",
+                latency_ms=w_latency,
+                status="error",
+                error_category=w_cls,
+                error_message=safe_w_err,
+                fallback_used=(attempt_role == "fallback"),
+            )
+            raise
+        finally:
+            await _close_ai_client(client)
+
+    if prov == "OpenAI":
+        return await _run_whisper(1, "primary")
+
+    if prov != "KIE" or not config.kie_api_key:
+        raise RuntimeError("Для транскрибации нужен настроенный KIE или OpenAI.")
+
+    kie_model = config.kie_transcription_model or "gemini-3-flash"
+    k_start = time.monotonic()
+    try:
+        raw_result = await kie_transcribe(
+            config.kie_api_key,
+            _kie_base_url(config),
+            _kie_upload_base_url(config),
+            kie_model,
+            audio_bytes,
+            filename,
+        )
+        clean_text = extract_service_data(raw_result)[0]
+        k_latency = int((time.monotonic() - k_start) * 1000)
+        safe_fields = _build_safe_ai_log_fields(
+            scenario="transcription",
+            raw_response=raw_result,
+            clean_text=clean_text,
+            diagnostics={"provider": "KIE", "model": kie_model, "trace_id": get_trace_id()},
+            extra_capture={"audio_bytes": len(audio_bytes), "filename": filename},
+        )
+        await record_ai_attempt_log(
+            user_id=eff_user_id,
+            request_type="transcription",
+            provider="KIE",
+            model=kie_model,
+            status="success",
+            latency_ms=k_latency,
+            clean_text=safe_fields["clean_text"],
+            raw_response=safe_fields["raw_response"],
+            request_capture=safe_fields["request_capture"],
+            diagnostics=safe_fields["diagnostics"],
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            enforce_allowlist=not capture_raw,
+        )
+        _log_ai_attempt_telemetry(
+            scenario="transcription",
+            user_id=eff_user_id,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            provider="KIE",
+            model=kie_model,
+            latency_ms=k_latency,
+            status="success",
+            diagnostics=safe_fields["diagnostics"],
+        )
+        return clean_text
+    except (KIEError, httpx.HTTPError, RuntimeError, TimeoutError, OSError) as exc:
+        k_latency = int((time.monotonic() - k_start) * 1000)
+        k_cls, _ = classify_external_error(exc, provider="KIE")
+        k_http = getattr(exc, "status_code", getattr(exc, "http_status", None))
+        safe_k_err = build_safe_error_summary(
+            exc, error_classification=k_cls, http_status=k_http, provider="KIE", allow_raw=capture_raw
+        )
+        await record_ai_attempt_log(
+            user_id=eff_user_id,
+            request_type="transcription",
+            provider="KIE",
+            model=kie_model,
+            status="error",
+            latency_ms=k_latency,
+            error_type=type(exc).__name__,
+            error_message=safe_k_err,
+            error_classification=k_cls,
+            http_status=k_http,
+            diagnostics=build_safe_error_diagnostics(
+                exc, provider="KIE", model=kie_model, error_classification=k_cls, http_status=k_http
+            ),
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            enforce_allowlist=not capture_raw,
+        )
+        _log_ai_attempt_telemetry(
+            scenario="transcription",
+            user_id=eff_user_id,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
+            provider="KIE",
+            model=kie_model,
+            latency_ms=k_latency,
+            status="error",
+            error_category=k_cls,
+            error_message=safe_k_err,
+        )
+        if not config.openai_api_key:
+            raise
+        logger.warning(
+            "KIE transcription failed; falling back to OpenAI Whisper error_type=%s trace_id=%s",
+            type(exc).__name__,
+            get_trace_id(),
+        )
+        return await _run_whisper(2, "fallback")
 
 
 class JournalAiResult(str):
@@ -1609,6 +2519,9 @@ class JournalAiResult(str):
         return self == "succeeded"
 
 
+_ACTIVE_JOURNAL_OPS: set[tuple[int, str, Optional[int]]] = set()
+
+
 async def _stop_journal_heartbeat(task: Optional[asyncio.Task]) -> None:
     if not task:
         return
@@ -1617,6 +2530,12 @@ async def _stop_journal_heartbeat(task: Optional[asyncio.Task]) -> None:
         await task
     except asyncio.CancelledError:
         pass
+    except Exception as exc:
+        logger.warning(
+            "Journal lease heartbeat ended with error: error_type=%s trace_id=%s",
+            type(exc).__name__,
+            get_trace_id(),
+        )
 
 
 def _format_days_ru(days: int) -> str:
@@ -1655,10 +2574,10 @@ async def generate_journal_daily_summary(
     """
     Generate daily summary for a completed JournalEntry:
     - Strictly bounded Journal-only context;
-    - Primary provider call with AILog;
-    - Fallback with AILog & send_ai_fallback_used_alert;
+    - DB session released during external HTTP calls;
+    - Primary provider call with AILog + narrow fallback try/except;
     - Terminal failure with classify_external_error, send_terminal_ai_failure_alert & atomic refund;
-    - Owner-Token CAS lease management.
+    - Guaranteed heartbeat/client cleanup and Owner-Token CAS lease management.
     """
     from journal_service import (
         initiate_journal_ai_operation,
@@ -1671,160 +2590,130 @@ async def generate_journal_daily_summary(
     )
 
     op_key = operation_key or f"daily_summary:{entry_id}"
+    active_guard_key = (user_id, "daily_summary", entry_id)
+    if active_guard_key in _ACTIVE_JOURNAL_OPS:
+        return JournalAiResult(JournalAiResult.ALREADY_RUNNING)
+    _ACTIVE_JOURNAL_OPS.add(active_guard_key)
 
-    async with async_session_maker() as session:
-        # Require owned and completed entry before any AI operation or billing
-        entry = await session.get(JournalEntry, entry_id)
-        if not entry or entry.user_id != user_id or entry.status != "completed":
-            logger.warning("Rejected daily summary for non-completed or unowned entry %s (user %s)", entry_id, user_id)
-            return JournalAiResult(JournalAiResult.FAILED)
+    heartbeat_task: Optional[asyncio.Task] = None
+    embedding_client = None
+    chat_client = None
+    fallback_client = None
+    op_id: Optional[int] = None
+    op_owner_token: Optional[str] = None
+    finalized_flag = False
 
-        try:
-            user_prompt, sys_prompt = await build_journal_daily_summary_context(
-                session, entry_id, user_id
-            )
-        except Exception as ctx_err:
-            logger.error("Failed to build daily summary context: %s", ctx_err)
-            return JournalAiResult(JournalAiResult.FAILED)
+    try:
+        # Phase 1: Short DB session to validate, claim op, debit tokens & snapshot config
+        async with async_session_maker() as session:
+            entry = await session.get(JournalEntry, entry_id)
+            if not entry or entry.user_id != user_id or entry.status != "completed":
+                logger.warning("Rejected daily summary for non-completed or unowned entry %s (user %s)", entry_id, user_id)
+                return JournalAiResult(JournalAiResult.FAILED)
 
-        await _apply_crisis_marker_protection(
-            session,
-            user_id=user_id,
-            user_text=user_prompt,
-            bot=bot,
-            dialogue_id=1,
-            scope="main",
-            topic_slug="journal",
-            alert_metadata={"journal": "daily_summary"},
-        )
+            try:
+                user_prompt, sys_prompt = await build_journal_daily_summary_context(
+                    session, entry_id, user_id
+                )
+            except Exception as ctx_err:
+                logger.error("Failed to build daily summary context: error_type=%s", type(ctx_err).__name__)
+                return JournalAiResult(JournalAiResult.FAILED)
 
-        try:
-            op_type = "summary_retry" if (operation_key and operation_key.startswith("summary_retry:")) else "daily_summary"
-            op, won = await initiate_journal_ai_operation(
-                session=session,
-                operation_key=op_key,
+            await _apply_crisis_marker_protection(
+                session,
                 user_id=user_id,
-                operation_type=op_type,
-                entry_id=entry_id,
+                user_text=user_prompt,
+                bot=bot,
+                dialogue_id=1,
+                scope="main",
+                topic_slug="journal",
+                alert_metadata={"journal": "daily_summary"},
             )
-        except InsufficientTokensError:
-            logger.info("User %s has insufficient tokens for journal daily summary", user_id)
-            return JournalAiResult(JournalAiResult.INSUFFICIENT_TOKENS)
 
-        if not won:
-            if op.status == "succeeded":
-                return JournalAiResult(JournalAiResult.SUCCEEDED)
-            if op.status == "running":
-                return JournalAiResult(JournalAiResult.ALREADY_RUNNING)
-            return JournalAiResult(JournalAiResult.FAILED)
+            try:
+                op_type = "summary_retry" if (operation_key and operation_key.startswith("summary_retry:")) else "daily_summary"
+                op, won = await initiate_journal_ai_operation(
+                    session=session,
+                    operation_key=op_key,
+                    user_id=user_id,
+                    operation_type=op_type,
+                    entry_id=entry_id,
+                )
+            except InsufficientTokensError:
+                logger.info("User %s has insufficient tokens for journal daily summary", user_id)
+                return JournalAiResult(JournalAiResult.INSUFFICIENT_TOKENS)
+            except PermissionError:
+                logger.info("User %s lacks active access/subscription for journal daily summary", user_id)
+                return JournalAiResult(JournalAiResult.FAILED)
 
-        heartbeat_task = asyncio.create_task(run_lease_heartbeat(op.id, op.owner_token))
+            if not won:
+                if op.status == "succeeded":
+                    return JournalAiResult(JournalAiResult.SUCCEEDED)
+                if op.status == "running":
+                    return JournalAiResult(JournalAiResult.ALREADY_RUNNING)
+                return JournalAiResult(JournalAiResult.FAILED)
 
-        user = await session.get(User, user_id)
-        messages = [
-            {"role": "system", "content": _build_journal_system_prompt(sys_prompt, user)},
-            {"role": "user", "content": user_prompt},
-        ]
+            op_id = op.id
+            op_owner_token = op.owner_token
 
-        ai_config, _, chat_client, model_name, error_text = await _prepare_clients(session)
-        if error_text:
-            logger.error("AI configuration error: %s", error_text)
-            await _stop_journal_heartbeat(heartbeat_task)
-            await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
-            return JournalAiResult(JournalAiResult.FAILED)
+            user = await session.get(User, user_id)
+            messages = [
+                {"role": "system", "content": _build_journal_system_prompt(sys_prompt, user)},
+                {"role": "user", "content": user_prompt},
+            ]
 
-        primary_prov = normalize_provider(ai_config.provider)
+            ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
+            if error_text:
+                logger.error("AI configuration error in daily summary: %s", error_text)
+                prov_label = normalize_provider(ai_config.provider) if ai_config else "unknown"
+                await _record_and_alert_config_error(
+                    bot=bot,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    request_type="journal_summary",
+                    provider=prov_label,
+                    model=model_name,
+                    error_text=error_text,
+                    topic_slug="journal",
+                    dialogue_id=1,
+                )
+                await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
+                finalized_flag = True
+                return JournalAiResult(JournalAiResult.FAILED)
+
+            ai_cfg_snapshot = _snapshot_ai_config(ai_config)
+            real_username = getattr(user, "username", None)
+            effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
+
+        # Phase 2: External LLM call with NO DB session held open!
+        heartbeat_task = asyncio.create_task(run_lease_heartbeat(op_id, op_owner_token))
+        primary_prov = normalize_provider(ai_cfg_snapshot.provider)
         primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
         request_group_id = uuid.uuid4().hex[:12]
+        capture_raw = should_capture_ai_log_content()
         start_ts = time.monotonic()
 
-        real_username = getattr(user, "username", None)
-        effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
+        used_provider = primary_prov
+        used_model = primary_mod
+        used_attempt_no = 1
+        used_role = "primary"
+        log_id_1: Optional[int] = None
+        safe_primary_err: Optional[str] = None
+        primary_attempt_info: Optional[Dict[str, Any]] = None
 
         async with ai_typing_action(bot, chat_id):
             try:
-                logger.info("Journal summary AI request: op_id=%s user_id=%s prov=%s", op.id, user_id, primary_prov)
-                ai_res = await _generate_chat_response(ai_config, chat_client, model_name, messages)
+                logger.info("Journal summary AI request: op_id=%s user_id=%s prov=%s", op_id, user_id, primary_prov)
+                ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                clean_text = await _process_ai_automation_and_clean_text(
-                    session,
-                    raw_text=raw_text,
-                    user_id=user_id,
-                    dialogue_id=1,
-                    scope="main",
-                    topic_slug="journal",
-                    bot=bot,
-                    user_text=user_prompt,
-                    alert_metadata={"journal": "daily_summary"},
-                )
-                payload_str = (
-                    json.dumps(ai_res.raw_payload, ensure_ascii=False)
-                    if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
-                    else str(getattr(ai_res, "raw_payload", None)) if getattr(ai_res, "raw_payload", None) is not None else None
-                )
-
-                res_diagnostics = getattr(ai_res, "diagnostics", None)
-                safe_fields = _build_safe_ai_log_fields(
-                    scenario="journal_summary",
-                    messages=messages,
-                    prompt_text=user_prompt,
-                    raw_response=raw_text,
-                    clean_text=clean_text,
-                    provider_response_payload=payload_str,
-                    http_status=getattr(ai_res, "http_status", None),
-                    finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=res_diagnostics,
-                    extra_capture={"entry_id": entry_id},
-                )
-                await record_ai_attempt_log(
-                    session=session,
-                    user_id=user_id,
-                    dialogue_id=1,
-                    topic_slug="journal",
-                    request_type="journal_summary",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    status="success",
-                    latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
-                    clean_text=safe_fields["clean_text"],
-                    raw_response=safe_fields["raw_response"],
-                    request_capture=safe_fields["request_capture"],
-                    provider_response_payload=safe_fields["provider_response_payload"],
-                    http_status=getattr(ai_res, "http_status", None),
-                    finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=safe_fields["diagnostics"],
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    enforce_allowlist=not should_capture_ai_log_content(),
-                )
-                await session.commit()
-                _log_ai_attempt_telemetry(
-                    scenario="journal_summary",
-                    user_id=user_id,
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    latency_ms=latency_ms,
-                    status="success",
-                    diagnostics=safe_fields["diagnostics"],
-                )
-
-                await _stop_journal_heartbeat(heartbeat_task)
-                parsed_result = parse_journal_daily_summary_response(clean_text)
-                success = await finalize_journal_ai_operation_success(
-                    session, op.id, op.owner_token, parsed_result
-                )
-                return JournalAiResult(JournalAiResult.SUCCEEDED if success else JournalAiResult.FAILED)
+                preview_clean = extract_service_data(raw_text)[0]
+                if not preview_clean.strip():
+                    raise EmptyAIResponseError(f"{primary_prov} returned empty journal summary")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
-                capture_raw = should_capture_ai_log_content()
                 safe_primary_err = build_safe_error_summary(
                     e,
                     error_classification=primary_cls,
@@ -1860,7 +2749,6 @@ async def generate_journal_daily_summary(
                     extra_capture={"entry_id": entry_id},
                 )
                 log_id_1 = await record_ai_attempt_log(
-                    session=session,
                     user_id=user_id,
                     dialogue_id=1,
                     topic_slug="journal",
@@ -1881,7 +2769,6 @@ async def generate_journal_daily_summary(
                     attempt_role="primary",
                     enforce_allowlist=not capture_raw,
                 )
-                await session.commit()
 
                 primary_attempt_info = {
                     "provider": primary_prov,
@@ -1890,124 +2777,34 @@ async def generate_journal_daily_summary(
                     "classification": primary_cls,
                 }
 
-                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(ai_config)
+                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(
+                    ai_cfg_snapshot,
+                    primary_provider=primary_prov,
+                    primary_model=primary_mod,
+                )
 
                 if fallback_client and fallback_provider:
                     fb_start = time.monotonic()
                     try:
                         logger.info("Attempting journal summary fallback to %s (%s)", fallback_provider, fallback_model)
-                        if fallback_provider == "KIE":
-                            dummy_cfg = AIConfig(
-                                provider="KIE",
-                                kie_api_key=ai_config.kie_api_key,
-                                kie_base_url=ai_config.kie_base_url,
-                                temperature=float(getattr(ai_config, "temperature", 0.7) or 0.7),
-                            )
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, None, fallback_model, messages)
-                        else:
-                            dummy_cfg = AIConfig(provider=fallback_provider)
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, fallback_client, fallback_model, messages)
-
-                        fb_latency = int((time.monotonic() - fb_start) * 1000)
-                        fb_raw_text = fb_ai_res.text if hasattr(fb_ai_res, "text") else (str(fb_ai_res) if fb_ai_res else "")
-                        fb_clean_text = await _process_ai_automation_and_clean_text(
-                            session,
-                            raw_text=fb_raw_text,
-                            user_id=user_id,
-                            dialogue_id=1,
-                            scope="main",
-                            topic_slug="journal",
-                            bot=bot,
-                            user_text=user_prompt,
-                            alert_metadata={"journal": "daily_summary"},
-                        )
-                        fb_payload_str = (
-                            json.dumps(fb_ai_res.raw_payload, ensure_ascii=False)
-                            if hasattr(fb_ai_res, "raw_payload") and isinstance(fb_ai_res.raw_payload, (dict, list))
-                            else str(getattr(fb_ai_res, "raw_payload", None)) if getattr(fb_ai_res, "raw_payload", None) is not None else None
-                        )
-
-                        fb_diagnostics = getattr(fb_ai_res, "diagnostics", None)
-                        fb_safe_fields = _build_safe_ai_log_fields(
-                            scenario="journal_summary",
-                            messages=messages,
-                            prompt_text=user_prompt,
-                            raw_response=fb_raw_text,
-                            clean_text=fb_clean_text,
-                            provider_response_payload=fb_payload_str,
-                            http_status=getattr(fb_ai_res, "http_status", None),
-                            finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_diagnostics,
-                            extra_capture={"entry_id": entry_id},
-                        )
-                        log_id_2 = await record_ai_attempt_log(
-                            session=session,
-                            user_id=user_id,
-                            dialogue_id=1,
-                            topic_slug="journal",
-                            request_type="journal_summary",
+                        dummy_cfg = AIConfig(
                             provider=fallback_provider,
-                            model=fallback_model,
-                            status="success",
-                            latency_ms=fb_latency,
-                            prompt_summary=fb_safe_fields["prompt_summary"],
-                            clean_text=fb_safe_fields["clean_text"],
-                            raw_response=fb_safe_fields["raw_response"],
-                            request_capture=fb_safe_fields["request_capture"],
-                            provider_response_payload=fb_safe_fields["provider_response_payload"],
-                            http_status=getattr(fb_ai_res, "http_status", None),
-                            finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            enforce_allowlist=not capture_raw,
+                            kie_api_key=ai_cfg_snapshot.kie_api_key,
+                            kie_base_url=ai_cfg_snapshot.kie_base_url,
+                            temperature=ai_cfg_snapshot.temperature,
+                            max_tokens=ai_cfg_snapshot.max_tokens,
                         )
-                        await session.commit()
-                        _log_ai_attempt_telemetry(
-                            scenario="journal_summary",
-                            user_id=user_id,
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            provider=fallback_provider,
-                            model=fallback_model,
-                            latency_ms=fb_latency,
-                            status="success",
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            fallback_used=True,
-                        )
-
-                        ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
-                        provider_attempts = [
-                            primary_attempt_info,
-                            {"provider": fallback_provider, "model": fallback_model, "status": "success"},
-                        ]
-                        try:
-                            await send_ai_fallback_used_alert(
-                                bot=bot,
-                                user_id=user_id,
-                                chat_id=chat_id,
-                                username=real_username,
-                                full_name=effective_name,
-                                request_type="journal_summary",
-                                primary_provider=primary_prov,
-                                primary_model=primary_mod,
-                                fallback_provider=fallback_provider,
-                                fallback_model=fallback_model,
-                                primary_error=safe_primary_err,
-                                ai_log_ids=ai_log_ids,
-                                provider_attempts=provider_attempts,
-                            )
-                        except Exception as alert_exc:
-                            logger.warning("Failed to dispatch journal AI fallback alert: %s", alert_exc)
-
-                        await _stop_journal_heartbeat(heartbeat_task)
-                        parsed_result = parse_journal_daily_summary_response(fb_clean_text)
-                        success = await finalize_journal_ai_operation_success(
-                            session, op.id, op.owner_token, parsed_result
-                        )
-                        return JournalAiResult(JournalAiResult.SUCCEEDED if success else JournalAiResult.FAILED)
+                        fb_client_arg = None if fallback_provider == "KIE" else fallback_client
+                        ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
+                        latency_ms = int((time.monotonic() - fb_start) * 1000)
+                        raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
+                        preview_clean = extract_service_data(raw_text)[0]
+                        if not preview_clean.strip():
+                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal summary")
+                        used_provider = fallback_provider
+                        used_model = fallback_model
+                        used_attempt_no = 2
+                        used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
@@ -2041,14 +2838,7 @@ async def generate_journal_daily_summary(
                             error_message=safe_fb_err,
                             fallback_used=True,
                         )
-                        fb_err_fields = _build_safe_ai_log_fields(
-                            scenario="journal_summary",
-                            messages=messages,
-                            prompt_text=user_prompt,
-                            extra_capture={"entry_id": entry_id},
-                        )
                         log_id_2 = await record_ai_attempt_log(
-                            session=session,
                             user_id=user_id,
                             dialogue_id=1,
                             topic_slug="journal",
@@ -2057,22 +2847,23 @@ async def generate_journal_daily_summary(
                             model=fallback_model,
                             status="error",
                             latency_ms=fb_latency,
-                            prompt_summary=fb_err_fields["prompt_summary"],
+                            prompt_summary=safe_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
-                            request_capture=fb_err_fields["request_capture"],
+                            request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
                             enforce_allowlist=not capture_raw,
                         )
-                        await session.commit()
-
                         await _stop_journal_heartbeat(heartbeat_task)
-                        await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
+                        heartbeat_task = None
+                        async with async_session_maker() as fail_session:
+                            await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                        finalized_flag = True
 
                         ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
                         provider_attempts = [
@@ -2098,11 +2889,14 @@ async def generate_journal_daily_summary(
                                 provider_attempts=provider_attempts,
                             )
                         except Exception as alert_exc:
-                            logger.warning("Failed to dispatch journal terminal AI alert: %s", alert_exc)
+                            logger.warning("Failed to dispatch journal terminal AI alert: %s", type(alert_exc).__name__)
                         return JournalAiResult(JournalAiResult.FAILED)
                 else:
                     await _stop_journal_heartbeat(heartbeat_task)
-                    await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
+                    heartbeat_task = None
+                    async with async_session_maker() as fail_session:
+                        await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                    finalized_flag = True
 
                     ai_log_ids = [log_id_1] if log_id_1 is not None else []
                     provider_attempts = [primary_attempt_info]
@@ -2115,8 +2909,8 @@ async def generate_journal_daily_summary(
                             full_name=effective_name,
                             primary_provider=primary_prov,
                             primary_model=primary_mod,
-                            fallback_provider="none",
-                            fallback_model="none",
+                            fallback_provider=None,
+                            fallback_model=None,
                             error_message=safe_primary_err,
                             details="Fallback is disabled or not configured",
                             ai_log_ids=ai_log_ids,
@@ -2126,8 +2920,142 @@ async def generate_journal_daily_summary(
                             provider_attempts=provider_attempts,
                         )
                     except Exception as alert_exc:
-                        logger.warning("Failed to dispatch journal terminal AI alert: %s", alert_exc)
+                        logger.warning("Failed to dispatch journal terminal AI alert: %s", type(alert_exc).__name__)
                     return JournalAiResult(JournalAiResult.FAILED)
+
+            # Phase 3: Post-LLM processing & finalization in short DB session (OUTSIDE fallback try/except!)
+            payload_str = (
+                json.dumps(ai_res.raw_payload, ensure_ascii=False)
+                if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
+                else str(getattr(ai_res, "raw_payload", None)) if getattr(ai_res, "raw_payload", None) is not None else None
+            )
+            res_diagnostics = getattr(ai_res, "diagnostics", None)
+
+            async with async_session_maker() as post_session:
+                clean_text = await _process_ai_automation_and_clean_text(
+                    post_session,
+                    raw_text=raw_text,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="main",
+                    topic_slug="journal",
+                    bot=bot,
+                    user_text=user_prompt,
+                    alert_metadata={"journal": "daily_summary"},
+                )
+                safe_fields = _build_safe_ai_log_fields(
+                    scenario="journal_summary",
+                    messages=messages,
+                    prompt_text=user_prompt,
+                    raw_response=raw_text,
+                    clean_text=clean_text,
+                    provider_response_payload=payload_str,
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=res_diagnostics,
+                    extra_capture={"entry_id": entry_id},
+                )
+                log_id_ok = await record_ai_attempt_log(
+                    session=post_session,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    topic_slug="journal",
+                    request_type="journal_summary",
+                    provider=used_provider,
+                    model=used_model,
+                    status="success",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_fields["prompt_summary"],
+                    clean_text=safe_fields["clean_text"],
+                    raw_response=safe_fields["raw_response"],
+                    request_capture=safe_fields["request_capture"],
+                    provider_response_payload=safe_fields["provider_response_payload"],
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=safe_fields["diagnostics"],
+                    request_group_id=request_group_id,
+                    attempt_no=used_attempt_no,
+                    attempt_role=used_role,
+                    enforce_allowlist=not capture_raw,
+                )
+                await post_session.commit()
+
+                await _stop_journal_heartbeat(heartbeat_task)
+                heartbeat_task = None
+                parsed_result = parse_journal_daily_summary_response(clean_text)
+                if not (parsed_result.get("summary_text") or "").strip():
+                    await finalize_journal_ai_operation_failure(post_session, op_id, op_owner_token)
+                    finalized_flag = True
+                    return JournalAiResult(JournalAiResult.FAILED)
+                success = await finalize_journal_ai_operation_success(
+                    post_session, op_id, op_owner_token, parsed_result
+                )
+                finalized_flag = True
+
+            _log_ai_attempt_telemetry(
+                scenario="journal_summary",
+                user_id=user_id,
+                request_group_id=request_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                provider=used_provider,
+                model=used_model,
+                latency_ms=latency_ms,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(used_role == "fallback"),
+            )
+            if used_role == "fallback" and primary_attempt_info is not None:
+                ai_log_ids = [i for i in (log_id_1, log_id_ok) if i is not None]
+                provider_attempts = [
+                    primary_attempt_info,
+                    {"provider": used_provider, "model": used_model, "status": "success"},
+                ]
+                try:
+                    await send_ai_fallback_used_alert(
+                        bot=bot,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        username=real_username,
+                        full_name=effective_name,
+                        request_type="journal_summary",
+                        primary_provider=primary_prov,
+                        primary_model=primary_mod,
+                        fallback_provider=used_provider,
+                        fallback_model=used_model,
+                        primary_error=safe_primary_err,
+                        ai_log_ids=ai_log_ids,
+                        provider_attempts=provider_attempts,
+                    )
+                except Exception as alert_exc:
+                    logger.warning("Failed to dispatch journal AI fallback alert: %s", type(alert_exc).__name__)
+            else:
+                try:
+                    await send_ai_service_recovered_alert(
+                        bot=bot,
+                        provider=used_provider,
+                        model=used_model,
+                        request_type="journal_summary",
+                    )
+                except Exception:
+                    pass
+
+            return JournalAiResult(JournalAiResult.SUCCEEDED if success else JournalAiResult.FAILED)
+    except BaseException:
+        if not finalized_flag and op_id is not None and op_owner_token is not None:
+            try:
+                async with async_session_maker() as cleanup_session:
+                    await finalize_journal_ai_operation_failure(cleanup_session, op_id, op_owner_token)
+            except Exception:
+                pass
+        raise
+    finally:
+        await _stop_journal_heartbeat(heartbeat_task)
+        await _close_ai_client(chat_client)
+        if embedding_client is not chat_client:
+            await _close_ai_client(embedding_client)
+        await _close_ai_client(fallback_client)
+        _ACTIVE_JOURNAL_OPS.discard(active_guard_key)
 
 
 async def generate_journal_dynamics_analysis(
@@ -2141,9 +3069,8 @@ async def generate_journal_dynamics_analysis(
     Generate dynamics analysis (7 or 21 days) for user:
     - Bounded to completed journal entries in the window;
     - Count usable completed entries BEFORE any operation or billing;
-    - Stores result_text in JournalAiOperation;
-    - Owner-Token CAS lease management and exactly-once token billing;
-    - Full fallback provider support matching daily summary semantics.
+    - Releases DB session during external HTTP I/O;
+    - Narrow fallback try/except, guaranteed heartbeat/client cleanup, Owner-Token CAS lease.
     """
     from journal_service import (
         initiate_journal_ai_operation,
@@ -2157,149 +3084,117 @@ async def generate_journal_dynamics_analysis(
 
     today_iso = msk_now().date().isoformat()
     op_key = f"dynamics_{days}:{user_id}:{today_iso}:{token8}"
+    active_guard_key = (user_id, f"dynamics_{days}", None)
+    if active_guard_key in _ACTIVE_JOURNAL_OPS:
+        return False, "⏳ Анализ динамики уже формируется, подожди немного."
+    _ACTIVE_JOURNAL_OPS.add(active_guard_key)
 
-    async with async_session_maker() as session:
-        # 1. Build/validate context and check crisis markers BEFORE billing or count gate
-        user_prompt, sys_prompt, count = await build_journal_dynamics_context(session, user_id, days)
-        if user_prompt:
-            await _apply_crisis_marker_protection(
-                session,
-                user_id=user_id,
-                user_text=user_prompt,
-                bot=bot,
-                dialogue_id=1,
-                scope="main",
-                topic_slug="journal",
-                alert_metadata={"journal": f"dynamics_{days}"},
-            )
-        if count < 2:
-            days_label = _format_days_ru(days)
-            return False, f"⚠️ Для анализа динамики за {days_label} требуется как минимум 2 завершённые записи (сейчас: {count})."
+    heartbeat_task: Optional[asyncio.Task] = None
+    embedding_client = None
+    chat_client = None
+    fallback_client = None
+    op_id: Optional[int] = None
+    op_owner_token: Optional[str] = None
+    finalized_flag = False
 
-        # 2. Only when count >= 2, create/claim JournalAiOperation and debit tokens
-        try:
-            op, won = await initiate_journal_ai_operation(
-                session=session,
-                operation_key=op_key,
-                user_id=user_id,
-                operation_type=f"dynamics_{days}",
-                entry_id=None,
-            )
-        except InsufficientTokensError:
-            return False, "⚠️ Недостаточно токенов для выполнения анализа динамики."
-
-        if not won:
-            if op.status == "succeeded" and op.result_text:
-                return True, op.result_text
-            return False, "⏳ Анализ динамики уже формируется или был обработан ранее."
-
-        heartbeat_task = asyncio.create_task(run_lease_heartbeat(op.id, op.owner_token))
-
-        user = await session.get(User, user_id)
-        messages = [
-            {"role": "system", "content": _build_journal_system_prompt(sys_prompt, user)},
-            {"role": "user", "content": user_prompt},
-        ]
-        request_capture = {"period_days": days, "messages": messages}
-
-        ai_config, _, chat_client, model_name, error_text = await _prepare_clients(session)
-        if error_text:
-            await _stop_journal_heartbeat(heartbeat_task)
-            await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
-            return False, error_text
-
-        primary_prov = normalize_provider(ai_config.provider)
-        primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
-        request_group_id = uuid.uuid4().hex[:12]
-        start_ts = time.monotonic()
-
-        real_username = getattr(user, "username", None)
-        effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
-
-        async with ai_typing_action(bot, chat_id):
-            try:
-                logger.info("Journal dynamics AI request: op_id=%s user_id=%s days=%s prov=%s", op.id, user_id, days, primary_prov)
-                ai_res = await _generate_chat_response(ai_config, chat_client, model_name, messages)
-                latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                clean_text = await _process_ai_automation_and_clean_text(
+    try:
+        # Phase 1: Short DB session to validate, claim op, debit tokens & snapshot config
+        async with async_session_maker() as session:
+            user_prompt, sys_prompt, count = await build_journal_dynamics_context(session, user_id, days)
+            if user_prompt:
+                await _apply_crisis_marker_protection(
                     session,
-                    raw_text=raw_text,
                     user_id=user_id,
+                    user_text=user_prompt,
+                    bot=bot,
                     dialogue_id=1,
                     scope="main",
                     topic_slug="journal",
-                    bot=bot,
-                    user_text=user_prompt,
                     alert_metadata={"journal": f"dynamics_{days}"},
                 )
-                payload_str = (
-                    json.dumps(ai_res.raw_payload, ensure_ascii=False)
-                    if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
-                    else str(getattr(ai_res, "raw_payload", None)) if getattr(ai_res, "raw_payload", None) is not None else None
-                )
+            if count < 2:
+                days_label = _format_days_ru(days)
+                return False, f"⚠️ Для анализа динамики за {days_label} требуется как минимум 2 завершённые записи (сейчас: {count})."
 
-                res_diag = {"period_days": days, **(getattr(ai_res, "diagnostics", {}) or {})}
-                safe_fields = _build_safe_ai_log_fields(
-                    scenario="journal_dynamics",
-                    messages=messages,
-                    raw_request_capture=request_capture,
-                    prompt_text=user_prompt,
-                    raw_response=raw_text,
-                    clean_text=clean_text,
-                    provider_response_payload=payload_str,
-                    http_status=getattr(ai_res, "http_status", None),
-                    finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=res_diag,
-                    extra_capture={"period_days": days},
-                )
-                await record_ai_attempt_log(
+            try:
+                op, won = await initiate_journal_ai_operation(
                     session=session,
+                    operation_key=op_key,
                     user_id=user_id,
-                    dialogue_id=1,
-                    topic_slug="journal",
-                    request_type="journal_dynamics",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    status="success",
-                    latency_ms=latency_ms,
-                    prompt_summary=safe_fields["prompt_summary"],
-                    clean_text=safe_fields["clean_text"],
-                    raw_response=safe_fields["raw_response"],
-                    request_capture=safe_fields["request_capture"],
-                    provider_response_payload=safe_fields["provider_response_payload"],
-                    http_status=getattr(ai_res, "http_status", None),
-                    finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=safe_fields["diagnostics"],
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    enforce_allowlist=not should_capture_ai_log_content(),
+                    operation_type=f"dynamics_{days}",
+                    entry_id=None,
                 )
-                await session.commit()
-                _log_ai_attempt_telemetry(
-                    scenario="journal_dynamics",
-                    user_id=user_id,
-                    request_group_id=request_group_id,
-                    attempt_no=1,
-                    attempt_role="primary",
-                    provider=primary_prov,
-                    model=primary_mod,
-                    latency_ms=latency_ms,
-                    status="success",
-                    diagnostics=safe_fields["diagnostics"],
-                )
+            except InsufficientTokensError:
+                return False, "⚠️ Недостаточно токенов для выполнения анализа динамики."
+            except PermissionError:
+                return False, "❌ Доступ к функции временно недоступен. Проверь подписку или статус аккаунта."
 
-                await _stop_journal_heartbeat(heartbeat_task)
-                finalized = await finalize_journal_ai_operation_success(session, op.id, op.owner_token, clean_text)
-                if not finalized:
-                    return False, "⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости."
-                return True, clean_text
+            if not won:
+                if op.status == "succeeded" and op.result_text:
+                    return True, op.result_text
+                return False, "⏳ Анализ динамики уже формируется или был обработан ранее."
+
+            op_id = op.id
+            op_owner_token = op.owner_token
+
+            user = await session.get(User, user_id)
+            messages = [
+                {"role": "system", "content": _build_journal_system_prompt(sys_prompt, user)},
+                {"role": "user", "content": user_prompt},
+            ]
+            request_capture = {"period_days": days, "messages": messages}
+
+            ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
+            if error_text:
+                prov_label = normalize_provider(ai_config.provider) if ai_config else "unknown"
+                await _record_and_alert_config_error(
+                    bot=bot,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    request_type="journal_dynamics",
+                    provider=prov_label,
+                    model=model_name,
+                    error_text=error_text,
+                    topic_slug="journal",
+                    dialogue_id=1,
+                )
+                await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
+                finalized_flag = True
+                return False, "⚠️ Сервис ИИ временно недоступен из-за настроек. Администратор уже в курсе, попробуй позже."
+
+            ai_cfg_snapshot = _snapshot_ai_config(ai_config)
+            real_username = getattr(user, "username", None)
+            effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
+
+        # Phase 2: External LLM call with NO DB session held open!
+        heartbeat_task = asyncio.create_task(run_lease_heartbeat(op_id, op_owner_token))
+        primary_prov = normalize_provider(ai_cfg_snapshot.provider)
+        primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
+        request_group_id = uuid.uuid4().hex[:12]
+        capture_raw = should_capture_ai_log_content()
+        start_ts = time.monotonic()
+
+        used_provider = primary_prov
+        used_model = primary_mod
+        used_attempt_no = 1
+        used_role = "primary"
+        log_id_1: Optional[int] = None
+        safe_primary_err: Optional[str] = None
+        primary_attempt_info: Optional[Dict[str, Any]] = None
+
+        async with ai_typing_action(bot, chat_id):
+            try:
+                logger.info("Journal dynamics AI request: op_id=%s user_id=%s days=%s prov=%s", op_id, user_id, days, primary_prov)
+                ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
+                latency_ms = int((time.monotonic() - start_ts) * 1000)
+                raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
+                preview_clean = extract_service_data(raw_text)[0]
+                if not preview_clean.strip():
+                    raise EmptyAIResponseError(f"{primary_prov} returned empty journal dynamics response")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
-                capture_raw = should_capture_ai_log_content()
                 safe_primary_err = build_safe_error_summary(
                     e,
                     error_classification=primary_cls,
@@ -2336,7 +3231,6 @@ async def generate_journal_dynamics_analysis(
                     extra_capture={"period_days": days},
                 )
                 log_id_1 = await record_ai_attempt_log(
-                    session=session,
                     user_id=user_id,
                     dialogue_id=1,
                     topic_slug="journal",
@@ -2357,7 +3251,6 @@ async def generate_journal_dynamics_analysis(
                     attempt_role="primary",
                     enforce_allowlist=not capture_raw,
                 )
-                await session.commit()
 
                 primary_attempt_info = {
                     "provider": primary_prov,
@@ -2366,124 +3259,34 @@ async def generate_journal_dynamics_analysis(
                     "classification": primary_cls,
                 }
 
-                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(ai_config)
+                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(
+                    ai_cfg_snapshot,
+                    primary_provider=primary_prov,
+                    primary_model=primary_mod,
+                )
 
                 if fallback_client and fallback_provider:
                     fb_start = time.monotonic()
                     try:
                         logger.info("Attempting journal dynamics fallback to %s (%s)", fallback_provider, fallback_model)
-                        if fallback_provider == "KIE":
-                            dummy_cfg = AIConfig(
-                                provider="KIE",
-                                kie_api_key=ai_config.kie_api_key,
-                                kie_base_url=ai_config.kie_base_url,
-                                temperature=float(getattr(ai_config, "temperature", 0.7) or 0.7),
-                            )
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, None, fallback_model, messages)
-                        else:
-                            dummy_cfg = AIConfig(provider=fallback_provider)
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, fallback_client, fallback_model, messages)
-
-                        fb_latency = int((time.monotonic() - fb_start) * 1000)
-                        fb_raw_text = fb_ai_res.text if hasattr(fb_ai_res, "text") else (str(fb_ai_res) if fb_ai_res else "")
-                        fb_clean_text = await _process_ai_automation_and_clean_text(
-                            session,
-                            raw_text=fb_raw_text,
-                            user_id=user_id,
-                            dialogue_id=1,
-                            scope="main",
-                            topic_slug="journal",
-                            bot=bot,
-                            user_text=user_prompt,
-                            alert_metadata={"journal": f"dynamics_{days}"},
-                        )
-                        fb_payload_str = (
-                            json.dumps(fb_ai_res.raw_payload, ensure_ascii=False)
-                            if hasattr(fb_ai_res, "raw_payload") and isinstance(fb_ai_res.raw_payload, (dict, list))
-                            else str(getattr(fb_ai_res, "raw_payload", None)) if getattr(fb_ai_res, "raw_payload", None) is not None else None
-                        )
-
-                        fb_diag = {"period_days": days, **(getattr(fb_ai_res, "diagnostics", {}) or {})}
-                        fb_safe_fields = _build_safe_ai_log_fields(
-                            scenario="journal_dynamics",
-                            messages=messages,
-                            raw_request_capture=request_capture,
-                            prompt_text=user_prompt,
-                            raw_response=fb_raw_text,
-                            clean_text=fb_clean_text,
-                            provider_response_payload=fb_payload_str,
-                            http_status=getattr(fb_ai_res, "http_status", None),
-                            finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_diag,
-                            extra_capture={"period_days": days},
-                        )
-                        log_id_2 = await record_ai_attempt_log(
-                            session=session,
-                            user_id=user_id,
-                            dialogue_id=1,
-                            topic_slug="journal",
-                            request_type="journal_dynamics",
+                        dummy_cfg = AIConfig(
                             provider=fallback_provider,
-                            model=fallback_model,
-                            status="success",
-                            latency_ms=fb_latency,
-                            prompt_summary=fb_safe_fields["prompt_summary"],
-                            clean_text=fb_safe_fields["clean_text"],
-                            raw_response=fb_safe_fields["raw_response"],
-                            request_capture=fb_safe_fields["request_capture"],
-                            provider_response_payload=fb_safe_fields["provider_response_payload"],
-                            http_status=getattr(fb_ai_res, "http_status", None),
-                            finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            enforce_allowlist=not capture_raw,
+                            kie_api_key=ai_cfg_snapshot.kie_api_key,
+                            kie_base_url=ai_cfg_snapshot.kie_base_url,
+                            temperature=ai_cfg_snapshot.temperature,
+                            max_tokens=ai_cfg_snapshot.max_tokens,
                         )
-                        await session.commit()
-                        _log_ai_attempt_telemetry(
-                            scenario="journal_dynamics",
-                            user_id=user_id,
-                            request_group_id=request_group_id,
-                            attempt_no=2,
-                            attempt_role="fallback",
-                            provider=fallback_provider,
-                            model=fallback_model,
-                            latency_ms=fb_latency,
-                            status="success",
-                            diagnostics=fb_safe_fields["diagnostics"],
-                            fallback_used=True,
-                        )
-
-                        ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
-                        provider_attempts = [
-                            primary_attempt_info,
-                            {"provider": fallback_provider, "model": fallback_model, "status": "success"},
-                        ]
-                        try:
-                            await send_ai_fallback_used_alert(
-                                bot=bot,
-                                user_id=user_id,
-                                chat_id=chat_id,
-                                username=real_username,
-                                full_name=effective_name,
-                                request_type="journal_dynamics",
-                                primary_provider=primary_prov,
-                                primary_model=primary_mod,
-                                fallback_provider=fallback_provider,
-                                fallback_model=fallback_model,
-                                primary_error=safe_primary_err,
-                                ai_log_ids=ai_log_ids,
-                                provider_attempts=provider_attempts,
-                            )
-                        except Exception as alert_exc:
-                            logger.warning("Failed to dispatch journal dynamics AI fallback alert: %s", alert_exc)
-
-                        await _stop_journal_heartbeat(heartbeat_task)
-                        finalized = await finalize_journal_ai_operation_success(session, op.id, op.owner_token, fb_clean_text)
-                        if not finalized:
-                            return False, "⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости."
-                        return True, fb_clean_text
+                        fb_client_arg = None if fallback_provider == "KIE" else fallback_client
+                        ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
+                        latency_ms = int((time.monotonic() - fb_start) * 1000)
+                        raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
+                        preview_clean = extract_service_data(raw_text)[0]
+                        if not preview_clean.strip():
+                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal dynamics response")
+                        used_provider = fallback_provider
+                        used_model = fallback_model
+                        used_attempt_no = 2
+                        used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
@@ -2517,15 +3320,7 @@ async def generate_journal_dynamics_analysis(
                             error_message=safe_fb_err,
                             fallback_used=True,
                         )
-                        fb_err_fields = _build_safe_ai_log_fields(
-                            scenario="journal_dynamics",
-                            messages=messages,
-                            raw_request_capture=request_capture,
-                            prompt_text=user_prompt,
-                            extra_capture={"period_days": days},
-                        )
                         log_id_2 = await record_ai_attempt_log(
-                            session=session,
                             user_id=user_id,
                             dialogue_id=1,
                             topic_slug="journal",
@@ -2534,22 +3329,23 @@ async def generate_journal_dynamics_analysis(
                             model=fallback_model,
                             status="error",
                             latency_ms=fb_latency,
-                            prompt_summary=fb_err_fields["prompt_summary"],
+                            prompt_summary=safe_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
-                            request_capture=fb_err_fields["request_capture"],
+                            request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
                             enforce_allowlist=not capture_raw,
                         )
-                        await session.commit()
-
                         await _stop_journal_heartbeat(heartbeat_task)
-                        await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
+                        heartbeat_task = None
+                        async with async_session_maker() as fail_session:
+                            await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                        finalized_flag = True
 
                         ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
                         provider_attempts = [
@@ -2575,11 +3371,14 @@ async def generate_journal_dynamics_analysis(
                                 provider_attempts=provider_attempts,
                             )
                         except Exception as alert_exc:
-                            logger.warning("Failed to dispatch journal dynamics terminal AI alert: %s", alert_exc)
+                            logger.warning("Failed to dispatch journal dynamics terminal AI alert: %s", type(alert_exc).__name__)
                         return False, "⚠️ Не удалось сформировать анализ динамики. Попробуйте позже."
                 else:
                     await _stop_journal_heartbeat(heartbeat_task)
-                    await finalize_journal_ai_operation_failure(session, op.id, op.owner_token)
+                    heartbeat_task = None
+                    async with async_session_maker() as fail_session:
+                        await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                    finalized_flag = True
 
                     ai_log_ids = [log_id_1] if log_id_1 is not None else []
                     provider_attempts = [primary_attempt_info]
@@ -2592,8 +3391,8 @@ async def generate_journal_dynamics_analysis(
                             full_name=effective_name,
                             primary_provider=primary_prov,
                             primary_model=primary_mod,
-                            fallback_provider="none",
-                            fallback_model="none",
+                            fallback_provider=None,
+                            fallback_model=None,
                             error_message=safe_primary_err,
                             details="Fallback is disabled or not configured",
                             ai_log_ids=ai_log_ids,
@@ -2603,8 +3402,140 @@ async def generate_journal_dynamics_analysis(
                             provider_attempts=provider_attempts,
                         )
                     except Exception as alert_exc:
-                        logger.warning("Failed to dispatch journal dynamics terminal AI alert: %s", alert_exc)
+                        logger.warning("Failed to dispatch journal dynamics terminal AI alert: %s", type(alert_exc).__name__)
                     return False, "⚠️ Не удалось сформировать анализ динамики. Попробуйте позже."
+
+            # Phase 3: Post-LLM processing & finalization in short DB session (OUTSIDE fallback try/except!)
+            payload_str = (
+                json.dumps(ai_res.raw_payload, ensure_ascii=False)
+                if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
+                else str(getattr(ai_res, "raw_payload", None)) if getattr(ai_res, "raw_payload", None) is not None else None
+            )
+            res_diag = {"period_days": days, **(getattr(ai_res, "diagnostics", {}) or {})}
+
+            async with async_session_maker() as post_session:
+                clean_text = await _process_ai_automation_and_clean_text(
+                    post_session,
+                    raw_text=raw_text,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="main",
+                    topic_slug="journal",
+                    bot=bot,
+                    user_text=user_prompt,
+                    alert_metadata={"journal": f"dynamics_{days}"},
+                )
+                safe_fields = _build_safe_ai_log_fields(
+                    scenario="journal_dynamics",
+                    messages=messages,
+                    raw_request_capture=request_capture,
+                    prompt_text=user_prompt,
+                    raw_response=raw_text,
+                    clean_text=clean_text,
+                    provider_response_payload=payload_str,
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=res_diag,
+                    extra_capture={"period_days": days},
+                )
+                log_id_ok = await record_ai_attempt_log(
+                    session=post_session,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    topic_slug="journal",
+                    request_type="journal_dynamics",
+                    provider=used_provider,
+                    model=used_model,
+                    status="success",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_fields["prompt_summary"],
+                    clean_text=safe_fields["clean_text"],
+                    raw_response=safe_fields["raw_response"],
+                    request_capture=safe_fields["request_capture"],
+                    provider_response_payload=safe_fields["provider_response_payload"],
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=safe_fields["diagnostics"],
+                    request_group_id=request_group_id,
+                    attempt_no=used_attempt_no,
+                    attempt_role=used_role,
+                    enforce_allowlist=not capture_raw,
+                )
+                await post_session.commit()
+
+                await _stop_journal_heartbeat(heartbeat_task)
+                heartbeat_task = None
+                finalized = await finalize_journal_ai_operation_success(
+                    post_session, op_id, op_owner_token, clean_text
+                )
+                finalized_flag = True
+
+            _log_ai_attempt_telemetry(
+                scenario="journal_dynamics",
+                user_id=user_id,
+                request_group_id=request_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                provider=used_provider,
+                model=used_model,
+                latency_ms=latency_ms,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(used_role == "fallback"),
+            )
+            if used_role == "fallback" and primary_attempt_info is not None:
+                ai_log_ids = [i for i in (log_id_1, log_id_ok) if i is not None]
+                provider_attempts = [
+                    primary_attempt_info,
+                    {"provider": used_provider, "model": used_model, "status": "success"},
+                ]
+                try:
+                    await send_ai_fallback_used_alert(
+                        bot=bot,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        username=real_username,
+                        full_name=effective_name,
+                        request_type="journal_dynamics",
+                        primary_provider=primary_prov,
+                        primary_model=primary_mod,
+                        fallback_provider=used_provider,
+                        fallback_model=used_model,
+                        primary_error=safe_primary_err,
+                        ai_log_ids=ai_log_ids,
+                        provider_attempts=provider_attempts,
+                    )
+                except Exception as alert_exc:
+                    logger.warning("Failed to dispatch journal dynamics AI fallback alert: %s", type(alert_exc).__name__)
+            else:
+                try:
+                    await send_ai_service_recovered_alert(
+                        bot=bot,
+                        provider=used_provider,
+                        model=used_model,
+                        request_type="journal_dynamics",
+                    )
+                except Exception:
+                    pass
+
+            if not finalized:
+                return False, "⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости."
+            return True, clean_text
+    except BaseException:
+        if not finalized_flag and op_id is not None and op_owner_token is not None:
+            try:
+                async with async_session_maker() as cleanup_session:
+                    await finalize_journal_ai_operation_failure(cleanup_session, op_id, op_owner_token)
+            except Exception:
+                pass
+        raise
+    finally:
+        await _stop_journal_heartbeat(heartbeat_task)
+        await _close_ai_client(chat_client)
+        if embedding_client is not chat_client:
+            await _close_ai_client(embedding_client)
+        await _close_ai_client(fallback_client)
+        _ACTIVE_JOURNAL_OPS.discard(active_guard_key)
 
 
 @dataclass
@@ -2625,7 +3556,7 @@ async def generate_journal_quick_note_analysis(
     - Enforces User.is_blocked and QuickNote ownership before billing;
     - Uses JournalAiOperation for concurrency/replay deduplication, atomic token debit,
       lease heartbeat, and atomic token refund on any generation failure;
-    - Returns structured QuickNoteAiResult (never relies on text-prefix heuristics).
+    - Lazily prepares fallback client, narrows fallback try/except to LLM, closes all HTTP clients.
     """
     from ai_dialogue_service import build_ai_user_profile_context
     from database import JournalAiOperation, QuickNote
@@ -2638,138 +3569,147 @@ async def generate_journal_quick_note_analysis(
     )
     from time_utils import msk_now
 
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        if not user:
-            return QuickNoteAiResult(status="not_found", text="⚠️ Пользователь не найден.")
-        if user.is_blocked:
-            return QuickNoteAiResult(status="blocked", text="⛔️ Ты заблокирован(а) администратором.")
+    embedding_client = None
+    chat_client = None
+    fallback_client = None
+    heartbeat_task: Optional[asyncio.Task] = None
+    op_id: Optional[int] = None
+    op_owner_token: Optional[str] = None
+    finalized_flag = False
 
-        note = await session.scalar(
-            select(QuickNote).where(QuickNote.id == note_id, QuickNote.user_id == user_id)
-        )
-        if note is None or not (note.text or "").strip():
-            return QuickNoteAiResult(status="not_found", text="⚠️ Запись не найдена.")
-        note_text = note.text.strip()
+    try:
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            if not user:
+                return QuickNoteAiResult(status="not_found", text="⚠️ Пользователь не найден.")
+            if user.is_blocked:
+                return QuickNoteAiResult(status="blocked", text="⛔️ Ты заблокирован(а) администратором.")
 
-        await _apply_crisis_marker_protection(
-            session,
-            user_id=user_id,
-            user_text=note_text,
-            bot=bot,
-            dialogue_id=1,
-            scope="topic",
-            topic_slug="journal_note",
-            alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
-        )
-
-        topic = await session.scalar(
-            select(Topic)
-            .where(Topic.slug == "journal_note")
-            .options(selectinload(Topic.knowledge_base_files))
-        )
-        effective_topic_slug = "journal_note" if topic is not None else "journal"
-
-        now = msk_now()
-        key_prefix = f"quick_note_ai:{note_id}:"
-        existing_ops = (
-            await session.scalars(
-                select(JournalAiOperation)
-                .where(
-                    JournalAiOperation.user_id == user_id,
-                    JournalAiOperation.operation_type == "quick_note_ai",
-                    JournalAiOperation.operation_key.like(f"{key_prefix}%"),
-                )
-                .order_by(JournalAiOperation.id.asc())
+            note = await session.scalar(
+                select(QuickNote).where(QuickNote.id == note_id, QuickNote.user_id == user_id)
             )
-        ).all()
+            if note is None or not (note.text or "").strip():
+                return QuickNoteAiResult(status="not_found", text="⚠️ Запись не найдена.")
+            note_text = note.text.strip()
 
-        for old_op in existing_ops:
-            if old_op.status == "running" and old_op.lease_until and old_op.lease_until <= now:
-                await finalize_journal_ai_operation_failure(session, old_op.id, old_op.owner_token)
-                await session.refresh(old_op)
+            await _apply_crisis_marker_protection(
+                session,
+                user_id=user_id,
+                user_text=note_text,
+                bot=bot,
+                dialogue_id=1,
+                scope="topic",
+                topic_slug="journal_note",
+                alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
+            )
 
-        for old_op in reversed(existing_ops):
-            if old_op.status == "succeeded" and old_op.result_text and old_op.result_text.strip():
-                return QuickNoteAiResult(status="succeeded", text=old_op.result_text, cached=True)
-            if old_op.status == "running" and (old_op.lease_until is None or old_op.lease_until > now):
+            topic = await session.scalar(
+                select(Topic)
+                .where(Topic.slug == "journal_note")
+                .options(selectinload(Topic.knowledge_base_files))
+            )
+            effective_topic_slug = "journal_note" if topic is not None else "journal"
+
+            now = msk_now()
+            key_prefix = f"quick_note_ai:{note_id}:"
+            existing_ops = (
+                await session.scalars(
+                    select(JournalAiOperation)
+                    .where(
+                        JournalAiOperation.user_id == user_id,
+                        JournalAiOperation.operation_type == "quick_note_ai",
+                        JournalAiOperation.operation_key.like(f"{key_prefix}%"),
+                    )
+                    .order_by(JournalAiOperation.id.asc())
+                )
+            ).all()
+
+            for old_op in existing_ops:
+                if old_op.status == "running" and old_op.lease_until and old_op.lease_until <= now:
+                    await finalize_journal_ai_operation_failure(session, old_op.id, old_op.owner_token)
+                    await session.refresh(old_op)
+
+            for old_op in reversed(existing_ops):
+                if old_op.status == "succeeded" and old_op.result_text and old_op.result_text.strip():
+                    return QuickNoteAiResult(status="succeeded", text=old_op.result_text, cached=True)
+                if old_op.status == "running" and (old_op.lease_until is None or old_op.lease_until > now):
+                    return QuickNoteAiResult(
+                        status="already_running",
+                        text="⏳ Разбор этой записи уже формируется, подожди немного.",
+                    )
+
+            failed_count = sum(1 for old_op in existing_ops if old_op.status == "failed")
+            op_key = f"quick_note_ai:{note_id}:{failed_count + 1}"
+
+            try:
+                op, won = await initiate_journal_ai_operation(
+                    session=session,
+                    operation_key=op_key,
+                    user_id=user_id,
+                    operation_type="quick_note_ai",
+                    entry_id=None,
+                    topic_slug=effective_topic_slug,
+                )
+            except InsufficientTokensError:
+                return QuickNoteAiResult(
+                    status="insufficient_tokens",
+                    text="❌ Недостаточно токенов для разбора записи.",
+                )
+            except PermissionError:
+                return QuickNoteAiResult(
+                    status="blocked",
+                    text="⛔️ Ты заблокирован(а) администратором.",
+                )
+
+            if not won or op is None:
+                if op is not None and op.status == "succeeded" and op.result_text and op.result_text.strip():
+                    return QuickNoteAiResult(status="succeeded", text=op.result_text, cached=True)
                 return QuickNoteAiResult(
                     status="already_running",
                     text="⏳ Разбор этой записи уже формируется, подожди немного.",
                 )
 
-        failed_count = sum(1 for old_op in existing_ops if old_op.status == "failed")
-        op_key = f"quick_note_ai:{note_id}:{failed_count + 1}"
+            op_id = op.id
+            op_owner_token = op.owner_token
 
-        try:
-            op, won = await initiate_journal_ai_operation(
-                session=session,
-                operation_key=op_key,
-                user_id=user_id,
-                operation_type="quick_note_ai",
-                entry_id=None,
-                topic_slug=effective_topic_slug,
+            ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
+            if error_text:
+                prov_label = normalize_provider(ai_config.provider) if ai_config else "unknown"
+                await _record_and_alert_config_error(
+                    bot=bot,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    request_type="journal_note",
+                    provider=prov_label,
+                    model=model_name,
+                    error_text=error_text,
+                    topic_slug="journal_note",
+                    dialogue_id=1,
+                )
+                await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
+                finalized_flag = True
+                return QuickNoteAiResult(
+                    status="failed",
+                    text="⚠️ Сервис ИИ временно недоступен из-за настроек. Администратор уже в курсе, попробуй позже.",
+                )
+
+            sys_prompt = (
+                topic.system_prompt
+                if (topic and topic.system_prompt and topic.system_prompt.strip())
+                else JOURNAL_NOTE_DEFAULT_PROMPT
             )
-        except InsufficientTokensError:
-            return QuickNoteAiResult(
-                status="insufficient_tokens",
-                text="❌ Недостаточно токенов для разбора записи.",
-            )
-        except PermissionError:
-            return QuickNoteAiResult(
-                status="blocked",
-                text="⛔️ Ты заблокирован(а) администратором.",
-            )
+            docs_ids = [f.id for f in topic.knowledge_base_files] if topic else []
+            profile_context = build_ai_user_profile_context(user)
+            real_username = getattr(user, "username", None)
+            effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
+            primary_prov = normalize_provider(ai_config.provider)
+            primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
+            ai_cfg_snapshot = _snapshot_ai_config(ai_config)
 
-        if not won or op is None:
-            if op is not None and op.status == "succeeded" and op.result_text and op.result_text.strip():
-                return QuickNoteAiResult(status="succeeded", text=op.result_text, cached=True)
-            return QuickNoteAiResult(
-                status="already_running",
-                text="⏳ Разбор этой записи уже формируется, подожди немного.",
-            )
+        heartbeat_task = asyncio.create_task(run_lease_heartbeat(op_id, op_owner_token))
+        request_group_id = uuid.uuid4().hex[:12]
+        capture_raw = should_capture_ai_log_content()
 
-        op_id = op.id
-        op_owner_token = op.owner_token
-
-        ai_config, embedding_client, chat_client, model_name, error_text = await _prepare_clients(session)
-        if error_text:
-            await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
-            return QuickNoteAiResult(status="failed", text=error_text)
-
-        sys_prompt = (
-            topic.system_prompt
-            if (topic and topic.system_prompt and topic.system_prompt.strip())
-            else JOURNAL_NOTE_DEFAULT_PROMPT
-        )
-        docs_ids = [f.id for f in topic.knowledge_base_files] if topic else []
-        profile_context = build_ai_user_profile_context(user)
-        real_username = getattr(user, "username", None)
-        effective_name = (getattr(user, "name", None) or getattr(user, "first_name", None) or "пользователь").strip()
-        primary_prov = normalize_provider(ai_config.provider)
-        primary_mod = model_name or DEFAULT_PROVIDER_MODELS.get(primary_prov, "unknown")
-        fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(ai_config)
-        ai_cfg_snapshot = AIConfig(
-            provider=ai_config.provider,
-            openai_api_key=ai_config.openai_api_key,
-            openai_model=ai_config.openai_model,
-            deepseek_api_key=ai_config.deepseek_api_key,
-            deepseek_model=ai_config.deepseek_model,
-            kie_api_key=ai_config.kie_api_key,
-            kie_base_url=ai_config.kie_base_url,
-            kie_model=ai_config.kie_model,
-            openrouter_api_key=ai_config.openrouter_api_key,
-            openrouter_model=ai_config.openrouter_model,
-            temperature=float(getattr(ai_config, "temperature", 0.7) or 0.7),
-            allow_fallback=bool(getattr(ai_config, "allow_fallback", False)),
-            fallback_provider=getattr(ai_config, "fallback_provider", None),
-            fallback_model=getattr(ai_config, "fallback_model", None),
-        )
-
-    heartbeat_task = asyncio.create_task(run_lease_heartbeat(op_id, op_owner_token))
-    request_group_id = uuid.uuid4().hex[:12]
-
-    try:
         rag_context = ""
         if docs_ids and embedding_client:
             try:
@@ -2783,7 +3723,7 @@ async def generate_journal_quick_note_analysis(
                         "Если в базе нет ответа, отвечай, опираясь на свои знания, но придерживайся роли."
                     )
             except Exception as rag_exc:
-                logger.warning("Quick note RAG lookup failed for note_id=%s: %s", note_id, rag_exc)
+                logger.warning("Quick note RAG lookup failed for note_id=%s: %s", note_id, type(rag_exc).__name__)
 
         full_system = sys_prompt
         if profile_context:
@@ -2798,8 +3738,17 @@ async def generate_journal_quick_note_analysis(
         ]
         request_capture = {"quick_note_id": note_id, "messages": messages}
 
+        used_provider = primary_prov
+        used_model = primary_mod
+        used_attempt_no = 1
+        used_role = "primary"
+        log_id_1: Optional[int] = None
+        safe_primary_err: Optional[str] = None
+        primary_attempt_info: Optional[Dict[str, Any]] = None
+
         async with ai_typing_action(bot, chat_id):
             start_ts = time.monotonic()
+            # Narrow try/except wrapping ONLY the LLM invocation and non-empty check
             try:
                 logger.info(
                     "Quick note AI request: op_id=%s user_id=%s note_id=%s prov=%s",
@@ -2810,100 +3759,14 @@ async def generate_journal_quick_note_analysis(
                 )
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = (
-                    ai_res
-                    if isinstance(ai_res, str)
-                    else (getattr(ai_res, "text", "") or "")
-                )
-
-                payload_str = (
-                    json.dumps(ai_res.raw_payload, ensure_ascii=False)
-                    if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
-                    else str(getattr(ai_res, "raw_payload", None))
-                    if getattr(ai_res, "raw_payload", None) is not None
-                    else None
-                )
-
-                async with async_session_maker() as session:
-                    clean_text = await _process_ai_automation_and_clean_text(
-                        session,
-                        raw_text=raw_text,
-                        user_id=user_id,
-                        dialogue_id=1,
-                        scope="topic",
-                        topic_slug="journal_note",
-                        bot=bot,
-                        user_text=note_text,
-                        alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
-                    )
-                    if not clean_text or not clean_text.strip():
-                        raise ValueError("Empty AI response text for quick note")
-                    qn_diag = {"quick_note_id": note_id, **(getattr(ai_res, "diagnostics", {}) or {})}
-                    safe_fields = _build_safe_ai_log_fields(
-                        scenario="journal_note",
-                        messages=messages,
-                        raw_request_capture=request_capture,
-                        prompt_text=note_text,
-                        raw_response=raw_text,
-                        clean_text=clean_text,
-                        provider_response_payload=payload_str,
-                        http_status=getattr(ai_res, "http_status", None),
-                        finish_reason=getattr(ai_res, "finish_reason", None),
-                        diagnostics=qn_diag,
-                        extra_capture={"quick_note_id": note_id},
-                    )
-                    await record_ai_attempt_log(
-                        session=session,
-                        user_id=user_id,
-                        dialogue_id=1,
-                        topic_slug="journal_note",
-                        request_type="journal_note",
-                        provider=primary_prov,
-                        model=primary_mod,
-                        status="success",
-                        latency_ms=latency_ms,
-                        prompt_summary=safe_fields["prompt_summary"],
-                        clean_text=safe_fields["clean_text"],
-                        raw_response=safe_fields["raw_response"],
-                        request_capture=safe_fields["request_capture"],
-                        provider_response_payload=safe_fields["provider_response_payload"],
-                        http_status=getattr(ai_res, "http_status", None),
-                        finish_reason=getattr(ai_res, "finish_reason", None),
-                        diagnostics=safe_fields["diagnostics"],
-                        request_group_id=request_group_id,
-                        attempt_no=1,
-                        attempt_role="primary",
-                        enforce_allowlist=not should_capture_ai_log_content(),
-                    )
-                    await session.commit()
-                    _log_ai_attempt_telemetry(
-                        scenario="journal_note",
-                        user_id=user_id,
-                        request_group_id=request_group_id,
-                        attempt_no=1,
-                        attempt_role="primary",
-                        provider=primary_prov,
-                        model=primary_mod,
-                        latency_ms=latency_ms,
-                        status="success",
-                        diagnostics=safe_fields["diagnostics"],
-                    )
-                    await _stop_journal_heartbeat(heartbeat_task)
-                    finalized = await finalize_journal_ai_operation_success(
-                        session, op_id, op_owner_token, clean_text
-                    )
-                    if not finalized:
-                        return QuickNoteAiResult(
-                            status="failed",
-                            text="⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости.",
-                        )
-                    return QuickNoteAiResult(status="succeeded", text=clean_text, cached=False)
-
+                raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                preview_clean = extract_service_data(raw_text)[0]
+                if not preview_clean.strip():
+                    raise EmptyAIResponseError("Empty AI response text for quick note")
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
-                capture_raw = should_capture_ai_log_content()
                 safe_primary_err = build_safe_error_summary(
                     e,
                     error_classification=primary_cls,
@@ -2939,30 +3802,27 @@ async def generate_journal_quick_note_analysis(
                     prompt_text=note_text,
                     extra_capture={"quick_note_id": note_id},
                 )
-                async with async_session_maker() as session:
-                    log_id_1 = await record_ai_attempt_log(
-                        session=session,
-                        user_id=user_id,
-                        dialogue_id=1,
-                        topic_slug="journal_note",
-                        request_type="journal_note",
-                        provider=primary_prov,
-                        model=primary_mod,
-                        status="error",
-                        latency_ms=latency_ms,
-                        prompt_summary=safe_err_fields["prompt_summary"],
-                        error_type=type(e).__name__,
-                        error_message=safe_primary_err,
-                        error_classification=primary_cls,
-                        http_status=primary_http,
-                        request_capture=safe_err_fields["request_capture"],
-                        diagnostics=safe_primary_diag,
-                        request_group_id=request_group_id,
-                        attempt_no=1,
-                        attempt_role="primary",
-                        enforce_allowlist=not capture_raw,
-                    )
-                    await session.commit()
+                log_id_1 = await record_ai_attempt_log(
+                    user_id=user_id,
+                    dialogue_id=1,
+                    topic_slug="journal_note",
+                    request_type="journal_note",
+                    provider=primary_prov,
+                    model=primary_mod,
+                    status="error",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_err_fields["prompt_summary"],
+                    error_type=type(e).__name__,
+                    error_message=safe_primary_err,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    request_capture=safe_err_fields["request_capture"],
+                    diagnostics=safe_primary_diag,
+                    request_group_id=request_group_id,
+                    attempt_no=1,
+                    attempt_role="primary",
+                    enforce_allowlist=not capture_raw,
+                )
 
                 primary_attempt_info = {
                     "provider": primary_prov,
@@ -2970,6 +3830,13 @@ async def generate_journal_quick_note_analysis(
                     "status": "error",
                     "classification": primary_cls,
                 }
+
+                # Lazily prepare fallback client ONLY after primary failure
+                fallback_provider, fallback_model, fallback_client = _prepare_fallback_client(
+                    ai_cfg_snapshot,
+                    primary_provider=primary_prov,
+                    primary_model=primary_mod,
+                )
 
                 if fallback_client and fallback_provider:
                     fb_start = time.monotonic()
@@ -2979,134 +3846,24 @@ async def generate_journal_quick_note_analysis(
                             fallback_provider,
                             fallback_model,
                         )
-                        if fallback_provider == "KIE":
-                            dummy_cfg = AIConfig(
-                                provider="KIE",
-                                kie_api_key=ai_cfg_snapshot.kie_api_key,
-                                kie_base_url=ai_cfg_snapshot.kie_base_url,
-                                temperature=ai_cfg_snapshot.temperature,
-                            )
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, None, fallback_model, messages)
-                        else:
-                            dummy_cfg = AIConfig(provider=fallback_provider, temperature=ai_cfg_snapshot.temperature)
-                            fb_ai_res = await _generate_chat_response(dummy_cfg, fallback_client, fallback_model, messages)
-
-                        fb_latency = int((time.monotonic() - fb_start) * 1000)
-                        fb_raw_text = (
-                            fb_ai_res
-                            if isinstance(fb_ai_res, str)
-                            else (getattr(fb_ai_res, "text", "") or "")
+                        dummy_cfg = AIConfig(
+                            provider=fallback_provider,
+                            kie_api_key=ai_cfg_snapshot.kie_api_key,
+                            kie_base_url=ai_cfg_snapshot.kie_base_url,
+                            temperature=ai_cfg_snapshot.temperature,
+                            max_tokens=ai_cfg_snapshot.max_tokens,
                         )
-
-                        fb_payload_str = (
-                            json.dumps(fb_ai_res.raw_payload, ensure_ascii=False)
-                            if hasattr(fb_ai_res, "raw_payload") and isinstance(fb_ai_res.raw_payload, (dict, list))
-                            else str(getattr(fb_ai_res, "raw_payload", None))
-                            if getattr(fb_ai_res, "raw_payload", None) is not None
-                            else None
-                        )
-
-                        async with async_session_maker() as session:
-                            fb_clean_text = await _process_ai_automation_and_clean_text(
-                                session,
-                                raw_text=fb_raw_text,
-                                user_id=user_id,
-                                dialogue_id=1,
-                                scope="topic",
-                                topic_slug="journal_note",
-                                bot=bot,
-                                user_text=note_text,
-                                alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
-                            )
-                            if not fb_clean_text or not fb_clean_text.strip():
-                                raise ValueError("Empty AI fallback response text for quick note")
-                            fb_qn_diag = {"quick_note_id": note_id, **(getattr(fb_ai_res, "diagnostics", {}) or {})}
-                            fb_safe_fields = _build_safe_ai_log_fields(
-                                scenario="journal_note",
-                                messages=messages,
-                                raw_request_capture=request_capture,
-                                prompt_text=note_text,
-                                raw_response=fb_raw_text,
-                                clean_text=fb_clean_text,
-                                provider_response_payload=fb_payload_str,
-                                http_status=getattr(fb_ai_res, "http_status", None),
-                                finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                                diagnostics=fb_qn_diag,
-                                extra_capture={"quick_note_id": note_id},
-                            )
-                            log_id_2 = await record_ai_attempt_log(
-                                session=session,
-                                user_id=user_id,
-                                dialogue_id=1,
-                                topic_slug="journal_note",
-                                request_type="journal_note",
-                                provider=fallback_provider,
-                                model=fallback_model,
-                                status="success",
-                                latency_ms=fb_latency,
-                                prompt_summary=fb_safe_fields["prompt_summary"],
-                                clean_text=fb_safe_fields["clean_text"],
-                                raw_response=fb_safe_fields["raw_response"],
-                                request_capture=fb_safe_fields["request_capture"],
-                                provider_response_payload=fb_safe_fields["provider_response_payload"],
-                                http_status=getattr(fb_ai_res, "http_status", None),
-                                finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                                diagnostics=fb_safe_fields["diagnostics"],
-                                request_group_id=request_group_id,
-                                attempt_no=2,
-                                attempt_role="fallback",
-                                enforce_allowlist=not capture_raw,
-                            )
-                            await session.commit()
-                            _log_ai_attempt_telemetry(
-                                scenario="journal_note",
-                                user_id=user_id,
-                                request_group_id=request_group_id,
-                                attempt_no=2,
-                                attempt_role="fallback",
-                                provider=fallback_provider,
-                                model=fallback_model,
-                                latency_ms=fb_latency,
-                                status="success",
-                                diagnostics=fb_safe_fields["diagnostics"],
-                                fallback_used=True,
-                            )
-                            await _stop_journal_heartbeat(heartbeat_task)
-                            finalized = await finalize_journal_ai_operation_success(
-                                session, op_id, op_owner_token, fb_clean_text
-                            )
-
-                        ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
-                        provider_attempts = [
-                            primary_attempt_info,
-                            {"provider": fallback_provider, "model": fallback_model, "status": "success"},
-                        ]
-                        try:
-                            await send_ai_fallback_used_alert(
-                                bot=bot,
-                                user_id=user_id,
-                                chat_id=chat_id,
-                                username=real_username,
-                                full_name=effective_name,
-                                request_type="journal_note",
-                                primary_provider=primary_prov,
-                                primary_model=primary_mod,
-                                fallback_provider=fallback_provider,
-                                fallback_model=fallback_model,
-                                primary_error=safe_primary_err,
-                                ai_log_ids=ai_log_ids,
-                                provider_attempts=provider_attempts,
-                            )
-                        except Exception as alert_exc:
-                            logger.warning("Failed to dispatch quick note AI fallback alert: %s", alert_exc)
-
-                        if not finalized:
-                            return QuickNoteAiResult(
-                                status="failed",
-                                text="⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости.",
-                            )
-                        return QuickNoteAiResult(status="succeeded", text=fb_clean_text, cached=False)
-
+                        fb_client_arg = None if fallback_provider == "KIE" else fallback_client
+                        ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
+                        latency_ms = int((time.monotonic() - fb_start) * 1000)
+                        raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+                        preview_clean = extract_service_data(raw_text)[0]
+                        if not preview_clean.strip():
+                            raise EmptyAIResponseError("Empty AI fallback response text for quick note")
+                        used_provider = fallback_provider
+                        used_model = fallback_model
+                        used_attempt_no = 2
+                        used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
@@ -3140,39 +3897,32 @@ async def generate_journal_quick_note_analysis(
                             error_message=safe_fb_err,
                             fallback_used=True,
                         )
-                        fb_err_fields = _build_safe_ai_log_fields(
-                            scenario="journal_note",
-                            messages=messages,
-                            raw_request_capture=request_capture,
-                            prompt_text=note_text,
-                            extra_capture={"quick_note_id": note_id},
+                        log_id_2 = await record_ai_attempt_log(
+                            user_id=user_id,
+                            dialogue_id=1,
+                            topic_slug="journal_note",
+                            request_type="journal_note",
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            status="error",
+                            latency_ms=fb_latency,
+                            prompt_summary=safe_err_fields["prompt_summary"],
+                            error_type=type(fb_err).__name__,
+                            error_message=safe_fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            request_capture=safe_err_fields["request_capture"],
+                            diagnostics=safe_fb_diag,
+                            request_group_id=request_group_id,
+                            attempt_no=2,
+                            attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
-                        async with async_session_maker() as session:
-                            log_id_2 = await record_ai_attempt_log(
-                                session=session,
-                                user_id=user_id,
-                                dialogue_id=1,
-                                topic_slug="journal_note",
-                                request_type="journal_note",
-                                provider=fallback_provider,
-                                model=fallback_model,
-                                status="error",
-                                latency_ms=fb_latency,
-                                prompt_summary=fb_err_fields["prompt_summary"],
-                                error_type=type(fb_err).__name__,
-                                error_message=safe_fb_err,
-                                error_classification=fb_cls,
-                                http_status=fb_http,
-                                request_capture=fb_err_fields["request_capture"],
-                                diagnostics=safe_fb_diag,
-                                request_group_id=request_group_id,
-                                attempt_no=2,
-                                attempt_role="fallback",
-                                enforce_allowlist=not capture_raw,
-                            )
-                            await session.commit()
-                            await _stop_journal_heartbeat(heartbeat_task)
-                            await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
+                        await _stop_journal_heartbeat(heartbeat_task)
+                        heartbeat_task = None
+                        async with async_session_maker() as fail_session:
+                            await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                        finalized_flag = True
 
                         ai_log_ids = [i for i in (log_id_1, log_id_2) if i is not None]
                         provider_attempts = [
@@ -3198,48 +3948,177 @@ async def generate_journal_quick_note_analysis(
                                 provider_attempts=provider_attempts,
                             )
                         except Exception as alert_exc:
-                            logger.warning("Failed to dispatch quick note terminal AI alert: %s", alert_exc)
+                            logger.warning("Failed to dispatch quick note terminal AI alert: %s", type(alert_exc).__name__)
                         return QuickNoteAiResult(
                             status="failed",
                             text="⚠️ Не удалось разобрать запись сейчас. Попробуй повторить запрос чуть позже.",
                         )
+                else:
+                    await _stop_journal_heartbeat(heartbeat_task)
+                    heartbeat_task = None
+                    async with async_session_maker() as fail_session:
+                        await finalize_journal_ai_operation_failure(fail_session, op_id, op_owner_token)
+                    finalized_flag = True
 
+                    ai_log_ids = [log_id_1] if log_id_1 is not None else []
+                    provider_attempts = [primary_attempt_info]
+                    try:
+                        await send_terminal_ai_failure_alert(
+                            bot=bot,
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            username=real_username,
+                            full_name=effective_name,
+                            primary_provider=primary_prov,
+                            primary_model=primary_mod,
+                            fallback_provider=None,
+                            fallback_model=None,
+                            error_message=safe_primary_err,
+                            details="Fallback is disabled or not configured",
+                            ai_log_ids=ai_log_ids,
+                            exception=e,
+                            classification=primary_cls,
+                            request_type="journal_note",
+                            provider_attempts=provider_attempts,
+                        )
+                    except Exception as alert_exc:
+                        logger.warning("Failed to dispatch quick note terminal AI alert: %s", type(alert_exc).__name__)
+                    return QuickNoteAiResult(
+                        status="failed",
+                        text="⚠️ Не удалось разобрать запись сейчас. Попробуй повторить запрос чуть позже.",
+                    )
+
+            # Phase 3: Post-LLM processing & finalization (OUTSIDE fallback try/except!)
+            payload_str = (
+                json.dumps(ai_res.raw_payload, ensure_ascii=False)
+                if hasattr(ai_res, "raw_payload") and isinstance(ai_res.raw_payload, (dict, list))
+                else str(getattr(ai_res, "raw_payload", None))
+                if getattr(ai_res, "raw_payload", None) is not None
+                else None
+            )
+            qn_diag = {"quick_note_id": note_id, **(getattr(ai_res, "diagnostics", {}) or {})}
+
+            async with async_session_maker() as post_session:
+                clean_text = await _process_ai_automation_and_clean_text(
+                    post_session,
+                    raw_text=raw_text,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="topic",
+                    topic_slug="journal_note",
+                    bot=bot,
+                    user_text=note_text,
+                    alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
+                )
+                safe_fields = _build_safe_ai_log_fields(
+                    scenario="journal_note",
+                    messages=messages,
+                    raw_request_capture=request_capture,
+                    prompt_text=note_text,
+                    raw_response=raw_text,
+                    clean_text=clean_text,
+                    provider_response_payload=payload_str,
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=qn_diag,
+                    extra_capture={"quick_note_id": note_id},
+                )
+                log_id_ok = await record_ai_attempt_log(
+                    session=post_session,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    topic_slug="journal_note",
+                    request_type="journal_note",
+                    provider=used_provider,
+                    model=used_model,
+                    status="success",
+                    latency_ms=latency_ms,
+                    prompt_summary=safe_fields["prompt_summary"],
+                    clean_text=safe_fields["clean_text"],
+                    raw_response=safe_fields["raw_response"],
+                    request_capture=safe_fields["request_capture"],
+                    provider_response_payload=safe_fields["provider_response_payload"],
+                    http_status=getattr(ai_res, "http_status", None),
+                    finish_reason=getattr(ai_res, "finish_reason", None),
+                    diagnostics=safe_fields["diagnostics"],
+                    request_group_id=request_group_id,
+                    attempt_no=used_attempt_no,
+                    attempt_role=used_role,
+                    enforce_allowlist=not capture_raw,
+                )
+                await post_session.commit()
                 await _stop_journal_heartbeat(heartbeat_task)
-                async with async_session_maker() as session:
-                    await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
+                heartbeat_task = None
+                finalized = await finalize_journal_ai_operation_success(
+                    post_session, op_id, op_owner_token, clean_text
+                )
+                finalized_flag = True
 
-                ai_log_ids = [log_id_1] if log_id_1 is not None else []
-                provider_attempts = [primary_attempt_info]
+            _log_ai_attempt_telemetry(
+                scenario="journal_note",
+                user_id=user_id,
+                request_group_id=request_group_id,
+                attempt_no=used_attempt_no,
+                attempt_role=used_role,
+                provider=used_provider,
+                model=used_model,
+                latency_ms=latency_ms,
+                status="success",
+                diagnostics=safe_fields["diagnostics"],
+                fallback_used=(used_role == "fallback"),
+            )
+            if used_role == "fallback" and primary_attempt_info is not None:
+                ai_log_ids = [i for i in (log_id_1, log_id_ok) if i is not None]
+                provider_attempts = [
+                    primary_attempt_info,
+                    {"provider": used_provider, "model": used_model, "status": "success"},
+                ]
                 try:
-                    await send_terminal_ai_failure_alert(
+                    await send_ai_fallback_used_alert(
                         bot=bot,
                         user_id=user_id,
                         chat_id=chat_id,
                         username=real_username,
                         full_name=effective_name,
+                        request_type="journal_note",
                         primary_provider=primary_prov,
                         primary_model=primary_mod,
-                        fallback_provider="none",
-                        fallback_model="none",
-                        error_message=safe_primary_err,
-                        details="Fallback is disabled or not configured",
+                        fallback_provider=used_provider,
+                        fallback_model=used_model,
+                        primary_error=safe_primary_err,
                         ai_log_ids=ai_log_ids,
-                        exception=e,
-                        classification=primary_cls,
-                        request_type="journal_note",
                         provider_attempts=provider_attempts,
                     )
                 except Exception as alert_exc:
-                    logger.warning("Failed to dispatch quick note terminal AI alert: %s", alert_exc)
+                    logger.warning("Failed to dispatch quick note AI fallback alert: %s", type(alert_exc).__name__)
+            else:
+                try:
+                    await send_ai_service_recovered_alert(
+                        bot=bot,
+                        provider=used_provider,
+                        model=used_model,
+                        request_type="journal_note",
+                    )
+                except Exception:
+                    pass
+
+            if not finalized:
                 return QuickNoteAiResult(
                     status="failed",
-                    text="⚠️ Не удалось разобрать запись сейчас. Попробуй повторить запрос чуть позже.",
+                    text="⚠️ Запрос уже завершён или был восстановлен после сбоя. Повтори действие при необходимости.",
                 )
+            return QuickNoteAiResult(status="succeeded", text=clean_text, cached=False)
     except BaseException:
-        await _stop_journal_heartbeat(heartbeat_task)
-        try:
-            async with async_session_maker() as session:
-                await finalize_journal_ai_operation_failure(session, op_id, op_owner_token)
-        except Exception:
-            pass
+        if not finalized_flag and op_id is not None and op_owner_token is not None:
+            try:
+                async with async_session_maker() as cleanup_session:
+                    await finalize_journal_ai_operation_failure(cleanup_session, op_id, op_owner_token)
+            except Exception:
+                pass
         raise
+    finally:
+        await _stop_journal_heartbeat(heartbeat_task)
+        await _close_ai_client(chat_client)
+        if embedding_client is not chat_client:
+            await _close_ai_client(embedding_client)
+        await _close_ai_client(fallback_client)

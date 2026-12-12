@@ -410,6 +410,7 @@ def permission_for_callback(callback_data: str | None) -> AdminPermission | None
         "admin_ai_logs",
         "admin_ai_log_",
         "export_ai_logs_",
+        "export_ai_diagnostics_",
         "ai_provider_",
         "set_mem_",
         "set_prov_",
