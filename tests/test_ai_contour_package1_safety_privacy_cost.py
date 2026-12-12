@@ -1556,7 +1556,11 @@ async def test_review_ai002_003_journal_crisis_before_paywall_voice_fallback_and
 async def test_review_ai006_provider_exception_private_text_and_support_historical_redaction(caplog):
     await init_db()
     await _ensure_ai_config(provider="OpenAI", openai_api_key="sk-test-key-000111222333", allow_fallback=False)
-    from error_reporting import clear_captured_test_alerts, get_captured_test_alerts, reset_alert_cooldowns
+    from error_reporting import (
+        clear_captured_test_alerts,
+        get_captured_test_alerts,
+        reset_alert_cooldowns_for_tests,
+    )
 
     # Part A: AI provider exception echoing sensitive private user text + secret key
     uid = 99100130
@@ -1568,7 +1572,7 @@ async def test_review_ai006_provider_exception_private_text_and_support_historic
     provider_exc.status_code = 400
     provider_exc.code = "content_filter"
 
-    reset_alert_cooldowns()
+    reset_alert_cooldowns_for_tests()
     clear_captured_test_alerts()
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="ai"), \
@@ -1729,6 +1733,11 @@ async def test_review_ai005_exhausted_retries_no_recipients_partial_delivery_and
         await session.commit()
         h_exhausted_id, h_empty_id, h_partial_id = h_exhausted.id, h_empty.id, h_partial.id
         handler_ids = [h_exhausted_id, h_empty_id, h_partial_id]
+        # Clean any stale executions left by earlier tests if SQLite reused handler IDs
+        await session.execute(
+            delete(AutomationActionExecution).where(AutomationActionExecution.handler_id.in_(handler_ids))
+        )
+        await session.commit()
 
     try:
         class SelectiveFailBot(RecordingBot):
