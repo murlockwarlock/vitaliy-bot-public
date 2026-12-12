@@ -917,6 +917,7 @@ async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
         scope="main",
         alert_metadata={"entry": "universal_test_answer"},
         from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
     ):
         return
     try:

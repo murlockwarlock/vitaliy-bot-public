@@ -477,6 +477,29 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
                 AutomationActionExecution.status == "delivered",
             )
         ) or 0
+        failed_execs = await session.scalar(
+            select(func.count(AutomationActionExecution.id)).where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.status == "failed",
+            )
+        ) or 0
+        partial_execs = await session.scalar(
+            select(func.count(AutomationActionExecution.id)).where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.status == "delivered",
+                AutomationActionExecution.error_message.is_not(None),
+                AutomationActionExecution.error_message.like("partial_delivery_failed:%"),
+            )
+        ) or 0
+        last_error_msg = await session.scalar(
+            select(AutomationActionExecution.error_message)
+            .where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.error_message.is_not(None),
+            )
+            .order_by(AutomationActionExecution.id.desc())
+            .limit(1)
+        )
 
     status_str = "✅ Активен" if handler.is_active else "⏸ На паузе"
     toggle_label = "⏸ Приостановить" if handler.is_active else "✅ Включить"
@@ -516,6 +539,16 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
     payload_text = payload_data.get("text") if isinstance(payload_data, dict) else None
     payload_desc = html.escape(str(payload_text)) if payload_text else "Дополнительные настройки действия сохранены."
 
+    from error_reporting import sanitize_secret_values
+
+    stats_parts = [f"доставлено: {delivered_execs}", f"ошибок: {failed_execs}"]
+    if partial_execs:
+        stats_parts.append(f"частично: {partial_execs}")
+    last_error_line = ""
+    if last_error_msg:
+        safe_err = sanitize_secret_values(str(last_error_msg))[:220]
+        last_error_line = f"<b>Последняя ошибка доставки:</b> <code>{html.escape(safe_err)}</code>\n"
+
     text = (
         f"⚡ <b>Обработчик: {html.escape(handler.name)}</b>\n\n"
         f"<b>Статус:</b> {status_str}\n"
@@ -523,7 +556,8 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
         f"<b>Условие срабатывания:</b> {trigger_desc}\n"
         f"<b>Действие:</b> {action_label}\n"
         f"<b>Получатели:</b> <code>{html.escape(recipient_desc)}</code>\n"
-        f"<b>Срабатываний:</b> {total_execs} (доставлено: {delivered_execs})\n\n"
+        f"<b>Срабатываний:</b> {total_execs} ({', '.join(stats_parts)})\n"
+        f"{last_error_line}\n"
         f"<b>Текст действия:</b>\n{payload_desc}"
     )
 

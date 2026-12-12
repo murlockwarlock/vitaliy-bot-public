@@ -22,6 +22,8 @@ from ai_logs import (
     ai_log_context_label,
     build_ai_attempt_txt_file,
     format_msk,
+    format_safe_metadata_token,
+    sanitize_diagnostics_allowlist,
 )
 from admin_html_preview import truncate_html_preview
 from admin_roles import AdminPermission, user_has_permission
@@ -281,21 +283,32 @@ async def show_ai_log_detail(
     group_line = f"🔗 <b>Группа запроса:</b> <code>{group_id}</code>\n" if group_id else ""
 
     if log_status == "error":
-        err_type = log_entry.error_type or "UnknownError"
-        err_msg = sanitize_secret_values(log_entry.error_message or "не указано")
-        err_cls = log_entry.error_classification or "не классифицировано"
         if can_view_private_content:
+            err_type = log_entry.error_type or "UnknownError"
+            err_msg = sanitize_secret_values(log_entry.error_message or "не указано")
+            err_cls = log_entry.error_classification or "не классифицировано"
             raw_resp_preview = sanitize_secret_values(
                 log_entry.provider_response_payload or log_entry.raw_response or "не зафиксирован"
             )
             if len(raw_resp_preview) > 1000:
                 raw_resp_preview = raw_resp_preview[:1000] + "\n\n[...] (Полный файл скачайте по кнопке ниже)"
         else:
+            err_type = format_safe_metadata_token(log_entry.error_type, "UnknownError")
+            err_msg = REDACTED_PRIVATE_CONTENT_NOTICE
+            err_cls = format_safe_metadata_token(log_entry.error_classification, "не классифицировано")
             raw_resp_preview = REDACTED_PRIVATE_CONTENT_NOTICE
 
         diag_info = ""
         if log_entry.diagnostics_json:
-            diag_plain = sanitize_secret_values(log_entry.diagnostics_json)[:300]
+            if can_view_private_content:
+                diag_plain = sanitize_secret_values(log_entry.diagnostics_json)[:300]
+            else:
+                safe_diag = sanitize_diagnostics_allowlist(log_entry.diagnostics_json)
+                diag_plain = (
+                    json.dumps(safe_diag, ensure_ascii=False)[:300]
+                    if safe_diag
+                    else REDACTED_PRIVATE_CONTENT_NOTICE
+                )
             diag_info = f"🔬 <b>Диагностика:</b>\n<code>{html.escape(diag_plain)}</code>\n\n"
 
         text = (
@@ -537,6 +550,8 @@ async def export_ai_logs_package(callback: CallbackQuery):
             cumulative_bytes += encoded_len
             exported_count += 1
             archive.writestr(filename, txt_payload)
+            raw_err_type = getattr(log_entry, "error_type", None)
+            raw_err_cls = getattr(log_entry, "error_classification", None)
             manifest_entry = {
                 "id": log_entry.id,
                 "status": getattr(log_entry, "status", None) or "success",
@@ -549,25 +564,38 @@ async def export_ai_logs_package(callback: CallbackQuery):
                 "provider": log_entry.provider,
                 "model": log_entry.model,
                 "latency_ms": log_entry.latency_ms,
-                "error_type": getattr(log_entry, "error_type", None),
-                "error_classification": getattr(log_entry, "error_classification", None),
+                "error_type": format_safe_metadata_token(raw_err_type, None) if redact_private else raw_err_type,
+                "error_classification": format_safe_metadata_token(raw_err_cls, None) if redact_private else raw_err_cls,
                 "http_status": getattr(log_entry, "http_status", None),
                 "private_content_redacted": redact_private,
                 "file": filename,
             }
-            try:
-                diagnostics = json.loads(getattr(log_entry, "diagnostics_json", None) or "{}")
-            except (TypeError, ValueError):
-                diagnostics = {}
-            if isinstance(diagnostics, dict):
+            if redact_private:
+                diagnostics = sanitize_diagnostics_allowlist(getattr(log_entry, "diagnostics_json", None))
                 manifest_entry["provider_code"] = diagnostics.get("provider_code")
-                manifest_entry["provider_message"] = diagnostics.get("provider_message")
                 if "trace_id" in diagnostics:
-                    manifest_entry["trace_id"] = diagnostics.get("trace_id")
+                    manifest_entry["trace_id"] = diagnostics["trace_id"]
                 if "usage" in diagnostics:
-                    manifest_entry["usage"] = diagnostics.get("usage")
+                    manifest_entry["usage"] = diagnostics["usage"]
                 if "cost_usd" in diagnostics:
-                    manifest_entry["cost_usd"] = diagnostics.get("cost_usd")
+                    manifest_entry["cost_usd"] = diagnostics["cost_usd"]
+            else:
+                try:
+                    diagnostics = json.loads(getattr(log_entry, "diagnostics_json", None) or "{}")
+                except (TypeError, ValueError):
+                    diagnostics = {}
+                if isinstance(diagnostics, dict):
+                    manifest_entry["provider_code"] = diagnostics.get("provider_code")
+                    raw_prov_msg = diagnostics.get("provider_message")
+                    manifest_entry["provider_message"] = (
+                        sanitize_secret_values(raw_prov_msg) if raw_prov_msg is not None else None
+                    )
+                    if "trace_id" in diagnostics:
+                        manifest_entry["trace_id"] = diagnostics.get("trace_id")
+                    if "usage" in diagnostics:
+                        manifest_entry["usage"] = diagnostics.get("usage")
+                    if "cost_usd" in diagnostics:
+                        manifest_entry["cost_usd"] = diagnostics.get("cost_usd")
             manifest.append(manifest_entry)
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 

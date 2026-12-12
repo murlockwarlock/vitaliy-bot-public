@@ -33,7 +33,12 @@ from kie_client import (
     generate_image as kie_generate_image,
     transcribe as kie_transcribe,
 )
-from ai_logs import record_ai_attempt_log
+from ai_logs import (
+    build_safe_error_diagnostics,
+    build_safe_error_summary,
+    record_ai_attempt_log,
+    sanitize_diagnostics_allowlist,
+)
 from error_reporting import (
     notify_admins_about_error,
     get_active_bot,
@@ -166,7 +171,7 @@ async def search_relevant_chunks(query, doc_ids, client):
 
         return results['documents'][0] if results['documents'] else []
     except Exception as e:
-        logger.error(f"Search error: {e}")
+        logger.error("Search error: error_type=%s trace_id=%s", type(e).__name__, get_trace_id())
         return []
 
 
@@ -429,6 +434,8 @@ def _merge_ai_diagnostics(
         for k, v in extra.items():
             if v is not None:
                 merged[k] = v
+    if not should_capture_ai_log_content():
+        return sanitize_diagnostics_allowlist(merged)
     return merged
 
 
@@ -459,6 +466,7 @@ def _build_safe_ai_log_fields(
             "raw_response": raw_response,
             "clean_text": clean_text,
             "provider_response_payload": provider_response_payload,
+            "diagnostics": diagnostics,
         }
 
     msg_list = messages or []
@@ -478,6 +486,7 @@ def _build_safe_ai_log_fields(
     if extra_capture:
         safe_capture.update(extra_capture)
 
+    safe_diagnostics = sanitize_diagnostics_allowlist(diagnostics) if diagnostics is not None else None
     safe_provider_payload: Optional[str] = None
     if provider_response_payload is not None or raw_response is not None:
         meta: Dict[str, Any] = {
@@ -486,11 +495,11 @@ def _build_safe_ai_log_fields(
             "finish_reason": finish_reason,
             "response_chars": len(raw_response) if raw_response is not None else 0,
         }
-        if isinstance(diagnostics, dict):
-            if "usage" in diagnostics:
-                meta["usage"] = diagnostics["usage"]
-            if "cost_usd" in diagnostics:
-                meta["cost_usd"] = diagnostics["cost_usd"]
+        if isinstance(safe_diagnostics, dict):
+            if "usage" in safe_diagnostics:
+                meta["usage"] = safe_diagnostics["usage"]
+            if "cost_usd" in safe_diagnostics:
+                meta["cost_usd"] = safe_diagnostics["cost_usd"]
         safe_provider_payload = json.dumps(meta, ensure_ascii=False)
 
     return {
@@ -499,6 +508,7 @@ def _build_safe_ai_log_fields(
         "raw_response": f"[REDACTED_PRIVATE_CONTENT chars={len(raw_response)}]" if raw_response is not None else None,
         "clean_text": f"[REDACTED_PRIVATE_CONTENT chars={len(clean_text)}]" if clean_text is not None else None,
         "provider_response_payload": safe_provider_payload,
+        "diagnostics": safe_diagnostics,
     }
 
 
@@ -518,12 +528,25 @@ def _log_ai_attempt_telemetry(
     error_message: Optional[str] = None,
     fallback_used: bool = False,
 ) -> None:
-    usage = (diagnostics or {}).get("usage") if isinstance(diagnostics, dict) else None
-    cost_usd = (diagnostics or {}).get("cost_usd") if isinstance(diagnostics, dict) else None
+    safe_diag = sanitize_diagnostics_allowlist(diagnostics) if diagnostics is not None else {}
+    usage = safe_diag.get("usage")
+    cost_usd = safe_diag.get("cost_usd")
     prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
     completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
     cost_str = f"{cost_usd:.6f}" if isinstance(cost_usd, (int, float)) else "unknown"
-    safe_err = sanitize_secret_values(str(error_message))[:240] if error_message else None
+    safe_err: Optional[str] = None
+    if error_message is not None:
+        if should_capture_ai_log_content():
+            safe_err = sanitize_secret_values(str(error_message))[:240]
+        elif isinstance(error_message, str) and "detail_redacted=true" in error_message:
+            safe_err = sanitize_secret_values(error_message)[:240]
+        else:
+            safe_err = build_safe_error_summary(
+                error_message,
+                error_classification=error_category,
+                provider=provider,
+                allow_raw=False,
+            )[:240]
     if status == "success":
         logger.info(
             "AI attempt completed: trace=%s group=%s scenario=%s user_id=%s attempt=%s role=%s provider=%s model=%s latency_ms=%s prompt_tokens=%s completion_tokens=%s cost_usd=%s fallback_used=%s",
@@ -672,7 +695,12 @@ async def _process_ai_automation_and_clean_text(
                     metadata=metadata,
                 )
         except Exception as exc:
-            logger.warning("Error applying automation data for user_id=%s: %s", user_id, exc)
+            logger.warning(
+                "Error applying automation data for user_id=%s error_type=%s trace_id=%s",
+                user_id,
+                type(exc).__name__,
+                get_trace_id(),
+            )
     if effective_bot and invalid_block_count:
         await session.commit()
         schedule_automation_events(
@@ -799,10 +827,11 @@ async def get_standalone_ai_response(
                     provider_response_payload=safe_fields["provider_response_payload"],
                     http_status=ai_res.http_status,
                     finish_reason=ai_res.finish_reason,
-                    diagnostics=ai_res.diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not should_capture_ai_log_content(),
                 )
                 _log_ai_attempt_telemetry(
                     scenario=request_type,
@@ -814,12 +843,28 @@ async def get_standalone_ai_response(
                     model=primary_mod,
                     latency_ms=latency_ms,
                     status="success",
-                    diagnostics=ai_res.diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                 )
                 return resp
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 err_cls, _ = classify_external_error(e, provider=primary_prov)
+                err_http = getattr(e, "status_code", getattr(e, "http_status", None))
+                capture_raw = should_capture_ai_log_content()
+                safe_err_msg = build_safe_error_summary(
+                    e,
+                    error_classification=err_cls,
+                    http_status=err_http,
+                    provider=primary_prov,
+                    allow_raw=capture_raw,
+                )
+                safe_err_diag = build_safe_error_diagnostics(
+                    e,
+                    provider=primary_prov,
+                    model=primary_mod,
+                    error_classification=err_cls,
+                    http_status=err_http,
+                )
                 safe_fields = _build_safe_ai_log_fields(
                     scenario=request_type,
                     messages=req_messages,
@@ -834,13 +879,15 @@ async def get_standalone_ai_response(
                     latency_ms=latency_ms,
                     prompt_summary=safe_fields["prompt_summary"],
                     error_type=type(e).__name__,
-                    error_message=str(e),
+                    error_message=safe_err_msg,
                     error_classification=err_cls,
-                    http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                    http_status=err_http,
                     request_capture=safe_fields["request_capture"],
+                    diagnostics=safe_err_diag,
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not capture_raw,
                 )
                 _log_ai_attempt_telemetry(
                     scenario=request_type,
@@ -853,7 +900,7 @@ async def get_standalone_ai_response(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=err_cls,
-                    error_message=str(e),
+                    error_message=safe_err_msg,
                 )
                 raise
 
@@ -1121,10 +1168,11 @@ async def get_ai_response_for_topic(
                     provider_response_payload=safe_fields["provider_response_payload"],
                     http_status=res_http_status,
                     finish_reason=res_finish_reason,
-                    diagnostics=res_diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not should_capture_ai_log_content(),
                 )
                 await session.commit()
                 _log_ai_attempt_telemetry(
@@ -1137,12 +1185,28 @@ async def get_ai_response_for_topic(
                     model=primary_mod,
                     latency_ms=latency_ms,
                     status="success",
-                    diagnostics=res_diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                 )
                 return clean_text
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
+                primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
+                capture_raw = should_capture_ai_log_content()
+                safe_primary_err = build_safe_error_summary(
+                    e,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    provider=primary_prov,
+                    allow_raw=capture_raw,
+                )
+                safe_primary_diag = build_safe_error_diagnostics(
+                    e,
+                    provider=primary_prov,
+                    model=primary_mod,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                )
                 _log_ai_attempt_telemetry(
                     scenario=f"chat:{active_topic_slug or 'main'}",
                     user_id=user_id,
@@ -1154,7 +1218,7 @@ async def get_ai_response_for_topic(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=primary_cls,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                 )
                 safe_err_fields = _build_safe_ai_log_fields(
                     scenario="chat",
@@ -1173,13 +1237,15 @@ async def get_ai_response_for_topic(
                     latency_ms=latency_ms,
                     prompt_summary=safe_err_fields["prompt_summary"],
                     error_type=type(e).__name__,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                     error_classification=primary_cls,
-                    http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                    http_status=primary_http,
                     request_capture=safe_err_fields["request_capture"],
+                    diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not capture_raw,
                 )
                 await session.commit()
 
@@ -1267,10 +1333,11 @@ async def get_ai_response_for_topic(
                             provider_response_payload=fb_safe_fields["provider_response_payload"],
                             http_status=fb_http_status,
                             finish_reason=fb_finish_reason,
-                            diagnostics=fb_diagnostics,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
                         _log_ai_attempt_telemetry(
@@ -1283,7 +1350,7 @@ async def get_ai_response_for_topic(
                             model=fallback_model,
                             latency_ms=fb_latency,
                             status="success",
-                            diagnostics=fb_diagnostics,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             fallback_used=True,
                         )
 
@@ -1303,7 +1370,7 @@ async def get_ai_response_for_topic(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                primary_error=str(e),
+                                primary_error=safe_primary_err,
                                 ai_log_ids=ai_log_ids,
                                 provider_attempts=provider_attempts,
                             )
@@ -1314,6 +1381,21 @@ async def get_ai_response_for_topic(
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
+                        fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
+                        safe_fb_err = build_safe_error_summary(
+                            fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            provider=fallback_provider,
+                            allow_raw=capture_raw,
+                        )
+                        safe_fb_diag = build_safe_error_diagnostics(
+                            fb_err,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                        )
                         _log_ai_attempt_telemetry(
                             scenario=f"chat:{active_topic_slug or 'main'}",
                             user_id=user_id,
@@ -1325,7 +1407,7 @@ async def get_ai_response_for_topic(
                             latency_ms=fb_latency,
                             status="error",
                             error_category=fb_cls,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             fallback_used=True,
                         )
                         fb_err_fields = _build_safe_ai_log_fields(
@@ -1345,13 +1427,15 @@ async def get_ai_response_for_topic(
                             latency_ms=fb_latency,
                             prompt_summary=fb_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             error_classification=fb_cls,
-                            http_status=getattr(fb_err, "status_code", getattr(fb_err, "http_status", None)),
+                            http_status=fb_http,
                             request_capture=fb_err_fields["request_capture"],
+                            diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
 
@@ -1373,7 +1457,7 @@ async def get_ai_response_for_topic(
                                 fallback_model=fallback_model,
                                 exception=fb_err,
                                 classification=fb_cls,
-                                error_message=f"Primary: {e} | Fallback: {fb_err}",
+                                error_message=f"Primary: {safe_primary_err} | Fallback: {safe_fb_err}",
                                 ai_log_ids=ai_log_ids,
                                 provider_attempts=provider_attempts,
                             )
@@ -1381,7 +1465,7 @@ async def get_ai_response_for_topic(
                             logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
 
                         return AIErrorResponse(
-                            f"Произошла ошибка при генерации ответа ({primary_prov} -> {fallback_provider}).\nКод: {fb_err}",
+                            f"Произошла ошибка при генерации ответа ({primary_prov} -> {fallback_provider}).\nКод: {safe_fb_err}",
                             user_message=(
                                 "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
                                 "Попробуй отправить сообщение ещё раз через минуту."
@@ -1403,7 +1487,7 @@ async def get_ai_response_for_topic(
                         primary_model=primary_mod,
                         exception=e,
                         classification=primary_cls,
-                        error_message=str(e),
+                        error_message=safe_primary_err,
                         ai_log_ids=ai_log_ids,
                         provider_attempts=provider_attempts,
                     )
@@ -1411,7 +1495,7 @@ async def get_ai_response_for_topic(
                     logger.warning("Failed to dispatch terminal AI alert: %s", alert_exc)
 
                 return AIErrorResponse(
-                    f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {e}",
+                    f"Произошла ошибка при генерации ответа ({primary_prov}).\nКод: {safe_primary_err}",
                     user_message=(
                         "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. "
                         "Попробуй отправить сообщение ещё раз через минуту."
@@ -1498,10 +1582,14 @@ async def transcribe_audio(audio_bytes: bytes, filename: str) -> str:
                 filename,
             )
             return extract_service_data(raw_result)[0]
-        except KIEError:
+        except KIEError as exc:
             if not config.openai_api_key:
                 raise
-            logger.warning("KIE transcription failed; falling back to OpenAI Whisper", exc_info=True)
+            logger.warning(
+                "KIE transcription failed; falling back to OpenAI Whisper error_type=%s trace_id=%s",
+                type(exc).__name__,
+                get_trace_id(),
+            )
             client = AsyncOpenAI(api_key=config.openai_api_key)
             try:
                 result = await client.audio.transcriptions.create(model="whisper-1", file=(filename, audio_bytes))
@@ -1706,10 +1794,11 @@ async def generate_journal_daily_summary(
                     provider_response_payload=safe_fields["provider_response_payload"],
                     http_status=getattr(ai_res, "http_status", None),
                     finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=res_diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not should_capture_ai_log_content(),
                 )
                 await session.commit()
                 _log_ai_attempt_telemetry(
@@ -1722,7 +1811,7 @@ async def generate_journal_daily_summary(
                     model=primary_mod,
                     latency_ms=latency_ms,
                     status="success",
-                    diagnostics=res_diagnostics,
+                    diagnostics=safe_fields["diagnostics"],
                 )
 
                 await _stop_journal_heartbeat(heartbeat_task)
@@ -1734,6 +1823,23 @@ async def generate_journal_daily_summary(
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
+                primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
+                capture_raw = should_capture_ai_log_content()
+                safe_primary_err = build_safe_error_summary(
+                    e,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    provider=primary_prov,
+                    allow_raw=capture_raw,
+                )
+                safe_primary_diag = build_safe_error_diagnostics(
+                    e,
+                    provider=primary_prov,
+                    model=primary_mod,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    extra={"entry_id": entry_id},
+                )
                 _log_ai_attempt_telemetry(
                     scenario="journal_summary",
                     user_id=user_id,
@@ -1745,7 +1851,7 @@ async def generate_journal_daily_summary(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=primary_cls,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                 )
                 safe_err_fields = _build_safe_ai_log_fields(
                     scenario="journal_summary",
@@ -1765,13 +1871,15 @@ async def generate_journal_daily_summary(
                     latency_ms=latency_ms,
                     prompt_summary=safe_err_fields["prompt_summary"],
                     error_type=type(e).__name__,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                     error_classification=primary_cls,
-                    http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                    http_status=primary_http,
                     request_capture=safe_err_fields["request_capture"],
+                    diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not capture_raw,
                 )
                 await session.commit()
 
@@ -1849,10 +1957,11 @@ async def generate_journal_daily_summary(
                             provider_response_payload=fb_safe_fields["provider_response_payload"],
                             http_status=getattr(fb_ai_res, "http_status", None),
                             finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_diagnostics,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
                         _log_ai_attempt_telemetry(
@@ -1865,7 +1974,7 @@ async def generate_journal_daily_summary(
                             model=fallback_model,
                             latency_ms=fb_latency,
                             status="success",
-                            diagnostics=fb_diagnostics,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             fallback_used=True,
                         )
 
@@ -1886,7 +1995,7 @@ async def generate_journal_daily_summary(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                primary_error=str(e),
+                                primary_error=safe_primary_err,
                                 ai_log_ids=ai_log_ids,
                                 provider_attempts=provider_attempts,
                             )
@@ -1902,6 +2011,22 @@ async def generate_journal_daily_summary(
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
+                        fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
+                        safe_fb_err = build_safe_error_summary(
+                            fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            provider=fallback_provider,
+                            allow_raw=capture_raw,
+                        )
+                        safe_fb_diag = build_safe_error_diagnostics(
+                            fb_err,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            extra={"entry_id": entry_id},
+                        )
                         _log_ai_attempt_telemetry(
                             scenario="journal_summary",
                             user_id=user_id,
@@ -1913,7 +2038,7 @@ async def generate_journal_daily_summary(
                             latency_ms=fb_latency,
                             status="error",
                             error_category=fb_cls,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             fallback_used=True,
                         )
                         fb_err_fields = _build_safe_ai_log_fields(
@@ -1934,13 +2059,15 @@ async def generate_journal_daily_summary(
                             latency_ms=fb_latency,
                             prompt_summary=fb_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             error_classification=fb_cls,
-                            http_status=getattr(fb_err, "status_code", getattr(fb_err, "http_status", None)),
+                            http_status=fb_http,
                             request_capture=fb_err_fields["request_capture"],
+                            diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
 
@@ -1963,7 +2090,7 @@ async def generate_journal_daily_summary(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                error_message=f"Primary: {e} | Fallback: {fb_err}",
+                                error_message=f"Primary: {safe_primary_err} | Fallback: {safe_fb_err}",
                                 ai_log_ids=ai_log_ids,
                                 exception=fb_err,
                                 classification=fb_cls,
@@ -1990,7 +2117,7 @@ async def generate_journal_daily_summary(
                             primary_model=primary_mod,
                             fallback_provider="none",
                             fallback_model="none",
-                            error_message=str(e),
+                            error_message=safe_primary_err,
                             details="Fallback is disabled or not configured",
                             ai_log_ids=ai_log_ids,
                             exception=e,
@@ -2143,10 +2270,11 @@ async def generate_journal_dynamics_analysis(
                     provider_response_payload=safe_fields["provider_response_payload"],
                     http_status=getattr(ai_res, "http_status", None),
                     finish_reason=getattr(ai_res, "finish_reason", None),
-                    diagnostics=res_diag,
+                    diagnostics=safe_fields["diagnostics"],
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not should_capture_ai_log_content(),
                 )
                 await session.commit()
                 _log_ai_attempt_telemetry(
@@ -2159,7 +2287,7 @@ async def generate_journal_dynamics_analysis(
                     model=primary_mod,
                     latency_ms=latency_ms,
                     status="success",
-                    diagnostics=res_diag,
+                    diagnostics=safe_fields["diagnostics"],
                 )
 
                 await _stop_journal_heartbeat(heartbeat_task)
@@ -2170,6 +2298,23 @@ async def generate_journal_dynamics_analysis(
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
+                primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
+                capture_raw = should_capture_ai_log_content()
+                safe_primary_err = build_safe_error_summary(
+                    e,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    provider=primary_prov,
+                    allow_raw=capture_raw,
+                )
+                safe_primary_diag = build_safe_error_diagnostics(
+                    e,
+                    provider=primary_prov,
+                    model=primary_mod,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    extra={"period_days": days},
+                )
                 _log_ai_attempt_telemetry(
                     scenario="journal_dynamics",
                     user_id=user_id,
@@ -2181,7 +2326,7 @@ async def generate_journal_dynamics_analysis(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=primary_cls,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                 )
                 safe_err_fields = _build_safe_ai_log_fields(
                     scenario="journal_dynamics",
@@ -2202,14 +2347,15 @@ async def generate_journal_dynamics_analysis(
                     latency_ms=latency_ms,
                     prompt_summary=safe_err_fields["prompt_summary"],
                     error_type=type(e).__name__,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                     error_classification=primary_cls,
-                    http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                    http_status=primary_http,
                     request_capture=safe_err_fields["request_capture"],
-                    diagnostics={"period_days": days},
+                    diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
                     attempt_no=1,
                     attempt_role="primary",
+                    enforce_allowlist=not capture_raw,
                 )
                 await session.commit()
 
@@ -2288,10 +2434,11 @@ async def generate_journal_dynamics_analysis(
                             provider_response_payload=fb_safe_fields["provider_response_payload"],
                             http_status=getattr(fb_ai_res, "http_status", None),
                             finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                            diagnostics=fb_diag,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
                         _log_ai_attempt_telemetry(
@@ -2304,7 +2451,7 @@ async def generate_journal_dynamics_analysis(
                             model=fallback_model,
                             latency_ms=fb_latency,
                             status="success",
-                            diagnostics=fb_diag,
+                            diagnostics=fb_safe_fields["diagnostics"],
                             fallback_used=True,
                         )
 
@@ -2325,7 +2472,7 @@ async def generate_journal_dynamics_analysis(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                primary_error=str(e),
+                                primary_error=safe_primary_err,
                                 ai_log_ids=ai_log_ids,
                                 provider_attempts=provider_attempts,
                             )
@@ -2340,6 +2487,22 @@ async def generate_journal_dynamics_analysis(
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
+                        fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
+                        safe_fb_err = build_safe_error_summary(
+                            fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            provider=fallback_provider,
+                            allow_raw=capture_raw,
+                        )
+                        safe_fb_diag = build_safe_error_diagnostics(
+                            fb_err,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            extra={"period_days": days},
+                        )
                         _log_ai_attempt_telemetry(
                             scenario="journal_dynamics",
                             user_id=user_id,
@@ -2351,7 +2514,7 @@ async def generate_journal_dynamics_analysis(
                             latency_ms=fb_latency,
                             status="error",
                             error_category=fb_cls,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             fallback_used=True,
                         )
                         fb_err_fields = _build_safe_ai_log_fields(
@@ -2373,14 +2536,15 @@ async def generate_journal_dynamics_analysis(
                             latency_ms=fb_latency,
                             prompt_summary=fb_err_fields["prompt_summary"],
                             error_type=type(fb_err).__name__,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             error_classification=fb_cls,
-                            http_status=getattr(fb_err, "status_code", getattr(fb_err, "http_status", None)),
+                            http_status=fb_http,
                             request_capture=fb_err_fields["request_capture"],
-                            diagnostics={"period_days": days},
+                            diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
                             attempt_no=2,
                             attempt_role="fallback",
+                            enforce_allowlist=not capture_raw,
                         )
                         await session.commit()
 
@@ -2403,7 +2567,7 @@ async def generate_journal_dynamics_analysis(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                error_message=f"Primary: {e} | Fallback: {fb_err}",
+                                error_message=f"Primary: {safe_primary_err} | Fallback: {safe_fb_err}",
                                 ai_log_ids=ai_log_ids,
                                 exception=fb_err,
                                 classification=fb_cls,
@@ -2430,7 +2594,7 @@ async def generate_journal_dynamics_analysis(
                             primary_model=primary_mod,
                             fallback_provider="none",
                             fallback_model="none",
-                            error_message=str(e),
+                            error_message=safe_primary_err,
                             details="Fallback is disabled or not configured",
                             ai_log_ids=ai_log_ids,
                             exception=e,
@@ -2705,10 +2869,11 @@ async def generate_journal_quick_note_analysis(
                         provider_response_payload=safe_fields["provider_response_payload"],
                         http_status=getattr(ai_res, "http_status", None),
                         finish_reason=getattr(ai_res, "finish_reason", None),
-                        diagnostics=qn_diag,
+                        diagnostics=safe_fields["diagnostics"],
                         request_group_id=request_group_id,
                         attempt_no=1,
                         attempt_role="primary",
+                        enforce_allowlist=not should_capture_ai_log_content(),
                     )
                     await session.commit()
                     _log_ai_attempt_telemetry(
@@ -2721,7 +2886,7 @@ async def generate_journal_quick_note_analysis(
                         model=primary_mod,
                         latency_ms=latency_ms,
                         status="success",
-                        diagnostics=qn_diag,
+                        diagnostics=safe_fields["diagnostics"],
                     )
                     await _stop_journal_heartbeat(heartbeat_task)
                     finalized = await finalize_journal_ai_operation_success(
@@ -2737,6 +2902,23 @@ async def generate_journal_quick_note_analysis(
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
+                primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
+                capture_raw = should_capture_ai_log_content()
+                safe_primary_err = build_safe_error_summary(
+                    e,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    provider=primary_prov,
+                    allow_raw=capture_raw,
+                )
+                safe_primary_diag = build_safe_error_diagnostics(
+                    e,
+                    provider=primary_prov,
+                    model=primary_mod,
+                    error_classification=primary_cls,
+                    http_status=primary_http,
+                    extra={"quick_note_id": note_id},
+                )
                 _log_ai_attempt_telemetry(
                     scenario="journal_note",
                     user_id=user_id,
@@ -2748,7 +2930,7 @@ async def generate_journal_quick_note_analysis(
                     latency_ms=latency_ms,
                     status="error",
                     error_category=primary_cls,
-                    error_message=str(e),
+                    error_message=safe_primary_err,
                 )
                 safe_err_fields = _build_safe_ai_log_fields(
                     scenario="journal_note",
@@ -2770,14 +2952,15 @@ async def generate_journal_quick_note_analysis(
                         latency_ms=latency_ms,
                         prompt_summary=safe_err_fields["prompt_summary"],
                         error_type=type(e).__name__,
-                        error_message=str(e),
+                        error_message=safe_primary_err,
                         error_classification=primary_cls,
-                        http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                        http_status=primary_http,
                         request_capture=safe_err_fields["request_capture"],
-                        diagnostics={"quick_note_id": note_id},
+                        diagnostics=safe_primary_diag,
                         request_group_id=request_group_id,
                         attempt_no=1,
                         attempt_role="primary",
+                        enforce_allowlist=not capture_raw,
                     )
                     await session.commit()
 
@@ -2868,10 +3051,11 @@ async def generate_journal_quick_note_analysis(
                                 provider_response_payload=fb_safe_fields["provider_response_payload"],
                                 http_status=getattr(fb_ai_res, "http_status", None),
                                 finish_reason=getattr(fb_ai_res, "finish_reason", None),
-                                diagnostics=fb_qn_diag,
+                                diagnostics=fb_safe_fields["diagnostics"],
                                 request_group_id=request_group_id,
                                 attempt_no=2,
                                 attempt_role="fallback",
+                                enforce_allowlist=not capture_raw,
                             )
                             await session.commit()
                             _log_ai_attempt_telemetry(
@@ -2884,7 +3068,7 @@ async def generate_journal_quick_note_analysis(
                                 model=fallback_model,
                                 latency_ms=fb_latency,
                                 status="success",
-                                diagnostics=fb_qn_diag,
+                                diagnostics=fb_safe_fields["diagnostics"],
                                 fallback_used=True,
                             )
                             await _stop_journal_heartbeat(heartbeat_task)
@@ -2909,7 +3093,7 @@ async def generate_journal_quick_note_analysis(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                primary_error=str(e),
+                                primary_error=safe_primary_err,
                                 ai_log_ids=ai_log_ids,
                                 provider_attempts=provider_attempts,
                             )
@@ -2926,6 +3110,22 @@ async def generate_journal_quick_note_analysis(
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
+                        fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
+                        safe_fb_err = build_safe_error_summary(
+                            fb_err,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            provider=fallback_provider,
+                            allow_raw=capture_raw,
+                        )
+                        safe_fb_diag = build_safe_error_diagnostics(
+                            fb_err,
+                            provider=fallback_provider,
+                            model=fallback_model,
+                            error_classification=fb_cls,
+                            http_status=fb_http,
+                            extra={"quick_note_id": note_id},
+                        )
                         _log_ai_attempt_telemetry(
                             scenario="journal_note",
                             user_id=user_id,
@@ -2937,7 +3137,7 @@ async def generate_journal_quick_note_analysis(
                             latency_ms=fb_latency,
                             status="error",
                             error_category=fb_cls,
-                            error_message=str(fb_err),
+                            error_message=safe_fb_err,
                             fallback_used=True,
                         )
                         fb_err_fields = _build_safe_ai_log_fields(
@@ -2960,14 +3160,15 @@ async def generate_journal_quick_note_analysis(
                                 latency_ms=fb_latency,
                                 prompt_summary=fb_err_fields["prompt_summary"],
                                 error_type=type(fb_err).__name__,
-                                error_message=str(fb_err),
+                                error_message=safe_fb_err,
                                 error_classification=fb_cls,
-                                http_status=getattr(fb_err, "status_code", getattr(fb_err, "http_status", None)),
+                                http_status=fb_http,
                                 request_capture=fb_err_fields["request_capture"],
-                                diagnostics={"quick_note_id": note_id},
+                                diagnostics=safe_fb_diag,
                                 request_group_id=request_group_id,
                                 attempt_no=2,
                                 attempt_role="fallback",
+                                enforce_allowlist=not capture_raw,
                             )
                             await session.commit()
                             await _stop_journal_heartbeat(heartbeat_task)
@@ -2989,7 +3190,7 @@ async def generate_journal_quick_note_analysis(
                                 primary_model=primary_mod,
                                 fallback_provider=fallback_provider,
                                 fallback_model=fallback_model,
-                                error_message=f"Primary: {e} | Fallback: {fb_err}",
+                                error_message=f"Primary: {safe_primary_err} | Fallback: {safe_fb_err}",
                                 ai_log_ids=ai_log_ids,
                                 exception=fb_err,
                                 classification=fb_cls,
@@ -3020,7 +3221,7 @@ async def generate_journal_quick_note_analysis(
                         primary_model=primary_mod,
                         fallback_provider="none",
                         fallback_model="none",
-                        error_message=str(e),
+                        error_message=safe_primary_err,
                         details="Fallback is disabled or not configured",
                         ai_log_ids=ai_log_ids,
                         exception=e,

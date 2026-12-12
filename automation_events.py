@@ -107,6 +107,17 @@ async def _send_alert_with_bounded_retry(
             )
             return False
         except TelegramBadRequest as err:
+            err_lower = str(err).lower()
+            is_format_error = any(token in err_lower for token in ("parse", "entity", "entities", "tag", "too long"))
+            if not is_format_error:
+                logger.error(
+                    "Automation alert rejected permanently recipient=%s event=%s error=%s trace_id=%s",
+                    recipient_id,
+                    event_name,
+                    sanitize_secret_values(err),
+                    get_trace_id(),
+                )
+                return False
             logger.warning(
                 "Automation alert HTML rejected recipient=%s event=%s error=%s; falling back to plain text trace_id=%s",
                 recipient_id,
@@ -386,6 +397,7 @@ async def dispatch_automation_events(
         # The claim record is committed as 'delivering' BEFORE invoking external side effects.
         # If process crashes after bot.send_message() but before status='delivered' is committed,
         # the stale lease will expire after 300s and recover. This guarantees at-least-once execution.
+        partial_delivery_error: Optional[str] = None
         try:
             if handler.action_type == "send_admin_message":
                 text_template = action_payload.get("text", f"🔔 Автоматизация [{handler.name}]: событие {matched_event} для пользователя {user_id}")
@@ -413,18 +425,30 @@ async def dispatch_automation_events(
                         configured_recipients = await get_all_admin_ids()
 
                 if not configured_recipients:
-                    if normalized_matched_event == "crisis_detected":
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
                         logger.critical(
-                            "crisis_alert_no_authorized_recipients handler_id=%s user_id=%s trace_id=%s",
+                            "safety_alert_no_authorized_recipients event=%s handler_id=%s user_id=%s trace_id=%s",
+                            normalized_matched_event,
                             handler.id,
                             user_id,
                             get_trace_id(),
                         )
                     raise RuntimeError("no_alert_recipients_configured")
 
+                if bot is None:
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
+                        logger.critical(
+                            "safety_alert_bot_unavailable event=%s handler_id=%s user_id=%s trace_id=%s",
+                            normalized_matched_event,
+                            handler.id,
+                            user_id,
+                            get_trace_id(),
+                        )
+                    raise RuntimeError("alert_bot_unavailable")
+
                 delivered_count = 0
                 failed_recipients = []
-                for aid in configured_recipients:
+                for aid in sorted(configured_recipients):
                     sent_ok = await _send_alert_with_bounded_retry(
                         bot,
                         aid,
@@ -436,14 +460,35 @@ async def dispatch_automation_events(
                     else:
                         failed_recipients.append(aid)
                 if failed_recipients and delivered_count:
-                    logger.warning(
-                        "Automation alert partially delivered event=%s delivered=%s failed=%s trace_id=%s",
-                        matched_event,
-                        delivered_count,
-                        failed_recipients,
-                        get_trace_id(),
-                    )
+                    partial_delivery_error = f"partial_delivery_failed:{failed_recipients}"
+                    if normalized_matched_event == "crisis_detected":
+                        logger.critical(
+                            "crisis_alert_partial_delivery_failed handler_id=%s user_id=%s delivered=%s failed=%s trace_id=%s",
+                            handler.id,
+                            user_id,
+                            delivered_count,
+                            failed_recipients,
+                            get_trace_id(),
+                        )
+                    else:
+                        logger.warning(
+                            "Automation alert partially delivered event=%s delivered=%s failed=%s trace_id=%s",
+                            matched_event,
+                            delivered_count,
+                            failed_recipients,
+                            get_trace_id(),
+                        )
                 if not delivered_count:
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
+                        logger.critical(
+                            "safety_alert_delivery_exhausted event=%s handler_id=%s user_id=%s failed=%s attempts=%s trace_id=%s",
+                            normalized_matched_event,
+                            handler.id,
+                            user_id,
+                            failed_recipients,
+                            ALERT_DELIVERY_MAX_ATTEMPTS,
+                            get_trace_id(),
+                        )
                     raise RuntimeError(f"alert_delivery_failed:{failed_recipients}")
 
             elif handler.action_type == "send_user_message":
@@ -504,7 +549,7 @@ async def dispatch_automation_events(
                 )
                 .values(
                     status="delivered",
-                    error_message=None,
+                    error_message=partial_delivery_error,
                     updated_at=datetime.utcnow(),
                 )
             )

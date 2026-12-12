@@ -2321,6 +2321,7 @@ async def _handle_funnel_dialogue_message(
                 dialogue_id=1,
                 alert_metadata={"entry": scope},
                 from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
             ):
                 return
             data = await state.get_data() if state else {}
@@ -2512,6 +2513,7 @@ async def profile_name_handler(message: Message, state: FSMContext):
         scope="main",
         alert_metadata={"entry": "profile_name"},
         from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
     ):
         return
     clean_name = re.sub(r"</?\s*DATA\b[^>]*>|\[/?\s*DATA\b[^\]]*\]", " ", raw_name, flags=re.IGNORECASE)
@@ -2674,6 +2676,7 @@ async def funnel_reflection_message(message: Message, state: FSMContext):
                 dialogue_id=1,
                 alert_metadata={"entry": "funnel_reflection"},
                 from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
             ):
                 return
             if state is not None and hasattr(state, "get_state"):
@@ -2929,6 +2932,7 @@ async def post_analysis_message(message: Message, state: FSMContext):
         dialogue_id=1,
         alert_metadata={"entry": "post_analysis"},
         from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
     ):
         return
     if await _guard_crisis_commercial_path(message, state=state):

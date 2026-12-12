@@ -51,9 +51,13 @@ from crisis_safety import (
     send_crisis_contacts_if_active,
 )
 from error_reporting import classify_external_error, sanitize_secret_values
-from ai_logs import record_ai_attempt_log
+from ai_logs import (
+    build_safe_error_diagnostics,
+    build_safe_error_summary,
+    record_ai_attempt_log,
+)
 
-from config import OWNER_IDS
+from config import OWNER_IDS, should_capture_ai_log_content
 from admin_roles import (
     AdminPermission,
     AdminRole,
@@ -2761,6 +2765,48 @@ async def _send_access_denied(event, text: str, reply_markup=None):
         await event.message.answer(text, reply_markup=reply_markup)
 
 
+async def has_paid_access_silent(
+    session,
+    user_id: int,
+    *,
+    topic_slug: str | None = None,
+    section: str | None = None,
+) -> bool:
+    """Pure DB access check matching check_paid_access() with zero user-facing side effects."""
+    user = await session.get(User, user_id)
+    if not user or user.is_blocked:
+        return False
+    if user.is_admin:
+        return True
+    if topic_slug:
+        topic = await session.scalar(select(Topic).where(Topic.slug == topic_slug))
+        if topic and not topic.is_paid:
+            return True
+    if section == "habits":
+        habit_conf = await session.get(HabitConfig, 1)
+        if habit_conf and not habit_conf.is_paid:
+            return True
+
+    pay_conf = await session.get(PaymentConfig, 1)
+    if not pay_conf or pay_conf.mode == "free":
+        return True
+    if pay_conf.mode == "subscription":
+        sub_conf = await session.get(SubscriptionConfig, 1)
+        if sub_conf is not None and not sub_conf.subscriptions_enabled:
+            return True
+        user_sub = await session.scalar(
+            select(UserSubscription).where(UserSubscription.user_id == user_id)
+        )
+        effective_end = user_sub.end_date if user_sub else user.subscription_end
+        if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
+            return False
+    if pay_conf.mode == "token":
+        cost = round_tokens(pay_conf.cost_per_message)
+        if round_tokens(user.balance) + TOKEN_EPSILON < cost:
+            return False
+    return True
+
+
 async def check_paid_access(event, bot: Bot, topic_slug: str | None = None, section: str | None = None) -> bool:
     user_id = event.from_user.id
     async with async_session_maker() as session:
@@ -4508,6 +4554,7 @@ async def process_diagnostics(message: Message, state: FSMContext, bot: Bot):
         topic_slug="diagnostics",
         alert_metadata={"entry": "diagnostics_process"},
         from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
     ):
         return
 
@@ -4638,17 +4685,32 @@ async def process_image_edit(message: Message, bot: Bot):
             status="success",
             latency_ms=latency_ms,
             diagnostics={"command": "/edit", "prompt_chars": len(prompt), "result_bytes": len(result)},
+            enforce_allowlist=not should_capture_ai_log_content(),
         )
         await message.answer_photo(BufferedInputFile(result, filename="kie_edit.png"))
     except Exception as exc:
         latency_ms = int((time.monotonic() - start_ts) * 1000)
         err_cls, _ = classify_external_error(exc, provider="KIE")
+        capture_raw = should_capture_ai_log_content()
+        safe_err_msg = build_safe_error_summary(
+            exc,
+            error_classification=err_cls,
+            provider="KIE",
+            allow_raw=capture_raw,
+        )
+        safe_err_diag = build_safe_error_diagnostics(
+            exc,
+            provider="KIE",
+            model="image_edit",
+            error_classification=err_cls,
+            extra={"command": "/edit", "prompt_chars": len(prompt)},
+        )
         logger.error(
             "KIE image edit failed user_id=%s latency_ms=%s error_category=%s error=%s",
             actor_id,
             latency_ms,
             err_cls,
-            sanitize_secret_values(exc),
+            safe_err_msg,
         )
         await record_ai_attempt_log(
             user_id=actor_id,
@@ -4658,9 +4720,10 @@ async def process_image_edit(message: Message, bot: Bot):
             status="error",
             latency_ms=latency_ms,
             error_type=type(exc).__name__,
-            error_message=str(exc),
+            error_message=safe_err_msg,
             error_classification=err_cls,
-            diagnostics={"command": "/edit", "prompt_chars": len(prompt)},
+            diagnostics=safe_err_diag,
+            enforce_allowlist=not capture_raw,
         )
         await message.answer("⚠️ Не удалось отредактировать изображение. Подробности записаны в технические логи.")
     finally:
@@ -4702,6 +4765,7 @@ async def _debit_user_tokens_atomic(
     message: Message,
     *,
     notify_low_balance: bool = False,
+    insufficient_notice_suffix: str = "",
 ) -> bool:
     """Atomically deduct `cost` tokens using SQL CAS with float-drift protection."""
     debit_cost = round_tokens(cost)
@@ -4732,7 +4796,7 @@ async def _debit_user_tokens_atomic(
         fresh_balance = await session.scalar(select(User.balance).where(User.id == user_id))
         bal_display = round_tokens(fresh_balance if fresh_balance is not None else user.balance)
         await message.answer(
-            f"❌ Недостаточно токенов. Стоимость сообщения: {debit_cost:g}, твой баланс: {bal_display:g}",
+            f"❌ Недостаточно токенов. Стоимость сообщения: {debit_cost:g}, твой баланс: {bal_display:g}{insufficient_notice_suffix}",
             reply_markup=kb.token_alert_keyboard(),
         )
         return False
@@ -4777,6 +4841,15 @@ async def _debit_user_tokens_atomic(
     if should_send_low_alert and low_alert_text and bot is not None:
         async def _send_low_balance():
             try:
+                from crisis_safety import automatic_send_allowed as _crisis_auto_allowed
+                async with async_session_maker() as check_session:
+                    if not await _crisis_auto_allowed(check_session, user_id, "low_balance_alert_send"):
+                        logger.info(
+                            "Suppressed deferred low_balance_alert due to active crisis user_id=%s trace_id=%s",
+                            user_id,
+                            get_trace_id(),
+                        )
+                        return
                 await bot.send_message(user_id, low_alert_text, parse_mode="HTML")
             except Exception as exc:
                 logger.warning(
@@ -4816,6 +4889,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                 scope="topic",
                 alert_metadata={"entry": "chat_photo_caption"},
                 from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
             ):
                 return
             async with async_session_maker() as session:
@@ -4902,6 +4976,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         dialogue_id=snapshot.dialogue_id,
                         alert_metadata={"entry": "chat_photo_vision"},
                         from_user=message.from_user,
+                        message_id=getattr(message, "message_id", None),
                     ):
                         if debited_tokens > 0:
                             await _refund_user_tokens_atomic(user_id, debited_tokens)
@@ -4998,6 +5073,13 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
         raise
 
 
+_AUDIO_CRISIS_SAFETY_NOTICE = (
+    "\n\n🆘 Если тебе сейчас очень тяжело или нужна срочная помощь — напиши об этом текстом "
+    "(экстренная поддержка и контакты помощи работают сразу и бесплатно), "
+    "либо позвони: 112 / 8-800-100-49-94."
+)
+
+
 @router.message(UserStates.chatting, F.voice | F.audio)
 async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | None = None):
     user_id = message.from_user.id
@@ -5014,6 +5096,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
 
     persisted = False
     debited_tokens = 0.0
+    user_in_crisis = False
     try:
         async with get_user_chat_lock(user_id):
             caption_raw = (getattr(message, "caption", None) or "").strip()
@@ -5026,11 +5109,22 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                 scope="topic",
                 alert_metadata={"entry": "chat_audio_caption"},
                 from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
             ):
                 return
             async with async_session_maker() as session:
                 user = await session.get(User, user_id)
+                user_in_crisis = bool(user and user.crisis_detected_at)
                 if not user or not user.ai_disclaimer_accepted_at or (user.ai_disclaimer_version or 0) < 1:
+                    if user_in_crisis:
+                        await message.answer(
+                            "🎙 Распознавание голосовых сейчас недоступно. "
+                            "Если тебе нужна срочная помощь — напиши об этом текстом, это работает сразу и бесплатно."
+                        )
+                        await send_crisis_contacts_if_active(
+                            bot, user_id, message.chat.id, allow_repeat_response=True
+                        )
+                        return
                     await check_and_request_ai_disclaimer(
                         bot,
                         user_id,
@@ -5038,10 +5132,22 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         flow_type="topic",
                         payload={"topic_slug": (user.current_topic_slug or "free_session") if user else "free_session"},
                     )
+                    await message.answer(
+                        "🎙 Голосовые сообщения распознаются после подтверждения условий." + _AUDIO_CRISIS_SAFETY_NOTICE
+                    )
                     return
 
                 if user.is_blocked:
-                    await message.answer("⛔️ Ты заблокирован(а) администратором.")
+                    if user_in_crisis:
+                        await message.answer(
+                            "🎙 Распознавание голосовых недоступно. "
+                            "Экстренная текстовая помощь и контакты доступны сразу и бесплатно."
+                        )
+                        await send_crisis_contacts_if_active(
+                            bot, user_id, message.chat.id, allow_repeat_response=True
+                        )
+                        return
+                    await message.answer("⛔️ Ты заблокирован(а) администратором." + _AUDIO_CRISIS_SAFETY_NOTICE)
                     return
 
                 current_slug = user.current_topic_slug or "free_session"
@@ -5058,12 +5164,32 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                             )
                             effective_end = user_sub.end_date if user_sub else user.subscription_end
                             if not effective_end or normalize_msk_naive(effective_end) <= msk_now():
+                                if user_in_crisis:
+                                    await message.answer(
+                                        "🎙 Распознавание голосовых недоступно без активного доступа. "
+                                        "Если тебе сейчас тяжело — напиши об этом текстом, экстренная поддержка работает бесплатно."
+                                    )
+                                    await send_crisis_contacts_if_active(
+                                        bot, user_id, message.chat.id, allow_repeat_response=True
+                                    )
+                                    return
                                 await message.answer(
-                                    "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить.",
+                                    "❌ Твой доступ к образовательной программе истёк. Оформи доступ к программе, чтобы продолжить."
+                                    + _AUDIO_CRISIS_SAFETY_NOTICE,
                                     reply_markup=kb.payment_alert_keyboard(),
                                 )
                                 return
                     elif pay_conf.mode == 'token':
+                        debit_cost = round_tokens(pay_conf.cost_per_message)
+                        if user_in_crisis and round_tokens(user.balance) + TOKEN_EPSILON < debit_cost:
+                            await message.answer(
+                                "🎙 Распознавание голосовых недоступно при недостаточном балансе. "
+                                "Если тебе сейчас тяжело — напиши об этом текстом, экстренная поддержка работает бесплатно."
+                            )
+                            await send_crisis_contacts_if_active(
+                                bot, user_id, message.chat.id, allow_repeat_response=True
+                            )
+                            return
                         if not await _debit_user_tokens_atomic(
                             session,
                             bot,
@@ -5073,9 +5199,10 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                             pay_conf.low_balance_threshold,
                             message,
                             notify_low_balance=True,
+                            insufficient_notice_suffix=_AUDIO_CRISIS_SAFETY_NOTICE,
                         ):
                             return
-                        debited_tokens = round_tokens(pay_conf.cost_per_message)
+                        debited_tokens = debit_cost
 
                 current_did = await get_active_topic_dialogue_id(
                     session, user_id, current_slug, default=user.current_dialogue_id or 1
@@ -5105,6 +5232,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         dialogue_id=snapshot.dialogue_id,
                         alert_metadata={"entry": "chat_audio_transcript"},
                         from_user=message.from_user,
+                        message_id=getattr(message, "message_id", None),
                     ):
                         if debited_tokens > 0:
                             await _refund_user_tokens_atomic(user_id, debited_tokens)
@@ -5174,16 +5302,26 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         await kb.ai_response_keyboard_for_topic(snapshot.topic_slug, snapshot.dialogue_id),
                         user_id=snapshot.user_id,
                     )
-                except Exception:
-                    if crisis_was_detected_in_turn(user_id):
-                        await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
+                except Exception as exc:
+                    if crisis_was_detected_in_turn(user_id) or user_in_crisis:
+                        await send_crisis_contacts_if_active(
+                            bot, user_id, message.chat.id, allow_repeat_response=True
+                        )
                     refunded_amt = 0.0
                     if debited_tokens > 0:
                         await _refund_user_tokens_atomic(user_id, debited_tokens)
                         refunded_amt = debited_tokens
                         debited_tokens = 0.0
-                    logger.exception("Audio transcription failed")
-                    err_msg = "Не удалось распознать аудио. Попробуй позже."
+                    logger.error(
+                        "Audio transcription failed user_id=%s error_type=%s trace_id=%s",
+                        user_id,
+                        type(exc).__name__,
+                        get_trace_id(),
+                    )
+                    err_msg = (
+                        "Не удалось распознать аудио. Попробуй отправить сообщение текстом или повторить позже."
+                        + _AUDIO_CRISIS_SAFETY_NOTICE
+                    )
                     if refunded_amt > 0:
                         err_msg += f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
                     await message.answer(err_msg)
@@ -5229,17 +5367,32 @@ async def process_image_generation(message: Message, bot: Bot):
                 status="success",
                 latency_ms=latency_ms,
                 diagnostics={"command": "/image", "prompt_chars": len(prompt), "result_bytes": len(result)},
+                enforce_allowlist=not should_capture_ai_log_content(),
             )
             await message.answer_photo(BufferedInputFile(result, filename="kie_image.png"))
         except Exception as exc:
             latency_ms = int((time.monotonic() - start_ts) * 1000)
             err_cls, _ = classify_external_error(exc, provider="KIE")
+            capture_raw = should_capture_ai_log_content()
+            safe_err_msg = build_safe_error_summary(
+                exc,
+                error_classification=err_cls,
+                provider="KIE",
+                allow_raw=capture_raw,
+            )
+            safe_err_diag = build_safe_error_diagnostics(
+                exc,
+                provider="KIE",
+                model="image_generation",
+                error_classification=err_cls,
+                extra={"command": "/image", "prompt_chars": len(prompt)},
+            )
             logger.error(
                 "KIE image generation failed user_id=%s latency_ms=%s error_category=%s error=%s",
                 actor_id,
                 latency_ms,
                 err_cls,
-                sanitize_secret_values(exc),
+                safe_err_msg,
             )
             await record_ai_attempt_log(
                 user_id=actor_id,
@@ -5249,9 +5402,10 @@ async def process_image_generation(message: Message, bot: Bot):
                 status="error",
                 latency_ms=latency_ms,
                 error_type=type(exc).__name__,
-                error_message=str(exc),
+                error_message=safe_err_msg,
                 error_classification=err_cls,
-                diagnostics={"command": "/image", "prompt_chars": len(prompt)},
+                diagnostics=safe_err_diag,
+                enforce_allowlist=not capture_raw,
             )
             await message.answer("⚠️ Не удалось сгенерировать изображение. Подробности записаны в технические логи.")
         finally:
@@ -5291,6 +5445,7 @@ async def _process_chat_messages(
                 scope="topic",
                 alert_metadata={"entry": "chat_text"},
                 from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
             ):
                 return
             async with async_session_maker() as session:

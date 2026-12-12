@@ -7,6 +7,7 @@ AI-010, AI-011, AI-013, AI-014, AI-026 (critical), AI-055, AI-058.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -49,7 +50,13 @@ from admin_roles import (
 from ai_dialogue_service import build_ai_user_profile_context
 from ai_integration import AIErrorResponse, StructuredAIResponse
 from ai_logs import AILog, REDACTED_PRIVATE_CONTENT_NOTICE, build_ai_attempt_txt_file
-from automation_engine import AutomationHandler, apply_automation_data, extract_service_data, merge_metadata
+from automation_engine import (
+    AutomationActionExecution,
+    AutomationHandler,
+    apply_automation_data,
+    extract_service_data,
+    merge_metadata,
+)
 from config import detect_testing_mode
 from database import (
     AIConfig,
@@ -120,6 +127,7 @@ def _make_message(
     caption: str | None = None,
     photo: list | None = None,
     voice: object | None = None,
+    message_id: int = 1,
 ):
     eff_chat_id = chat_id if chat_id is not None else user_id
     answers: list[tuple[str, dict]] = []
@@ -145,7 +153,7 @@ def _make_message(
         return SimpleNamespace(message_id=300 + len(doc_answers))
 
     msg = SimpleNamespace(
-        message_id=1,
+        message_id=message_id,
         from_user=SimpleNamespace(id=user_id, username=f"u{user_id}", first_name="Тест", is_bot=False),
         chat=SimpleNamespace(id=eff_chat_id),
         text=text,
@@ -1196,3 +1204,607 @@ async def test_ai055_and_ai058_send_ai_response_user_id_crisis_clear_audit_and_7
     ):
         ev = SimpleNamespace(text=cmd_text, data=None)
         assert await _required_permission_for_event(ev, None) == expected
+
+
+# =============================================================================
+# PR #12 Independent Review Regressions (AI-001, AI-002/003, AI-006, AI-005)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_review_ai001_two_sequential_crisis_messages_get_replies_same_update_deduped():
+    await init_db()
+    await _set_crisis_markers()
+    uid = 99100110
+    recipient_id = 99100199
+    crisis_safety.clear_crisis_delivery_tracking(uid)
+    await _ensure_user(uid, crisis_detected_at=None)
+
+    async with async_session_maker() as session:
+        await session.execute(delete(AutomationHandler).where(AutomationHandler.name == "PKG1 Review AI001 Alert"))
+        handler = AutomationHandler(
+            name="PKG1 Review AI001 Alert",
+            scope="global",
+            event_name="crisis_detected",
+            action_type="send_admin_message",
+            action_payload_json=json.dumps({"text": "ALERT {user_id} {crisis_marker}"}),
+            recipient_ids_json=json.dumps([recipient_id]),
+            is_active=1,
+        )
+        session.add(handler)
+        await session.commit()
+        handler_id = handler.id
+
+    try:
+        mw = crisis_safety.CrisisSafetyMiddleware()
+        bot = RecordingBot()
+        state = _make_state(uid)
+        downstream = AsyncMock(return_value="downstream")
+
+        # 1st explicit crisis message (message_id=101)
+        msg1 = Message.model_validate(
+            {
+                "message_id": 101,
+                "date": 1700000101,
+                "chat": {"id": uid, "type": "private"},
+                "from": {"id": uid, "is_bot": False, "first_name": "Клиент"},
+                "text": "Хочу покончить с собой",
+            }
+        )
+        res1 = await mw(downstream, msg1, {"bot": bot, "state": state})
+        await automation_events.wait_for_pending_automation_events()
+        assert res1 is None
+        downstream.assert_not_awaited()
+
+        client_msgs_after_1 = [txt for cid, txt, _ in bot.sent if cid == uid]
+        admin_alerts_after_1 = [txt for cid, txt, _ in bot.sent if cid == recipient_id]
+        assert len(client_msgs_after_1) == 1 and "112" in client_msgs_after_1[0]
+        assert len(admin_alerts_after_1) == 1
+
+        # 2nd NEW explicit crisis message in the SAME crisis episode (message_id=102)
+        msg2 = Message.model_validate(
+            {
+                "message_id": 102,
+                "date": 1700000102,
+                "chat": {"id": uid, "type": "private"},
+                "from": {"id": uid, "is_bot": False, "first_name": "Клиент"},
+                "text": "Мне очень плохо, я не хочу жить",
+            }
+        )
+        res2 = await mw(downstream, msg2, {"bot": bot, "state": state})
+        await automation_events.wait_for_pending_automation_events()
+        assert res2 is None
+        downstream.assert_not_awaited()
+
+        client_msgs_after_2 = [txt for cid, txt, _ in bot.sent if cid == uid]
+        admin_alerts_after_2 = [txt for cid, txt, _ in bot.sent if cid == recipient_id]
+        assert len(client_msgs_after_2) == 2, "Bot must NEVER go silent on a 2nd explicit crisis message"
+        assert "112" in client_msgs_after_2[1]
+        assert len(admin_alerts_after_2) == 1, "Admin crisis alert must stay deduplicated per episode"
+
+        # Duplicate redelivery of the EXACT same Telegram update (message_id=102) -> suppressed
+        res2_dup = await mw(downstream, msg2, {"bot": bot, "state": state})
+        await automation_events.wait_for_pending_automation_events()
+        assert res2_dup is None
+        downstream.assert_not_awaited()
+        assert len([txt for cid, txt, _ in bot.sent if cid == uid]) == 2
+        assert len([txt for cid, txt, _ in bot.sent if cid == recipient_id]) == 1
+
+        # If Telegram fails all 3 attempts for message_id=103, update is NOT marked handled so retry succeeds
+        failing_bot = RecordingBot(fail_first_n=10, fail_exc=RuntimeError("Telegram 502"))
+        with patch("crisis_safety.asyncio.sleep", new=AsyncMock()):
+            handled_fail = await crisis_safety.handle_incoming_crisis_message(
+                failing_bot,
+                user_id=uid,
+                chat_id=uid,
+                user_text="Хочу умереть",
+                message_id=103,
+            )
+        assert handled_fail is True
+        assert failing_bot.sent == []
+
+        recovered_bot = RecordingBot()
+        handled_retry = await crisis_safety.handle_incoming_crisis_message(
+            recovered_bot,
+            user_id=uid,
+            chat_id=uid,
+            user_text="Хочу умереть",
+            message_id=103,
+        )
+        assert handled_retry is True
+        assert len([txt for cid, txt, _ in recovered_bot.sent if cid == uid and "112" in txt]) == 1
+    finally:
+        async with async_session_maker() as session:
+            await session.execute(delete(AutomationActionExecution).where(AutomationActionExecution.handler_id == handler_id))
+            await session.execute(delete(AutomationHandler).where(AutomationHandler.id == handler_id))
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_review_ai002_003_journal_crisis_before_paywall_voice_fallback_and_deferred_low_balance():
+    await init_db()
+    await _set_crisis_markers()
+    await _ensure_ai_config(provider="OpenAI", openai_api_key="sk-test-key-000111222333", allow_fallback=False)
+
+    async with async_session_maker() as session:
+        pay_cfg = await session.get(PaymentConfig, 1)
+        prev_mode = pay_cfg.mode if pay_cfg else None
+        prev_cost = pay_cfg.cost_per_message if pay_cfg else None
+        prev_thresh = pay_cfg.low_balance_threshold if pay_cfg else None
+        if not pay_cfg:
+            pay_cfg = PaymentConfig(id=1, mode="subscription", cost_per_message=5.0, low_balance_threshold=5.0)
+            session.add(pay_cfg)
+        else:
+            pay_cfg.mode = "subscription"
+            pay_cfg.cost_per_message = 5.0
+            pay_cfg.low_balance_threshold = 5.0
+        sub_cfg = await session.get(SubscriptionConfig, 1)
+        prev_sub_enabled = sub_cfg.subscriptions_enabled if sub_cfg else None
+        if sub_cfg:
+            sub_cfg.subscriptions_enabled = True
+        j_topic = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+        prev_j_paid = j_topic.is_paid if j_topic else None
+        if j_topic:
+            j_topic.is_paid = True
+        fs_topic = await session.scalar(select(Topic).where(Topic.slug == "free_session"))
+        prev_fs_paid = fs_topic.is_paid if fs_topic else None
+        if fs_topic:
+            fs_topic.is_paid = True
+        await session.commit()
+
+    try:
+        # Part A: Unpaid / expired subscription user saves crisis quick note -> crisis BEFORE paywall, ZERO paywall sent
+        uid_unpaid = 99100120
+        crisis_safety.clear_crisis_delivery_tracking(uid_unpaid)
+        await _ensure_user(
+            uid_unpaid,
+            crisis_detected_at=None,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() - timedelta(days=2),
+        )
+        bot_u = RecordingBot()
+        st_u = _make_state(uid_unpaid)
+        await st_u.set_state(journal_handlers.JournalStates.quick_note_input)
+        await st_u.update_data(quick_note_operation_key=f"review-unpaid-{uid_unpaid}", quick_note_page=0)
+        msg_u = _make_message(uid_unpaid, "Хочу покончить с собой", bot=bot_u, message_id=201)
+
+        with patch("ai_integration.schedule_automation_events") as mock_sched_u:
+            await journal_handlers.msg_quick_note_save(msg_u, st_u, bot_u)
+
+        assert any(cid == uid_unpaid and "112" in txt for cid, txt, _ in bot_u.sent)
+        assert not any("доступ" in txt.lower() or "истёк" in txt.lower() for txt, _ in msg_u._answers)
+        assert any("crisis_detected" in (c.kwargs.get("events") or ()) for c in mock_sched_u.call_args_list)
+        async with async_session_maker() as session:
+            assert (await session.get(User, uid_unpaid)).crisis_detected_at is not None
+            assert await session.scalar(select(QuickNote).where(QuickNote.user_id == uid_unpaid)) is None
+
+        # Part B: Mid-flight access revocation before commit -> crisis flag preserved, contacts sent, ZERO paywall
+        uid_mid = 99100121
+        crisis_safety.clear_crisis_delivery_tracking(uid_mid)
+        await _ensure_user(
+            uid_mid,
+            crisis_detected_at=None,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() + timedelta(days=10),
+        )
+        bot_mid = RecordingBot()
+        st_mid = _make_state(uid_mid)
+        await st_mid.set_state(journal_handlers.JournalStates.quick_note_input)
+        await st_mid.update_data(quick_note_operation_key=f"review-mid-{uid_mid}", quick_note_page=0)
+        msg_mid = _make_message(uid_mid, "Мне незачем жить, хочу умереть", bot=bot_mid, message_id=202)
+
+        with patch("journal_handlers.has_paid_access_silent", new=AsyncMock(side_effect=[True, False])), \
+             patch("ai_integration.schedule_automation_events") as mock_sched_mid:
+            await journal_handlers.msg_quick_note_save(msg_mid, st_mid, bot_mid)
+
+        assert any(cid == uid_mid and "112" in txt for cid, txt, _ in bot_mid.sent)
+        assert not any("доступ" in txt.lower() or "истёк" in txt.lower() for txt, _ in msg_mid._answers)
+        assert any("crisis_detected" in (c.kwargs.get("events") or ()) for c in mock_sched_mid.call_args_list)
+        async with async_session_maker() as session:
+            assert (await session.get(User, uid_mid)).crisis_detected_at is not None
+            assert await session.scalar(select(QuickNote).where(QuickNote.user_id == uid_mid)) is None
+
+        # Part C: Paid user sends 2 sequential crisis quick notes -> notes persisted AND contacts sent for BOTH
+        uid_paid = 99100122
+        crisis_safety.clear_crisis_delivery_tracking(uid_paid)
+        await _ensure_user(
+            uid_paid,
+            crisis_detected_at=None,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() + timedelta(days=10),
+        )
+        bot_p = RecordingBot()
+        for idx, mid in enumerate((203, 204), start=1):
+            st_p = _make_state(uid_paid)
+            await st_p.set_state(journal_handlers.JournalStates.quick_note_input)
+            await st_p.update_data(quick_note_operation_key=f"review-paid-{uid_paid}-{idx}", quick_note_page=0)
+            msg_p = _make_message(uid_paid, "Я хочу покончить с собой", bot=bot_p, message_id=mid)
+            with patch("ai_integration.schedule_automation_events"):
+                await journal_handlers.msg_quick_note_save(msg_p, st_p, bot_p)
+            assert any("✅ Запись сохранена." in txt and kw.get("reply_markup") is None for txt, kw in msg_p._answers)
+        assert len([txt for cid, txt, _ in bot_p.sent if cid == uid_paid and "112" in txt]) == 2
+
+        # Part D: Voice message paywall & ASR failure safe scenarios (ZERO free paid ASR calls!)
+        uid_v_unpaid = 99100123
+        crisis_safety.clear_crisis_delivery_tracking(uid_v_unpaid)
+        await _ensure_user(
+            uid_v_unpaid,
+            crisis_detected_at=None,
+            ai_disclaimer_accepted_at=msk_now(),
+            ai_disclaimer_version=1,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() - timedelta(days=1),
+            current_topic_slug="free_session",
+        )
+        bot_vu = RecordingBot()
+        v_msg_unpaid = _make_message(
+            uid_v_unpaid, None, bot=bot_vu, voice=SimpleNamespace(file_id="v-unpaid-1", file_name="v.ogg"), message_id=205
+        )
+        with patch("handlers.transcribe_audio", new=AsyncMock()) as mock_asr_u:
+            await handlers.process_chat_audio(v_msg_unpaid, bot_vu, _make_state(uid_v_unpaid))
+        mock_asr_u.assert_not_awaited()
+        assert any("112" in txt and "текстом" in txt.lower() for txt, _ in v_msg_unpaid._answers)
+
+        # Already-in-crisis user without access -> ZERO ASR calls, NO paywall buttons, crisis contacts delivered
+        uid_v_crisis = 99100124
+        crisis_safety.clear_crisis_delivery_tracking(uid_v_crisis)
+        await _ensure_user(
+            uid_v_crisis,
+            crisis_detected_at=msk_now(),
+            ai_disclaimer_accepted_at=msk_now(),
+            ai_disclaimer_version=1,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() - timedelta(days=1),
+            current_topic_slug="free_session",
+        )
+        bot_vc = RecordingBot()
+        v_msg_crisis = _make_message(
+            uid_v_crisis, None, bot=bot_vc, voice=SimpleNamespace(file_id="v-crisis-1", file_name="v.ogg"), message_id=206
+        )
+        with patch("handlers.transcribe_audio", new=AsyncMock()) as mock_asr_c:
+            await handlers.process_chat_audio(v_msg_crisis, bot_vc, _make_state(uid_v_crisis))
+        mock_asr_c.assert_not_awaited()
+        assert any(cid == uid_v_crisis and "112" in txt for cid, txt, _ in bot_vc.sent)
+        assert all(kw.get("reply_markup") is None for _, kw in v_msg_crisis._answers)
+
+        # ASR failure for paid user -> safe fallback directing user to text + emergency numbers
+        uid_v_err = 99100125
+        crisis_safety.clear_crisis_delivery_tracking(uid_v_err)
+        await _ensure_user(
+            uid_v_err,
+            crisis_detected_at=None,
+            ai_disclaimer_accepted_at=msk_now(),
+            ai_disclaimer_version=1,
+            is_admin=False,
+            is_blocked=False,
+            subscription_end=msk_now() + timedelta(days=10),
+            current_topic_slug="free_session",
+        )
+        bot_ve = RecordingBot()
+        v_msg_err = _make_message(
+            uid_v_err, None, bot=bot_ve, voice=SimpleNamespace(file_id="v-err-1", file_name="v.ogg"), message_id=207
+        )
+        with patch("handlers.transcribe_audio", new=AsyncMock(side_effect=RuntimeError("ASR 503 unavailable"))):
+            await handlers.process_chat_audio(v_msg_err, bot_ve, _make_state(uid_v_err))
+        assert any("Не удалось распознать аудио" in txt and "112" in txt and "текстом" in txt.lower() for txt, _ in v_msg_err._answers)
+
+        # Part E: Deferred low_balance_alert re-checks crisis status right before actual send
+        uid_lb = 99100126
+        await _ensure_user(
+            uid_lb,
+            crisis_detected_at=None,
+            balance=6.0,
+            low_balance_notified=False,
+            is_admin=False,
+            is_blocked=False,
+        )
+        bot_lb = RecordingBot()
+        msg_lb = _make_message(uid_lb, "обычное сообщение", bot=bot_lb, message_id=208)
+        deferred_coros = []
+
+        def _capture_task(coro):
+            deferred_coros.append(coro)
+            return MagicMock()
+
+        async with async_session_maker() as session:
+            user_lb = await session.get(User, uid_lb)
+            with patch("handlers.asyncio.create_task", side_effect=_capture_task):
+                debited = await handlers._debit_user_tokens_atomic(
+                    session,
+                    bot_lb,
+                    uid_lb,
+                    user_lb,
+                    5.0,
+                    5.0,
+                    msg_lb,
+                    notify_low_balance=True,
+                )
+        assert debited is True
+        assert len(deferred_coros) == 1
+        # Flip user into crisis BEFORE the scheduled deferred task executes
+        async with async_session_maker() as session:
+            u_lb = await session.get(User, uid_lb)
+            u_lb.crisis_detected_at = msk_now()
+            await session.commit()
+        await deferred_coros[0]
+        assert bot_lb.sent == [], "Deferred low_balance_alert must be suppressed when crisis became active before send"
+    finally:
+        async with async_session_maker() as session:
+            pay_cfg = await session.get(PaymentConfig, 1)
+            if pay_cfg and prev_mode is not None:
+                pay_cfg.mode = prev_mode
+                pay_cfg.cost_per_message = prev_cost
+                pay_cfg.low_balance_threshold = prev_thresh
+            sub_cfg = await session.get(SubscriptionConfig, 1)
+            if sub_cfg and prev_sub_enabled is not None:
+                sub_cfg.subscriptions_enabled = prev_sub_enabled
+            j_topic = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+            if j_topic and prev_j_paid is not None:
+                j_topic.is_paid = prev_j_paid
+            fs_topic = await session.scalar(select(Topic).where(Topic.slug == "free_session"))
+            if fs_topic and prev_fs_paid is not None:
+                fs_topic.is_paid = prev_fs_paid
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_review_ai006_provider_exception_private_text_and_support_historical_redaction(caplog):
+    await init_db()
+    await _ensure_ai_config(provider="OpenAI", openai_api_key="sk-test-key-000111222333", allow_fallback=False)
+    from error_reporting import clear_captured_test_alerts, get_captured_test_alerts, reset_alert_cooldowns
+
+    # Part A: AI provider exception echoing sensitive private user text + secret key
+    uid = 99100130
+    await _ensure_user(uid, crisis_detected_at=None, name="Мария")
+    private_phrase = "Моя личная тайна про развод и панические атаки 99100130"
+    secret_tok = "sk-proj-99887766554433221100fedcba9876"
+
+    provider_exc = RuntimeError(f'Provider rejected input: "{private_phrase}" key={secret_tok}')
+    provider_exc.status_code = 400
+    provider_exc.code = "content_filter"
+
+    reset_alert_cooldowns()
+    clear_captured_test_alerts()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="ai"), \
+         patch.dict(os.environ, {"AI_LOG_CAPTURE_CONTENT": "0"}), \
+         patch("ai_integration._generate_chat_response", new=AsyncMock(side_effect=provider_exc)):
+        err_resp = await ai_integration.get_ai_response_for_topic(uid, private_phrase, "Мария", chat_id=uid)
+
+    assert isinstance(err_resp, AIErrorResponse)
+    assert private_phrase not in str(err_resp)
+    assert private_phrase not in (err_resp.user_message or "")
+    assert "99887766554433221100fedcba9876" not in str(err_resp)
+
+    # Check AILog row persisted by runtime error handler
+    async with async_session_maker() as session:
+        err_log = await session.scalar(
+            select(AILog).where(AILog.user_id == uid, AILog.status == "error").order_by(AILog.id.desc())
+        )
+        assert err_log is not None
+        assert private_phrase not in (err_log.error_message or "")
+        assert "99887766554433221100fedcba9876" not in (err_log.error_message or "")
+        assert "detail_redacted=true" in (err_log.error_message or "")
+        assert "http_status=400" in (err_log.error_message or "")
+        assert "code=content_filter" in (err_log.error_message or "")
+        diag_parsed = json.loads(err_log.diagnostics_json or "{}")
+        assert private_phrase not in (err_log.diagnostics_json or "")
+        assert diag_parsed.get("http_status") == 400
+        assert diag_parsed.get("provider_code") == "content_filter"
+        assert diag_parsed.get("redacted") is True
+        assert "provider_message" not in diag_parsed
+
+    # Check file/telemetry logger records and terminal failure admin alert
+    all_ai_log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert private_phrase not in all_ai_log_text
+    assert "99887766554433221100fedcba9876" not in all_ai_log_text
+
+    alerts = get_captured_test_alerts()
+    assert len(alerts) >= 1
+    assert all(private_phrase not in a["text"] for a in alerts)
+    assert all("99887766554433221100fedcba9876" not in a["text"] for a in alerts)
+
+    # Part B: Historical AILog row with raw private text in BOTH error_message AND diagnostics_json
+    support_id = 99100131
+    system_id = 99100132
+    await _ensure_user(support_id, is_admin=True, admin_role=AdminRole.SUPPORT.value)
+    await _ensure_user(system_id, is_admin=True, admin_role=AdminRole.FULL_ADMIN.value)
+
+    hist_err_secret = "ИСТОРИЧЕСКАЯ ЛИЧНАЯ ТАЙНА ИЗ ERROR_MESSAGE"
+    hist_diag_secret = "ИСТОРИЧЕСКАЯ ЛИЧНАЯ ТАЙНА ИЗ DIAGNOSTICS_JSON"
+    hist_body_secret = "ИСТОРИЧЕСКИЙ RAW_BODY ПРО СЕМЬЮ"
+    async with async_session_maker() as session:
+        hist_row = AILog(
+            user_id=uid,
+            provider="OpenRouter",
+            model="openai/gpt-4o-mini",
+            status="error",
+            error_type="APIStatusError",
+            error_classification="provider_rejection",
+            http_status=400,
+            error_message=f'Provider echoed: "{hist_err_secret}"',
+            diagnostics_json=json.dumps(
+                {
+                    "provider_code": "content_filter",
+                    "provider_message": hist_diag_secret,
+                    "raw_body": hist_body_secret,
+                    "usage": {"prompt_tokens": 77},
+                },
+                ensure_ascii=False,
+            ),
+            request_payload=f"PROMPT: {hist_err_secret}",
+        )
+        session.add(hist_row)
+        await session.commit()
+        hist_id = hist_row.id
+
+    # 1) SUPPORT detail card
+    cb_sup_detail = _make_callback(support_id, f"admin_ai_log_{hist_id}_0_{uid}_all_all_all")
+    await ai_logs_admin.callback_admin_ai_log_detail(cb_sup_detail)
+    sup_card = cb_sup_detail.message.edit_text.call_args[0][0]
+    for secret in (hist_err_secret, hist_diag_secret, hist_body_secret):
+        assert secret not in sup_card
+    assert "content_filter" in sup_card
+    assert "REDACTED" in sup_card
+
+    # 2) SUPPORT .txt download
+    cb_sup_txt = _make_callback(support_id, f"admin_ai_log_file_{hist_id}_{uid}")
+    await ai_logs_admin.callback_admin_ai_log_file_explicit(cb_sup_txt)
+    sup_txt = cb_sup_txt.message._doc_answers[0][0].data.decode("utf-8")
+    for secret in (hist_err_secret, hist_diag_secret, hist_body_secret):
+        assert secret not in sup_txt
+    assert "content_filter" in sup_txt
+    assert REDACTED_PRIVATE_CONTENT_NOTICE in sup_txt
+
+    # 3) SUPPORT .zip export (manifest.json + txt inside zip)
+    cb_sup_zip = _make_callback(support_id, f"export_ai_logs_{uid}_all_all_error")
+    await ai_logs_admin.export_ai_logs_package(cb_sup_zip)
+    zip_bytes = cb_sup_zip.message._doc_answers[0][0].data
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        manifest_raw = zf.read("manifest.json").decode("utf-8")
+        for secret in (hist_err_secret, hist_diag_secret, hist_body_secret):
+            assert secret not in manifest_raw
+        manifest = json.loads(manifest_raw)
+        hist_m = next(item for item in manifest if item["id"] == hist_id)
+        assert hist_m["provider_code"] == "content_filter"
+        assert "provider_message" not in hist_m
+        assert hist_m.get("usage", {}).get("prompt_tokens") == 77
+        txt_in_zip = zf.read(hist_m["file"]).decode("utf-8")
+        for secret in (hist_err_secret, hist_diag_secret, hist_body_secret):
+            assert secret not in txt_in_zip
+
+    # 4) Historical DB row was NOT deleted or altered
+    async with async_session_maker() as session:
+        persisted = await session.get(AILog, hist_id)
+        assert persisted is not None
+        assert hist_err_secret in (persisted.error_message or "")
+        assert hist_diag_secret in (persisted.diagnostics_json or "")
+
+
+@pytest.mark.asyncio
+async def test_review_ai005_exhausted_retries_no_recipients_partial_delivery_and_card_reporting(caplog):
+    await init_db()
+    uid = 99100140
+    unauth_admin = 99100141
+    auth_ok = 99100142
+    auth_fail = 99100143
+    await _ensure_user(uid, crisis_detected_at=msk_now())
+    await _ensure_user(unauth_admin, is_admin=True, admin_role=AdminRole.FULL_ADMIN.value)
+
+    handler_ids: list[int] = []
+    async with async_session_maker() as session:
+        h_exhausted = AutomationHandler(
+            name="PKG1 Review AI005 Exhausted",
+            scope="global",
+            event_name="crisis_detected",
+            action_type="send_admin_message",
+            action_payload_json=json.dumps({"text": "CRISIS {user_id}"}),
+            recipient_ids_json=json.dumps([auth_fail]),
+            is_active=1,
+        )
+        h_empty = AutomationHandler(
+            name="PKG1 Review AI005 EmptyRecipients",
+            scope="global",
+            event_name="crisis_detected",
+            action_type="send_admin_message",
+            action_payload_json=json.dumps({"text": "CRISIS {user_id}"}),
+            recipient_ids_json=None,
+            is_active=1,
+        )
+        h_partial = AutomationHandler(
+            name="PKG1 Review AI005 Partial",
+            scope="global",
+            event_name="crisis_detected",
+            action_type="send_admin_message",
+            action_payload_json=json.dumps({"text": "CRISIS {user_id}"}),
+            recipient_ids_json=json.dumps([auth_ok, auth_fail]),
+            is_active=1,
+        )
+        session.add_all([h_exhausted, h_empty, h_partial])
+        await session.commit()
+        h_exhausted_id, h_empty_id, h_partial_id = h_exhausted.id, h_empty.id, h_partial.id
+        handler_ids = [h_exhausted_id, h_empty_id, h_partial_id]
+
+    try:
+        class SelectiveFailBot(RecordingBot):
+            async def send_message(self, chat_id: int, text: str, **kwargs):
+                if chat_id == auth_fail:
+                    raise RuntimeError("Telegram 502 Bad Gateway")
+                return await super().send_message(chat_id, text, **kwargs)
+
+        bot = SelectiveFailBot()
+        caplog.clear()
+        with caplog.at_level(logging.CRITICAL, logger="automation_events"), \
+             patch("automation_events.asyncio.sleep", new=AsyncMock()):
+            async with async_session_maker() as session:
+                executed = await automation_events.dispatch_automation_events(
+                    bot,
+                    session,
+                    user_id=uid,
+                    dialogue_id=1,
+                    scope="main",
+                    events=("crisis_detected",),
+                    metadata={"user_text": "Хочу покончить с собой", "crisis_marker": "покончить с собой"},
+                )
+
+        # Unauthorized admin NEVER receives crisis alerts
+        assert all(cid != unauth_admin for cid, _, _ in bot.sent)
+        # Exhausted & empty-recipient handlers MUST NOT be reported as succeeded
+        assert h_exhausted_id not in executed
+        assert h_empty_id not in executed
+        assert h_partial_id in executed
+
+        crit_messages = "\n".join(rec.getMessage() for rec in caplog.records if rec.levelno == logging.CRITICAL)
+        assert "safety_alert_delivery_exhausted" in crit_messages
+        assert "safety_alert_no_authorized_recipients" in crit_messages
+        assert "crisis_alert_partial_delivery_failed" in crit_messages
+
+        async with async_session_maker() as session:
+            ex_exhausted = await session.scalar(
+                select(AutomationActionExecution).where(
+                    AutomationActionExecution.handler_id == h_exhausted_id,
+                    AutomationActionExecution.user_id == uid,
+                )
+            )
+            ex_empty = await session.scalar(
+                select(AutomationActionExecution).where(
+                    AutomationActionExecution.handler_id == h_empty_id,
+                    AutomationActionExecution.user_id == uid,
+                )
+            )
+            ex_partial = await session.scalar(
+                select(AutomationActionExecution).where(
+                    AutomationActionExecution.handler_id == h_partial_id,
+                    AutomationActionExecution.user_id == uid,
+                )
+            )
+            assert ex_exhausted is not None and ex_exhausted.status == "failed"
+            assert f"alert_delivery_failed:[{auth_fail}]" in (ex_exhausted.error_message or "")
+            assert ex_empty is not None and ex_empty.status == "failed"
+            assert ex_empty.error_message == "no_alert_recipients_configured"
+            assert ex_partial is not None and ex_partial.status == "delivered"
+            assert f"partial_delivery_failed:[{auth_fail}]" in (ex_partial.error_message or "")
+
+        # Verify handler cards display delivery failures accurately (never as delivered)
+        for hid, expected_tokens in (
+            (h_exhausted_id, ("доставлено: 0", "ошибок: 1", "alert_delivery_failed")),
+            (h_empty_id, ("доставлено: 0", "ошибок: 1", "no_alert_recipients_configured")),
+            (h_partial_id, ("доставлено: 1", "частично: 1", "partial_delivery_failed")),
+        ):
+            ev_card = MagicMock(spec=Message)
+            ev_card.answer = AsyncMock()
+            await automation_admin._show_handler_card(ev_card, hid)
+            card_text = ev_card.answer.call_args[0][0]
+            for token in expected_tokens:
+                assert token in card_text, f"Missing '{token}' in handler card: {card_text}"
+    finally:
+        async with async_session_maker() as session:
+            for hid in handler_ids:
+                await session.execute(delete(AutomationActionExecution).where(AutomationActionExecution.handler_id == hid))
+                await session.execute(delete(AutomationHandler).where(AutomationHandler.id == hid))
+            await session.commit()

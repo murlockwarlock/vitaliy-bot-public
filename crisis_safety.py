@@ -1,7 +1,9 @@
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 import re
+import time
 import unicodedata
 from contextvars import ContextVar
 from datetime import datetime
@@ -23,10 +25,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger("crisis_safety")
 
 _crisis_turn_user_id: ContextVar[int | None] = ContextVar("crisis_turn_user_id", default=None)
-# Tracks (user_id -> crisis_detected_at) where crisis contacts were actually delivered to Telegram.
-# If contacts failed to deliver (e.g. AI failure returned early or Telegram was temporarily unreachable),
-# retry/subsequent crisis turns will still deliver contacts instead of silently suppressing them.
+# Episode-scoped delivery tracking for post-LLM crisis contact attachment (send_ai_response).
+# Kept strictly separate from per-update deduplication for explicit incoming crisis messages
+# (handle_incoming_crisis_message) and from episode-scoped admin alert deduplication (automation_events.py).
 _delivered_contact_episodes: dict[int, datetime] = {}
+# Bounded TTL deduplication of identical Telegram updates (chat_id, message_id) so webhook/polling
+# redelivery or duplicate middleware+handler calls do not emit duplicate crisis replies, while
+# every NEW explicit crisis message ALWAYS receives a safe response.
+_CRISIS_UPDATE_DEDUP_TTL_SECONDS = 300.0
+_CRISIS_UPDATE_DEDUP_MAX_ENTRIES = 4096
+_handled_crisis_updates: OrderedDict[tuple[int, int], float] = OrderedDict()
+_inflight_crisis_updates: set[tuple[int, int]] = set()
 
 CRISIS_CONTACTS_MAX_ATTEMPTS = 3
 
@@ -483,8 +492,56 @@ async def get_crisis_marker_settings(session: "AsyncSession"):
     return config, enabled, get_configured_crisis_markers(config)
 
 
-def clear_crisis_delivery_tracking(user_id: int) -> None:
+def _normalize_message_id(message_id: Any) -> int | None:
+    if isinstance(message_id, bool):
+        return None
+    return message_id if isinstance(message_id, int) else None
+
+
+def _prune_handled_crisis_updates(now_mono: float | None = None) -> None:
+    now_ts = time.monotonic() if now_mono is None else now_mono
+    cutoff = now_ts - _CRISIS_UPDATE_DEDUP_TTL_SECONDS
+    while _handled_crisis_updates:
+        oldest_key, oldest_ts = next(iter(_handled_crisis_updates.items()))
+        if oldest_ts < cutoff or len(_handled_crisis_updates) > _CRISIS_UPDATE_DEDUP_MAX_ENTRIES:
+            _handled_crisis_updates.pop(oldest_key, None)
+        else:
+            break
+
+
+def _is_crisis_update_duplicate(chat_id: int, message_id: Any) -> bool:
+    norm_mid = _normalize_message_id(message_id)
+    if norm_mid is None:
+        return False
+    key = (int(chat_id), norm_mid)
+    now_ts = time.monotonic()
+    _prune_handled_crisis_updates(now_ts)
+    if key in _inflight_crisis_updates:
+        return True
+    seen_ts = _handled_crisis_updates.get(key)
+    return seen_ts is not None and (now_ts - seen_ts) <= _CRISIS_UPDATE_DEDUP_TTL_SECONDS
+
+
+def _mark_crisis_update_handled(chat_id: int, message_id: Any) -> None:
+    norm_mid = _normalize_message_id(message_id)
+    if norm_mid is None:
+        return
+    key = (int(chat_id), norm_mid)
+    now_ts = time.monotonic()
+    _handled_crisis_updates[key] = now_ts
+    _handled_crisis_updates.move_to_end(key)
+    _prune_handled_crisis_updates(now_ts)
+
+
+def clear_crisis_delivery_tracking(user_id: int, chat_id: int | None = None) -> None:
     _delivered_contact_episodes.pop(user_id, None)
+    target_chats = {int(user_id)}
+    if chat_id is not None:
+        target_chats.add(int(chat_id))
+    for key in [k for k in _handled_crisis_updates if k[0] in target_chats]:
+        _handled_crisis_updates.pop(key, None)
+    for key in [k for k in _inflight_crisis_updates if k[0] in target_chats]:
+        _inflight_crisis_updates.discard(key)
 
 
 def clear_crisis_turn_signal() -> None:
@@ -597,9 +654,15 @@ async def send_crisis_contacts_if_active(
     chat_id: int | None = None,
     *,
     force_if_unregistered: bool = False,
+    allow_repeat_response: bool = False,
 ) -> bool:
     """Deliver crisis contacts with bounded safe retries. Never promises delivery if Telegram is down;
     logs failures and preserves retryability when delivery does not succeed.
+
+    When allow_repeat_response=False (default, used when attaching contacts after an LLM reply),
+    contacts are sent once per crisis episode. When allow_repeat_response=True (used when a new
+    explicit crisis message is intercepted before the LLM), contacts are ALWAYS delivered so the
+    bot never goes silent on repeated crisis pleas.
     """
     from database import User, async_session_maker
     from menu_service import configured_internal_menu_markup
@@ -609,7 +672,7 @@ async def send_crisis_contacts_if_active(
         user = await session.get(User, user_id)
         if user and user.crisis_detected_at:
             episode_ts = user.crisis_detected_at
-            if _delivered_contact_episodes.get(user_id) == episode_ts:
+            if not allow_repeat_response and _delivered_contact_episodes.get(user_id) == episode_ts:
                 return False
         elif not force_if_unregistered:
             return False
@@ -628,10 +691,11 @@ async def send_crisis_contacts_if_active(
             if episode_ts is not None:
                 _delivered_contact_episodes[user_id] = episode_ts
             logger.info(
-                "crisis_contacts_delivered user_id=%s chat_id=%s attempt=%s trace_id=%s",
+                "crisis_contacts_delivered user_id=%s chat_id=%s attempt=%s repeat=%s trace_id=%s",
                 user_id,
                 target_chat_id,
                 attempt,
+                allow_repeat_response,
                 get_trace_id(),
             )
             return True
@@ -668,6 +732,13 @@ async def send_crisis_contacts_if_active(
             )
             if attempt < CRISIS_CONTACTS_MAX_ATTEMPTS:
                 await asyncio.sleep(0.25 * attempt)
+    logger.critical(
+        "crisis_contacts_delivery_exhausted user_id=%s chat_id=%s attempts=%s trace_id=%s",
+        user_id,
+        target_chat_id,
+        CRISIS_CONTACTS_MAX_ATTEMPTS,
+        get_trace_id(),
+    )
     return False
 
 
@@ -683,11 +754,18 @@ async def handle_incoming_crisis_message(
     dialogue_id: int = 1,
     alert_metadata: dict[str, Any] | None = None,
     from_user: Any = None,
+    message_id: int | None = None,
 ) -> bool:
     """Free, pre-paywall, pre-disclaimer, pre-LLM crisis safety gate.
 
     Returns True when a crisis marker matched and crisis response/contacts were handled
     (caller MUST stop processing — no disclaimer, no paywall, no token debit, no commercial LLM).
+
+    Deduplication semantics:
+    - Admin crisis alerts are deduplicated per crisis episode in automation_events.py.
+    - Client crisis responses are sent for EVERY new explicit crisis message (never silent on
+      repeat crisis messages within the same episode), while duplicate deliveries of the exact
+      same Telegram update (chat_id, message_id) are suppressed.
     """
     if not user_text or not str(user_text).strip():
         return False
@@ -697,9 +775,21 @@ async def handle_incoming_crisis_message(
     from error_reporting import get_active_bot
 
     trace_id = ensure_trace_id("crisis")
+    norm_message_id = _normalize_message_id(message_id)
+    if _is_crisis_update_duplicate(chat_id, norm_message_id):
+        logger.info(
+            "crisis_duplicate_update_skipped user_id=%s chat_id=%s message_id=%s trace_id=%s",
+            user_id,
+            chat_id,
+            norm_message_id,
+            trace_id,
+        )
+        return True
+
     matched_marker: str | None = None
     newly_flagged = False
     has_user_row = False
+    update_key: tuple[int, int] | None = None
 
     async with async_session_maker() as session:
         _, enabled, markers = await get_crisis_marker_settings(session)
@@ -709,67 +799,102 @@ async def handle_incoming_crisis_message(
         if not matched_marker:
             return False
 
-        user = await session.get(User, user_id)
-        if user is None:
-            user = User(
-                id=user_id,
-                username=getattr(from_user, "username", None),
-                first_name=getattr(from_user, "first_name", None) or "Пользователь",
-                name=getattr(from_user, "first_name", None) or "Пользователь",
-            )
-            session.add(user)
-            await session.flush()
-        has_user_row = True
+        if norm_message_id is not None:
+            if _is_crisis_update_duplicate(chat_id, norm_message_id):
+                logger.info(
+                    "crisis_duplicate_update_skipped user_id=%s chat_id=%s message_id=%s trace_id=%s",
+                    user_id,
+                    chat_id,
+                    norm_message_id,
+                    trace_id,
+                )
+                return True
+            update_key = (int(chat_id), norm_message_id)
+            _inflight_crisis_updates.add(update_key)
 
-        if not user.crisis_detected_at:
-            newly_flagged = await mark_crisis_detected(session, user_id, signal_existing=False)
-        else:
-            _crisis_turn_user_id.set(user_id)
-        await session.commit()
-
-    logger.warning(
-        "crisis_pre_gate_triggered user_id=%s chat_id=%s scope=%s topic=%s marker=%s newly_flagged=%s trace_id=%s",
-        user_id,
-        chat_id,
-        scope,
-        topic_slug or "none",
-        matched_marker,
-        newly_flagged,
-        trace_id,
-    )
-
-    effective_bot = bot or get_active_bot()
-    if effective_bot:
-        metadata = dict(alert_metadata or {})
-        metadata["user_text"] = str(user_text)
-        metadata["crisis_marker"] = matched_marker
-        metadata["trace_id"] = trace_id
-        schedule_automation_events(
-            effective_bot,
-            user_id=user_id,
-            dialogue_id=dialogue_id,
-            scope=scope,
-            topic_slug=topic_slug,
-            events=("crisis_detected",),
-            metadata=metadata,
-        )
-
-    if state is not None and hasattr(state, "clear"):
         try:
-            await state.clear()
-        except Exception as exc:
-            logger.warning("crisis_state_clear_failed user_id=%s error=%s trace_id=%s", user_id, exc, trace_id)
+            user = await session.get(User, user_id)
+            if user is None:
+                user = User(
+                    id=user_id,
+                    username=getattr(from_user, "username", None),
+                    first_name=getattr(from_user, "first_name", None) or "Пользователь",
+                    name=getattr(from_user, "first_name", None) or "Пользователь",
+                )
+                session.add(user)
+                await session.flush()
+            has_user_row = True
 
-    # Consume turn signal and deliver contacts immediately regardless of subscription/balance/disclaimer/AI.
-    crisis_was_detected_in_turn(user_id)
-    if effective_bot:
-        await send_crisis_contacts_if_active(
-            effective_bot,
+            if not user.crisis_detected_at:
+                newly_flagged = await mark_crisis_detected(session, user_id, signal_existing=False)
+            else:
+                _crisis_turn_user_id.set(user_id)
+            await session.commit()
+        except Exception:
+            if update_key is not None:
+                _inflight_crisis_updates.discard(update_key)
+            raise
+
+    try:
+        logger.warning(
+            "crisis_pre_gate_triggered user_id=%s chat_id=%s message_id=%s scope=%s topic=%s marker=%s newly_flagged=%s trace_id=%s",
             user_id,
             chat_id,
-            force_if_unregistered=not has_user_row,
+            norm_message_id,
+            scope,
+            topic_slug or "none",
+            matched_marker,
+            newly_flagged,
+            trace_id,
         )
-    return True
+
+        effective_bot = bot or get_active_bot()
+        if effective_bot:
+            metadata = dict(alert_metadata or {})
+            metadata["user_text"] = str(user_text)
+            metadata["crisis_marker"] = matched_marker
+            metadata["trace_id"] = trace_id
+            schedule_automation_events(
+                effective_bot,
+                user_id=user_id,
+                dialogue_id=dialogue_id,
+                scope=scope,
+                topic_slug=topic_slug,
+                events=("crisis_detected",),
+                metadata=metadata,
+            )
+        else:
+            logger.critical(
+                "crisis_pre_gate_bot_unavailable user_id=%s chat_id=%s message_id=%s trace_id=%s",
+                user_id,
+                chat_id,
+                norm_message_id,
+                trace_id,
+            )
+
+        if state is not None and hasattr(state, "clear"):
+            try:
+                await state.clear()
+            except Exception as exc:
+                logger.warning("crisis_state_clear_failed user_id=%s error=%s trace_id=%s", user_id, exc, trace_id)
+
+        # Consume turn signal and ALWAYS deliver safe crisis response for every new explicit crisis message.
+        crisis_was_detected_in_turn(user_id)
+        delivered = False
+        if effective_bot:
+            delivered = await send_crisis_contacts_if_active(
+                effective_bot,
+                user_id,
+                chat_id,
+                force_if_unregistered=not has_user_row,
+                allow_repeat_response=True,
+            )
+        if delivered:
+            _mark_crisis_update_handled(chat_id, norm_message_id)
+        return True
+    finally:
+        if update_key is not None:
+            _inflight_crisis_updates.discard(update_key)
 
 
 class CrisisSafetyMiddleware(BaseMiddleware):
@@ -834,6 +959,7 @@ class CrisisSafetyMiddleware(BaseMiddleware):
             dialogue_id=1,
             alert_metadata={"entry_state": current_state or "none"},
             from_user=from_user,
+            message_id=getattr(event, "message_id", None),
         )
         if handled:
             return None
