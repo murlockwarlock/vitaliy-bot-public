@@ -45,12 +45,13 @@ def is_sqlite_fast_sync_eligible(db_path: str | None) -> bool:
     if not db_path or db_path == ":memory:":
         return False
     abs_path = os.path.abspath(db_path)
-    return abs_path.startswith("/dev/shm/") or abs_path.startswith("/tmp/")
+    return abs_path.startswith(("/dev/shm/", "/tmp/", "/private/tmp/"))
 
 
 def _sqlite_connection_db_path(cursor) -> str | None:
     try:
-        rows = cursor.execute("PRAGMA database_list;").fetchall()
+        cursor.execute("PRAGMA database_list;")
+        rows = cursor.fetchall()
         for row in rows:
             if len(row) >= 3 and row[1] == "main":
                 return row[2] or None

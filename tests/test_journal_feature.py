@@ -208,6 +208,12 @@ def make_message(text: str, user_id: int, chat_id: int = None, bot: MockBot = No
 class JournalFeatureBaseTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_sqlite_test_db_from_template()
+        async with async_session_maker() as session:
+            cfg = await session.get(AIConfig, 1)
+            if cfg is not None:
+                cfg.provider = "OpenAI"
+                cfg.openai_api_key = "sk-test"
+                await session.commit()
         self.bot = MockBot()
         self.storage = MemoryStorage()
 
