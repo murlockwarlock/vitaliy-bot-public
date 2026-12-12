@@ -1182,11 +1182,21 @@ class JournalReward(Base):
 
 class JournalAiOperation(Base):
     __tablename__ = 'journal_ai_operations'
+    __table_args__ = (
+        Index(
+            'uq_journal_ai_ops_active_logical_key',
+            'logical_key',
+            unique=True,
+            sqlite_where=text("status = 'running' AND logical_key IS NOT NULL"),
+            postgresql_where=text("status = 'running' AND logical_key IS NOT NULL"),
+        ),
+    )
     id = Column(Integer, primary_key=True, autoincrement=True)
     operation_key = Column(String(128), unique=True, index=True, nullable=False)
+    logical_key = Column(String(128), nullable=True, index=True)
     user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     entry_id = Column(Integer, ForeignKey('journal_entries.id', ondelete='SET NULL'), nullable=True)
-    operation_type = Column(String(32), nullable=False)  # daily_summary, summary_retry, dynamics_7, dynamics_21
+    operation_type = Column(String(32), nullable=False)  # daily_summary, summary_retry, dynamics_7, dynamics_21, quick_note_ai
     status = Column(String(20), default='pending', nullable=False)  # pending, running, succeeded, failed
     token_cost = Column(Float, default=0.0, nullable=False)
     owner_token = Column(String(64), nullable=True)
@@ -1876,6 +1886,13 @@ async def _ensure_postgresql_compat_schema(conn):
         'SET "meditation_timeouts_enabled" = COALESCE("meditation_timeouts_enabled", TRUE), '
         '"nurture_enabled" = COALESCE("nurture_enabled", TRUE), '
         '"remarketing_enabled" = COALESCE("remarketing_enabled", TRUE)'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "journal_ai_operations" ADD COLUMN IF NOT EXISTS "logical_key" VARCHAR(128) NULL'
+    ))
+    await conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_journal_ai_ops_active_logical_key" '
+        'ON "journal_ai_operations" ("logical_key") WHERE "status" = \'running\' AND "logical_key" IS NOT NULL'
     ))
     await conn.execute(text(
         'UPDATE "users" '

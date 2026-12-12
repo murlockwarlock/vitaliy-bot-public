@@ -238,6 +238,7 @@ def classify_external_error(
     if (
         "emptyairesponseerror" in combined_types
         or "invalidairesponseerror" in combined_types
+        or "truncatedairesponseerror" in combined_types
         or "content_filter" in combined_msg
         or "400" in combined_msg
         or "404" in combined_msg
@@ -664,7 +665,8 @@ async def notify_admins_about_error(
             err_sig = type(exception).__name__ if exception else (details or title)
             dedup_key = f"{stage}:{provider}:{err_sig}"
 
-        if not active_cooldown.should_send(dedup_key):
+        if not active_cooldown.can_send(dedup_key):
+            active_cooldown.record_suppressed(dedup_key)
             logger.debug("Admin notification throttled by cooldown: %s", dedup_key)
             return False
 
@@ -674,10 +676,16 @@ async def notify_admins_about_error(
             classification, _ = classify_external_error(exception, provider=provider)
         classification_desc = _ERROR_CLASS_DESCRIPTIONS.get(classification or "", "")
 
-        root_summary = sanitize_secret_values(exception_summary(root_exc or exception)) if exception else ""
+        root_target = root_exc or exception
+        root_summary = ""
+        if root_target is not None:
+            cls_part = f"category={classification}, " if classification else ""
+            prov_part = f"provider={provider}, " if provider else ""
+            root_summary = f"{type(root_target).__name__} ({prov_part}{cls_part}detail_redacted=true)"
         raw_trace = ""
-        if exception and include_traceback:
-            raw_trace = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
+        if exception and include_traceback and getattr(exception, "__traceback__", None) is not None:
+            # Emit stack frames only — omit raw exception message line to avoid leaking private user content
+            raw_trace = "".join(traceback.format_tb(exception.__traceback__))
         trace = sanitize_secret_values(raw_trace)
         sanitized_details = sanitize_secret_values(details) if details else ""
 
@@ -709,12 +717,15 @@ async def notify_admins_about_error(
             message_lines.append(f"<b>Traceback:</b>\n<pre>{html.escape(_shorten(trace, 1200))}</pre>")
 
         admin_text = "\n".join(message_lines)
-        return await _dispatch_admin_alert_text(
+        sent = await _dispatch_admin_alert_text(
             bot,
             admin_text,
             alert_type="general_error",
             metadata={"title": title, "provider": provider, "model": model, "stage": stage},
         )
+        if sent:
+            active_cooldown.mark_sent(dedup_key)
+        return sent
     except Exception as exc:
         logger.error("Error in notify_admins_about_error (safely ignored): %s", exc, exc_info=True)
         return False

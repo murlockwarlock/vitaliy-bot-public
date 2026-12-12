@@ -77,6 +77,60 @@ async def set_commands(bot: Bot):
             logger.warning(f"Не удалось обновить меню для админа {admin_id}: {e}")
 
 
+async def handle_dispatcher_error(event: ErrorEvent, bot: Bot) -> bool:
+    """Global Aiogram dispatcher error handler with privacy-safe logging and admin alerting."""
+    import traceback
+    from error_reporting import notify_admins_about_error, sanitize_secret_values
+
+    exc = event.exception
+    update_obj = event.update
+    user_id = None
+    chat_id = None
+    if update_obj is not None:
+        for attr in ("message", "callback_query", "pre_checkout_query", "edited_message"):
+            inner = getattr(update_obj, attr, None)
+            if inner is not None:
+                fu = getattr(inner, "from_user", None)
+                user_id = getattr(fu, "id", None)
+                ch = getattr(inner, "chat", None) or getattr(getattr(inner, "message", None), "chat", None)
+                chat_id = getattr(ch, "id", None)
+                break
+    tb_frames = (
+        sanitize_secret_values("".join(traceback.format_tb(exc.__traceback__)))[-1500:]
+        if getattr(exc, "__traceback__", None) is not None
+        else ""
+    )
+    logger.error(
+        "Unhandled dispatcher exception: trace=%s user_id=%s error_type=%s\n%s",
+        get_trace_id(),
+        user_id,
+        type(exc).__name__,
+        tb_frames,
+    )
+    try:
+        await notify_admins_about_error(
+            bot=bot,
+            title="Неперехваченное исключение диспетчера",
+            stage="dispatcher",
+            user_id=user_id,
+            details=(
+                f"Неперехваченное исключение при обработке Telegram update "
+                f"(error_type={type(exc).__name__}, trace_id={get_trace_id()})."
+            ),
+            extra={
+                "chat_id": chat_id,
+                "error_type": type(exc).__name__,
+                "trace_id": get_trace_id(),
+            },
+            classification_override="application_internal",
+            include_traceback=False,
+            cooldown_key=f"dispatcher:{type(exc).__name__}",
+        )
+    except Exception:
+        pass
+    return True
+
+
 async def main():
     setup_logging()
     logger.info("Запуск бота")
@@ -84,7 +138,7 @@ async def main():
     await init_db()
 
     bot = create_telegram_bot(BOT_TOKEN)
-    from error_reporting import notify_admins_about_error, set_active_bot
+    from error_reporting import set_active_bot
     set_active_bot(bot)
     from followup_admin import router as followup_admin_router
     from ai_logs_admin import router as ai_logs_admin_router
@@ -93,38 +147,7 @@ async def main():
 
     @dp.error()
     async def global_dispatcher_error_handler(event: ErrorEvent):
-        exc = event.exception
-        update_obj = event.update
-        user_id = None
-        chat_id = None
-        if update_obj is not None:
-            for attr in ("message", "callback_query", "pre_checkout_query", "edited_message"):
-                inner = getattr(update_obj, attr, None)
-                if inner is not None:
-                    fu = getattr(inner, "from_user", None)
-                    user_id = getattr(fu, "id", None)
-                    ch = getattr(inner, "chat", None) or getattr(getattr(inner, "message", None), "chat", None)
-                    chat_id = getattr(ch, "id", None)
-                    break
-        logger.error(
-            "Unhandled dispatcher exception: trace=%s user_id=%s error_type=%s",
-            get_trace_id(),
-            user_id,
-            type(exc).__name__,
-            exc_info=(type(exc), exc, exc.__traceback__),
-        )
-        try:
-            await notify_admins_about_error(
-                source="dispatcher",
-                exception=exc,
-                bot=bot,
-                user_id=user_id,
-                chat_id=chat_id,
-                details="Неперехваченное исключение при обработке Telegram update.",
-            )
-        except Exception:
-            pass
-        return True
+        return await handle_dispatcher_error(event, bot)
 
     trace_middleware = TraceContextMiddleware()
     crisis_middleware = CrisisSafetyMiddleware()

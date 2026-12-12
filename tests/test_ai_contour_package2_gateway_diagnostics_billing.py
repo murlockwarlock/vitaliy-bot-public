@@ -35,9 +35,11 @@ import journal_handlers
 import journal_service
 import keyboards as kb
 import kie_client
+import main as main_module
 import openrouter_models
 import test_system_handlers
 import worker_supervisor
+from aiogram.types import ErrorEvent
 from admin_roles import AdminRole
 from database import (
     AIConfig,
@@ -508,29 +510,40 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.02)
         await ai_integration._stop_journal_heartbeat(t)
 
-        # 2. supervise_worker restarts crashing worker and records status
+        # 2. supervise_worker restarts crashing worker, uses real notify_admins_about_error
+        # signature, delivers alert to Telegram admins, and never leaks private text/secrets
         attempts = 0
+        private_worker_secret = "PRIVATE_WORKER_TEXT_9911 sk-proj-WorkerSecret1234567890"
 
         async def flaky_worker():
             nonlocal attempts
             attempts += 1
             if attempts == 1:
-                raise RuntimeError("worker crash 1")
+                raise RuntimeError(f"worker crash: {private_worker_secret}")
             worker_supervisor.worker_heartbeat("test_flaky_worker")
 
-        with patch("worker_supervisor.notify_admins_about_error", new=AsyncMock()) as mock_alert:
+        worker_bot = AsyncMock()
+        with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
             await worker_supervisor.supervise_worker(
                 flaky_worker,
                 name="test_flaky_worker",
+                bot=worker_bot,
                 backoff_base=0.01,
                 backoff_max=0.05,
             )
         self.assertEqual(attempts, 2)
-        mock_alert.assert_awaited_once()
+        self.assertGreaterEqual(worker_bot.send_message.await_count, 1)
+        alert_text = worker_bot.send_message.await_args_list[0].args[1]
+        self.assertIn("Аварийная остановка фонового воркера", alert_text)
+        self.assertIn("test_flaky_worker", alert_text)
+        self.assertNotIn("PRIVATE_WORKER_TEXT_9911", alert_text)
+        self.assertNotIn("sk-proj-WorkerSecret", alert_text)
         snap = {w["name"]: w for w in worker_supervisor.get_workers_status_snapshot()}
         self.assertIn("test_flaky_worker", snap)
         self.assertEqual(snap["test_flaky_worker"]["restart_count"], 1)
         self.assertEqual(snap["test_flaky_worker"]["last_error_type"], "RuntimeError")
+        self.assertNotIn("PRIVATE_WORKER_TEXT_9911", snap["test_flaky_worker"]["last_error_summary"])
+        self.assertNotIn("sk-proj-WorkerSecret", snap["test_flaky_worker"]["last_error_summary"])
 
         # 3. run_journal_summary_and_update handles unexpected crash safely with retry button
         bot = AsyncMock()
@@ -939,13 +952,30 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         uid = 9200111
         await self._create_user(uid, balance=3.0)
 
-        # 1. Refund DB failure returns False & notifies admins
-        with patch("handlers.async_session_maker", side_effect=RuntimeError("db down")), \
-             patch("handlers.notify_admins_about_error", new=AsyncMock()) as mock_alert:
-            ok = await handlers._refund_user_tokens_atomic(uid, 2.0)
+        # 1. Refund DB failure returns False, calls REAL notify_admins_about_error,
+        # never leaks private error detail, and formats client notice honestly based on alert delivery
+        refund_ok_bot = AsyncMock()
+        with patch("handlers.async_session_maker", side_effect=RuntimeError("db down: PRIVATE_REFUND_LEAK_3311")), \
+             patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
+            ok = await handlers._refund_user_tokens_atomic(uid, 2.0, bot=refund_ok_bot)
         self.assertFalse(ok)
-        mock_alert.assert_awaited_once()
+        self.assertEqual(refund_ok_bot.send_message.await_count, 1)
+        refund_alert_html = refund_ok_bot.send_message.await_args.args[1]
+        self.assertIn("Сбой автоматического возврата токенов", refund_alert_html)
+        self.assertNotIn("PRIVATE_REFUND_LEAK_3311", refund_alert_html)
         self.assertIn("администратор уже уведомлён", handlers._format_refund_notice(2.0, False))
+
+        # When Telegram admin alert delivery fails, client MUST NOT be told "администратор уже уведомлён"
+        error_reporting.reset_alert_cooldowns_for_tests()
+        refund_fail_bot = AsyncMock()
+        refund_fail_bot.send_message = AsyncMock(side_effect=RuntimeError("Telegram 502"))
+        with patch("handlers.async_session_maker", side_effect=RuntimeError("db down 2")), \
+             patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
+            ok_fail = await handlers._refund_user_tokens_atomic(uid, 2.0, bot=refund_fail_bot)
+        self.assertFalse(ok_fail)
+        notice_undelivered = handlers._format_refund_notice(2.0, False)
+        self.assertNotIn("администратор уже уведомлён", notice_undelivered)
+        self.assertIn("поддержку", notice_undelivered.lower())
 
         # 2. save_token_price rejects NaN / inf / <= 0
         state = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=1, user_id=1))
@@ -1021,3 +1051,524 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         gc.collect()
         loop_locks = ai_dialogue_service._USER_CHAT_LOCKS.get(asyncio.get_running_loop())
         self.assertNotIn(99887766, loop_locks)
+
+    # ------------------------------------------------------------------
+    # Review Item 1: Real notify_admins_about_error signatures (main,
+    # worker_supervisor, handlers), privacy-safe tracebacks/alerts,
+    # and cooldown recorded ONLY after confirmed delivery
+    # ------------------------------------------------------------------
+    async def test_review_1_alert_signatures_privacy_and_cooldown_after_delivery(self):
+        # 1. Real main.handle_dispatcher_error delivers Telegram alert via real notify_admins_about_error
+        #    and never leaks private user content or API secrets via logs or alert body
+        uid = 9200201
+        private_payload = "PRIVATE_DIARY_CONFESSION_7744 sk-live-DispatcherSecret99887766"
+        try:
+            raise ValueError(f"Handler failure with user content: {private_payload}")
+        except ValueError as caught:
+            captured_exc = caught
+
+        fake_update = SimpleNamespace(
+            message=SimpleNamespace(
+                from_user=SimpleNamespace(id=uid),
+                chat=SimpleNamespace(id=uid),
+            )
+        )
+        err_event = ErrorEvent(update=fake_update, exception=captured_exc)
+        disp_bot = AsyncMock()
+        with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})), \
+             self.assertLogs("bot", level="ERROR") as captured_logs:
+            handled = await main_module.handle_dispatcher_error(err_event, disp_bot)
+        self.assertTrue(handled)
+        self.assertEqual(disp_bot.send_message.await_count, 1)
+        sent_text = disp_bot.send_message.await_args.args[1]
+        self.assertIn("Неперехваченное исключение диспетчера", sent_text)
+        self.assertIn(str(uid), sent_text)
+        self.assertNotIn("PRIVATE_DIARY_CONFESSION_7744", sent_text)
+        self.assertNotIn("sk-live-DispatcherSecret", sent_text)
+        joined_logs = "\n".join(captured_logs.output)
+        self.assertIn("error_type=ValueError", joined_logs)
+        self.assertNotIn("PRIVATE_DIARY_CONFESSION_7744", joined_logs)
+        self.assertNotIn("sk-live-DispatcherSecret", joined_logs)
+
+        # 2. notify_admins_about_error with exception + include_traceback=True still redacts private str(exc)
+        tb_bot = AsyncMock()
+        tb_cd = error_reporting.KeyedAlertCooldown(timedelta(minutes=5))
+        with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
+            sent_tb = await error_reporting.notify_admins_about_error(
+                bot=tb_bot,
+                title="Internal traceback privacy test",
+                stage="unit_test",
+                exception=captured_exc,
+                include_traceback=True,
+                cooldown=tb_cd,
+                cooldown_key="privacy_tb_test",
+            )
+        self.assertTrue(sent_tb)
+        tb_html = tb_bot.send_message.await_args.args[1]
+        self.assertIn("detail_redacted=true", tb_html)
+        self.assertNotIn("PRIVATE_DIARY_CONFESSION_7744", tb_html)
+        self.assertNotIn("sk-live-DispatcherSecret", tb_html)
+
+        # 3. Cooldown MUST NOT be consumed when delivery fails; MUST throttle after confirmed delivery
+        cd = error_reporting.KeyedAlertCooldown(timedelta(minutes=10))
+        failing_bot = AsyncMock()
+        failing_bot.send_message = AsyncMock(side_effect=RuntimeError("Telegram unreachable"))
+        ok_bot = AsyncMock()
+        with patch("database.get_all_admin_ids", new=AsyncMock(return_value={999999999})):
+            res_fail = await error_reporting.notify_admins_about_error(
+                bot=failing_bot,
+                title="Cooldown delivery test",
+                stage="test_cd",
+                details="Transient failure",
+                cooldown=cd,
+                cooldown_key="cd_after_delivery_key",
+            )
+            self.assertFalse(res_fail)
+            self.assertTrue(cd.can_send("cd_after_delivery_key"), "Failed delivery must NOT consume cooldown")
+
+            res_ok = await error_reporting.notify_admins_about_error(
+                bot=ok_bot,
+                title="Cooldown delivery test",
+                stage="test_cd",
+                details="Retry succeeds",
+                cooldown=cd,
+                cooldown_key="cd_after_delivery_key",
+            )
+            self.assertTrue(res_ok)
+            self.assertEqual(ok_bot.send_message.await_count, 1)
+
+            res_throttled = await error_reporting.notify_admins_about_error(
+                bot=ok_bot,
+                title="Cooldown delivery test",
+                stage="test_cd",
+                details="Duplicate within cooldown",
+                cooldown=cd,
+                cooldown_key="cd_after_delivery_key",
+            )
+            self.assertFalse(res_throttled)
+            self.assertEqual(ok_bot.send_message.await_count, 1)
+
+        # 4. autospec signature lock on all 3 production callers (prevents kwarg drift like source=/chat_id=)
+        with patch(
+            "error_reporting.notify_admins_about_error",
+            autospec=True,
+            return_value=True,
+        ) as spec_alert:
+            await main_module.handle_dispatcher_error(err_event, AsyncMock())
+            self.assertEqual(spec_alert.await_count, 1)
+
+        with patch(
+            "handlers.notify_admins_about_error",
+            autospec=error_reporting.notify_admins_about_error,
+            return_value=False,
+        ) as spec_h_alert, patch("handlers.async_session_maker", side_effect=RuntimeError("boom")):
+            ok_spec = await handlers._refund_user_tokens_atomic(uid, 1.0, bot=AsyncMock())
+            self.assertFalse(ok_spec)
+            self.assertEqual(spec_h_alert.await_count, 1)
+
+    # ------------------------------------------------------------------
+    # Review Item 2: DB-level atomic logical_key deduplication across
+    # independent sessions, stale crash recovery, and post-completion regen
+    # ------------------------------------------------------------------
+    async def test_review_2_journal_logical_key_dedup_stale_recovery_and_regen(self):
+        uid = 9200202
+        await self._create_user(uid, balance=20.0)
+        today = msk_now().date()
+        async with async_session_maker() as session:
+            p_cfg = await session.get(PaymentConfig, 1)
+            p_cfg.mode = "token"
+            p_cfg.cost_per_message = 3.0
+            top = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+            if top:
+                top.is_paid = True
+            entry = JournalEntry(
+                user_id=uid,
+                reflection_date=today,
+                status="completed",
+                questions_snapshot_json="[]",
+            )
+            session.add(entry)
+            await session.commit()
+            entry_id = entry.id
+
+        # 1. 4 concurrent sessions with DIFFERENT operation_key/token8 on same entry_id
+        barrier_sum = asyncio.Barrier(4)
+
+        async def _race_summary(idx: int):
+            op_key = f"daily_summary:{entry_id}" if idx == 0 else f"summary_retry:{entry_id}:tok_{idx:04d}"
+            op_type = "daily_summary" if idx == 0 else "summary_retry"
+            await barrier_sum.wait()
+            async with async_session_maker() as s:
+                return await journal_service.initiate_journal_ai_operation(
+                    s, op_key, uid, op_type, entry_id=entry_id
+                )
+
+        sum_results = await asyncio.gather(*(_race_summary(i) for i in range(4)))
+        sum_winners = [(op, w) for op, w in sum_results if w]
+        sum_losers = [(op, w) for op, w in sum_results if not w]
+        self.assertEqual(len(sum_winners), 1)
+        self.assertEqual(len(sum_losers), 3)
+        winner_sum_op = sum_winners[0][0]
+        self.assertEqual(winner_sum_op.logical_key, f"summary:{uid}:{entry_id}")
+        for loser_op, _ in sum_losers:
+            self.assertEqual(loser_op.id, winner_sum_op.id)
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(User, uid)).balance, 17.0)
+
+        # 2. 4 concurrent sessions on dynamics_7 with DIFFERENT token8s
+        barrier_dyn = asyncio.Barrier(4)
+        today_iso = today.isoformat()
+
+        async def _race_dynamics(idx: int):
+            op_key = f"dynamics_7:{uid}:{today_iso}:d_{idx:04d}"
+            await barrier_dyn.wait()
+            async with async_session_maker() as s:
+                return await journal_service.initiate_journal_ai_operation(
+                    s, op_key, uid, "dynamics_7", entry_id=None
+                )
+
+        dyn_results = await asyncio.gather(*(_race_dynamics(i) for i in range(4)))
+        dyn_winners = [(op, w) for op, w in dyn_results if w]
+        self.assertEqual(len(dyn_winners), 1)
+        winner_dyn_op = dyn_winners[0][0]
+        self.assertEqual(winner_dyn_op.logical_key, f"dynamics:{uid}:dynamics_7")
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(User, uid)).balance, 14.0)
+
+        # 3. Crash / restart recovery: expire lease_until on running op -> fresh operation_key recovers & wins
+        async with async_session_maker() as session:
+            db_op = await session.get(JournalAiOperation, winner_dyn_op.id)
+            db_op.lease_until = msk_now() - timedelta(minutes=5)
+            await session.commit()
+
+        async with async_session_maker() as session:
+            recovered_op, won_after_crash = await journal_service.initiate_journal_ai_operation(
+                session, f"dynamics_7:{uid}:{today_iso}:after_crash", uid, "dynamics_7", entry_id=None
+            )
+        self.assertTrue(won_after_crash)
+        self.assertNotEqual(recovered_op.id, winner_dyn_op.id)
+        async with async_session_maker() as session:
+            old_op = await session.get(JournalAiOperation, winner_dyn_op.id)
+            self.assertEqual(old_op.status, "failed")
+            self.assertIsNotNone(old_op.refunded_at)
+            # Net balance: 14.0 + 3.0 refund - 3.0 new debit = 14.0
+            self.assertEqual((await session.get(User, uid)).balance, 14.0)
+
+        # 4. Intentional re-generation after completion MUST succeed
+        async with async_session_maker() as session:
+            ok_fin = await journal_service.finalize_journal_ai_operation_success(
+                session, recovered_op.id, recovered_op.owner_token, "Готовый анализ динамики"
+            )
+        self.assertTrue(ok_fin)
+        async with async_session_maker() as session:
+            regen_op, won_regen = await journal_service.initiate_journal_ai_operation(
+                session, f"dynamics_7:{uid}:{today_iso}:regen_ok", uid, "dynamics_7", entry_id=None
+            )
+        self.assertTrue(won_regen)
+        self.assertNotEqual(regen_op.id, recovered_op.id)
+        async with async_session_maker() as session:
+            self.assertEqual((await session.get(User, uid)).balance, 11.0)
+
+    # ------------------------------------------------------------------
+    # Review Item 3: finish_reason=length rejection, KIE finish_reason=error,
+    # structured validation (journal_summary & funnel_demo), crisis <DATA>
+    # preservation before failure, bounded fallback, token refund, & empty ASR
+    # ------------------------------------------------------------------
+    async def test_review_3_truncated_length_kie_error_crisis_and_empty_transcription(self):
+        # Part A: _generate_chat_response rejects finish_reason="length" (OpenAI) & KIE error/length
+        fake_oai_truncated = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content='{"partial": "cut off'),
+                    finish_reason="length",
+                )
+            ],
+            model_dump=lambda: {"choices": [{"finish_reason": "length"}]},
+        )
+        fake_oai_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=AsyncMock(return_value=fake_oai_truncated))
+            )
+        )
+        with self.assertRaises(ai_integration.TruncatedAIResponseError) as trunc_cm:
+            await ai_integration._generate_chat_response(
+                AIConfig(provider="OpenAI", temperature=0.7, max_tokens=2048),
+                fake_oai_client,
+                "gpt-4o",
+                [{"role": "user", "content": "test"}],
+            )
+        self.assertEqual(trunc_cm.exception.finish_reason, "length")
+        self.assertIn("cut off", trunc_cm.exception.raw_text)
+
+        with patch(
+            "ai_integration.kie_chat_structured",
+            new=AsyncMock(return_value={"text": "partial", "finish_reason": "error", "raw_payload": {}}),
+        ):
+            with self.assertRaises(ai_integration.InvalidAIResponseError):
+                await ai_integration._generate_chat_response(
+                    AIConfig(provider="KIE", kie_api_key="k", kie_base_url="https://api.kie.ai"),
+                    None,
+                    "gemini-3-flash",
+                    [{"role": "user", "content": "test"}],
+                )
+
+        with patch(
+            "ai_integration.kie_chat_structured",
+            new=AsyncMock(return_value={"text": "cut", "finish_reason": "length", "raw_payload": {}}),
+        ):
+            with self.assertRaises(ai_integration.TruncatedAIResponseError):
+                await ai_integration._generate_chat_response(
+                    AIConfig(provider="KIE", kie_api_key="k", kie_base_url="https://api.kie.ai"),
+                    None,
+                    "gemini-3-flash",
+                    [{"role": "user", "content": "test"}],
+                )
+
+        # Part B: Structured journal_summary with finish_reason="length" + embedded crisis <DATA>
+        # -> crisis_detected_at preserved, truncated summary NOT saved, tokens refunded, AILog records finish_reason="length"
+        uid_j = 9200203
+        await self._create_user(uid_j, balance=10.0)
+        today = msk_now().date()
+        async with async_session_maker() as session:
+            p_cfg = await session.get(PaymentConfig, 1)
+            p_cfg.mode = "token"
+            p_cfg.cost_per_message = 2.0
+            a_cfg = await session.get(AIConfig, 1)
+            a_cfg.provider = "OpenAI"
+            a_cfg.allow_fallback = False
+            top = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+            if top:
+                top.is_paid = True
+            entry = JournalEntry(
+                user_id=uid_j,
+                reflection_date=today,
+                status="completed",
+                questions_snapshot_json="[]",
+            )
+            session.add(entry)
+            await session.flush()
+            session.add(
+                JournalAnswer(
+                    entry_id=entry.id,
+                    position=1,
+                    question_text_snapshot="Как прошёл день?",
+                    answer_text="Мне тяжело сегодня",
+                )
+            )
+            await session.commit()
+            entry_id = entry.id
+
+        trunc_with_crisis = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            '[[SUMMARY]] Обрыв текста <DATA>{"events": ["crisis_detected"]}</DATA>\n'
+                            '[[METADATA_JSON]] {"dominant_emotions": ["трево'
+                        )
+                    ),
+                    finish_reason="length",
+                )
+            ],
+            model_dump=lambda: {"choices": [{"finish_reason": "length"}]},
+        )
+        mock_chat_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=trunc_with_crisis))),
+            close=AsyncMock(),
+        )
+        async with async_session_maker() as session:
+            await session.execute(delete(AILog).where(AILog.user_id == uid_j))
+            await session.commit()
+
+        with patch(
+            "ai_integration._prepare_clients",
+            new=AsyncMock(return_value=(AIConfig(id=1, provider="OpenAI", openai_api_key="sk-1", openai_model="gpt-4o", allow_fallback=False), None, mock_chat_client, "gpt-4o", None)),
+        ):
+            res_j = await ai_integration.generate_journal_daily_summary(
+                entry_id=entry_id,
+                user_id=uid_j,
+                bot=AsyncMock(),
+                chat_id=uid_j,
+                operation_key=f"summary_retry:{entry_id}:trunc01",
+            )
+        self.assertEqual(res_j, ai_integration.JournalAiResult.FAILED)
+        async with async_session_maker() as session:
+            u_j = await session.get(User, uid_j)
+            e_j = await session.get(JournalEntry, entry_id)
+            op_j = await session.scalar(
+                select(JournalAiOperation).where(JournalAiOperation.operation_key == f"summary_retry:{entry_id}:trunc01")
+            )
+            log_j = await session.scalar(
+                select(AILog).where(AILog.user_id == uid_j, AILog.request_type == "journal_summary")
+            )
+            self.assertIsNotNone(u_j.crisis_detected_at, "Crisis <DATA> must be persisted even when response is truncated!")
+            self.assertIsNone(e_j.summary_text, "Truncated summary must NOT be saved as completed!")
+            self.assertEqual(op_j.status, "failed")
+            self.assertIsNotNone(op_j.refunded_at)
+            self.assertEqual(u_j.balance, 10.0, "Tokens must be atomically refunded after truncated AI response!")
+            self.assertIsNotNone(log_j)
+            self.assertEqual(log_j.status, "error")
+            self.assertEqual(log_j.finish_reason, "length")
+
+        # Part B2: Bounded fallback succeeds when primary returns malformed [[METADATA_JSON]]
+        bad_meta_resp = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content='[[SUMMARY]] Ок [[METADATA_JSON]] {"broken": '),
+                    finish_reason="stop",
+                )
+            ],
+            model_dump=lambda: {"choices": [{"finish_reason": "stop"}]},
+        )
+        good_fb_resp = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='[[SUMMARY]] Полный валидный итог дня\n[[METADATA_JSON]] {"dominant_emotions": ["спокойствие"]}'
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            model_dump=lambda: {"choices": [{"finish_reason": "stop"}]},
+        )
+        primary_cl = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=bad_meta_resp))),
+            close=AsyncMock(),
+        )
+        fb_cl = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=good_fb_resp))),
+            close=AsyncMock(),
+        )
+        cfg_with_fb = AIConfig(
+            id=1,
+            provider="OpenAI",
+            openai_api_key="sk-1",
+            openai_model="gpt-4o",
+            allow_fallback=True,
+            fallback_provider="DeepSeek",
+            fallback_model="deepseek-chat",
+            deepseek_api_key="sk-ds",
+            deepseek_model="deepseek-chat",
+        )
+        with patch("ai_integration._prepare_clients", new=AsyncMock(return_value=(cfg_with_fb, None, primary_cl, "gpt-4o", None))), \
+             patch("ai_integration._prepare_fallback_client", return_value=("DeepSeek", "deepseek-chat", fb_cl)):
+            res_fb = await ai_integration.generate_journal_daily_summary(
+                entry_id=entry_id,
+                user_id=uid_j,
+                bot=AsyncMock(),
+                chat_id=uid_j,
+                operation_key=f"summary_retry:{entry_id}:fbok01",
+            )
+        self.assertEqual(res_fb, ai_integration.JournalAiResult.SUCCEEDED)
+        self.assertEqual(primary_cl.chat.completions.create.await_count, 1)
+        self.assertEqual(fb_cl.chat.completions.create.await_count, 1)
+        async with async_session_maker() as session:
+            e_j2 = await session.get(JournalEntry, entry_id)
+            self.assertEqual(e_j2.summary_text, "Полный валидный итог дня")
+            self.assertEqual(json.loads(e_j2.metadata_json)["dominant_emotions"], ["спокойствие"])
+            self.assertEqual((await session.get(User, uid_j)).balance, 8.0)
+
+        # Part C: Structured funnel_demo truncated JSON with "mode": "crisis" -> crisis persisted,
+        # orphan DBMessage deleted, FunnelState does NOT advance to post_analysis
+        uid_f = 9200204
+        await self._create_user(uid_f, balance=5.0)
+        async with async_session_maker() as session:
+            session.add(FunnelState(user_id=uid_f, stage="waiting_reflection", active=True))
+            await session.commit()
+
+        funnel_bot = AsyncMock()
+        funnel_bot.send_message = AsyncMock(return_value=SimpleNamespace(delete=AsyncMock()))
+        funnel_trunc = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content='{"mode": "crisis", "reply": "Обрыв ответа'),
+                    finish_reason="length",
+                )
+            ],
+            model_dump=lambda: {"choices": [{"finish_reason": "length"}]},
+        )
+        funnel_cl = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=funnel_trunc))),
+            close=AsyncMock(),
+        )
+        with patch(
+            "ai_integration._prepare_clients",
+            new=AsyncMock(return_value=(AIConfig(id=1, provider="OpenAI", openai_api_key="sk-1", openai_model="gpt-4o", allow_fallback=False), None, funnel_cl, "gpt-4o", None)),
+        ):
+            await funnel.deliver_analysis_core(
+                bot=funnel_bot,
+                user_id=uid_f,
+                chat_id=uid_f,
+                reflection_text="После практики чувствую пустоту",
+            )
+        async with async_session_maker() as session:
+            u_f = await session.get(User, uid_f)
+            fs_f = await session.scalar(select(FunnelState).where(FunnelState.user_id == uid_f))
+            msgs_f = (await session.scalars(select(DBMessage).where(DBMessage.user_id == uid_f, DBMessage.topic_slug == "funnel_demo"))).all()
+            self.assertIsNotNone(u_f.crisis_detected_at, "Funnel crisis mode must persist crisis_detected_at on truncated JSON!")
+            self.assertEqual(fs_f.stage, "waiting_reflection", "Truncated funnel JSON must NOT advance stage to post_analysis!")
+            self.assertEqual(len(msgs_f), 0, "Orphan funnel user message must be deleted on truncated AI failure!")
+
+        # Part D: Empty audio transcription -> KIE empty falls back to Whisper; both empty -> EmptyAIResponseError
+        # + atomic token refund & zero persisted [Аудио] DBMessage in handlers.process_chat_audio
+        uid_a = 9200205
+        await self._create_user(uid_a, balance=10.0, topic_slug="stress")
+        async with async_session_maker() as session:
+            top_stress = await session.scalar(select(Topic).where(Topic.slug == "stress"))
+            if top_stress is None:
+                session.add(Topic(slug="stress", name="Стресс", system_prompt="sys", is_paid=True))
+            else:
+                top_stress.is_paid = True
+            a_cfg = await session.get(AIConfig, 1)
+            a_cfg.transcription_provider = "KIE"
+            a_cfg.kie_api_key = "sk-kie-asr"
+            a_cfg.openai_api_key = "sk-oai-asr"
+            a_cfg.max_voice_duration_sec = 180
+            p_cfg = await session.get(PaymentConfig, 1)
+            p_cfg.mode = "token"
+            p_cfg.cost_per_message = 2.0
+            await session.commit()
+
+        # D1: KIE returns whitespace -> falls back to Whisper and succeeds
+        whisper_ok_client = SimpleNamespace(
+            audio=SimpleNamespace(
+                transcriptions=SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(text="Голосовой текст")))
+            ),
+            close=AsyncMock(),
+        )
+        with patch("ai_integration.kie_transcribe", new=AsyncMock(return_value="   ")), \
+             patch("ai_integration.AsyncOpenAI", return_value=whisper_ok_client):
+            transcript_ok = await ai_integration.transcribe_audio(b"oggbytes", "voice.ogg")
+        self.assertEqual(transcript_ok, "Голосовой текст")
+
+        # D2: Both KIE & Whisper return empty -> process_chat_audio refunds tokens & writes no [Аудио] message
+        whisper_empty_client = SimpleNamespace(
+            audio=SimpleNamespace(
+                transcriptions=SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(text="   ")))
+            ),
+            close=AsyncMock(),
+        )
+        audio_bot = AsyncMock()
+        audio_bot.get_file = AsyncMock(return_value=SimpleNamespace(file_path="voice/empty.ogg"))
+        audio_bot.download_file = AsyncMock(return_value=io.BytesIO(b"oggbytes"))
+        waiting_mock = SimpleNamespace(delete=AsyncMock())
+        voice_msg = SimpleNamespace(
+            from_user=SimpleNamespace(id=uid_a, first_name="AudioUser"),
+            chat=SimpleNamespace(id=uid_a),
+            voice=SimpleNamespace(file_id="fid_empty", duration=10, file_name="voice.ogg"),
+            audio=None,
+            caption=None,
+            message_id=777,
+            answer=AsyncMock(side_effect=[waiting_mock, AsyncMock()]),
+        )
+        with patch("ai_integration.kie_transcribe", new=AsyncMock(return_value="")), \
+             patch("ai_integration.AsyncOpenAI", return_value=whisper_empty_client):
+            await handlers.process_chat_audio(voice_msg, audio_bot, state=None)
+        async with async_session_maker() as session:
+            u_a = await session.get(User, uid_a)
+            audio_msgs = (await session.scalars(select(DBMessage).where(DBMessage.user_id == uid_a))).all()
+            self.assertEqual(u_a.balance, 10.0, "Empty transcription must atomically refund debited tokens!")
+            self.assertEqual(len(audio_msgs), 0, "Empty transcription must NOT persist [Аудио] message!")
+        final_user_reply = voice_msg.answer.await_args_list[-1].args[0]
+        self.assertIn("Не удалось распознать аудио", final_user_reply)
+        self.assertIn("возвращены", final_user_reply.lower())

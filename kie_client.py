@@ -98,7 +98,13 @@ async def chat(
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), trust_env=False) as client:
             response = await client.post(f"{model_base_url(base_url, model)}/chat/completions", headers=headers, json=payload)
-        text = _extract_chat_text(_validate(response.status_code, _safe_json(response, "KIE chat failed"), "KIE chat failed"))
+        resp_json = _safe_json(response, "KIE chat failed")
+        validated = _validate(response.status_code, resp_json, "KIE chat failed")
+        choices = resp_json.get("choices") or []
+        finish_reason = choices[0].get("finish_reason") if choices and isinstance(choices[0], dict) else None
+        if str(finish_reason or "").strip().lower() == "error":
+            raise KIEError("KIE chat returned finish_reason=error")
+        text = _extract_chat_text(validated)
         if not text:
             raise KIEError("KIE chat returned empty content")
         return text
@@ -124,11 +130,13 @@ async def chat_structured(
             response = await client.post(f"{model_base_url(base_url, model)}/chat/completions", headers=headers, json=payload)
         resp_json = _safe_json(response, "KIE chat failed")
         validated = _validate(response.status_code, resp_json, "KIE chat failed")
+        choices = resp_json.get("choices") or []
+        finish_reason = choices[0].get("finish_reason") if choices and isinstance(choices[0], dict) else None
+        if str(finish_reason or "").strip().lower() == "error":
+            raise KIEError("KIE chat returned finish_reason=error")
         text = _extract_chat_text(validated)
         if not text:
             raise KIEError("KIE chat returned empty content")
-        choices = resp_json.get("choices") or []
-        finish_reason = choices[0].get("finish_reason") if choices else None
         return {
             "text": text,
             "raw_payload": resp_json,

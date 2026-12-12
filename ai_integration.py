@@ -192,6 +192,21 @@ class InvalidAIResponseError(RuntimeError):
     pass
 
 
+class TruncatedAIResponseError(InvalidAIResponseError):
+    """Raised when an AI provider truncates a response (finish_reason=length/max_tokens) or cuts structured output."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_text: str = "",
+        finish_reason: Optional[str] = "length",
+    ):
+        super().__init__(message)
+        self.raw_text = raw_text or ""
+        self.finish_reason = finish_reason or "length"
+
+
 async def _close_ai_client(client: Any) -> None:
     """Safely close AsyncOpenAI / httpx clients to prevent socket & FD leaks."""
     if client is None or isinstance(client, str):
@@ -859,17 +874,34 @@ async def _generate_chat_response(
             temperature=0.7 if eff_temp is None else eff_temp,
             max_tokens=eff_max_tokens,
         )
+        raw_payload = data.get("raw_payload")
+        if isinstance(raw_payload, dict) and raw_payload.get("error"):
+            err_obj = raw_payload.get("error")
+            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            exc = InvalidAIResponseError(f"KIE returned error in HTTP 200 payload (code={err_code})")
+            if isinstance(err_code, int):
+                exc.status_code = err_code
+            raise exc
+        finish_reason = data.get("finish_reason")
+        fr_norm = str(finish_reason or "").strip().lower()
+        if fr_norm == "error":
+            raise InvalidAIResponseError("KIE returned finish_reason=error")
         text = str(data.get("text") or "")
         if not text.strip():
             raise EmptyAIResponseError("KIE returned empty content")
-        finish_reason = data.get("finish_reason")
-        if str(finish_reason or "").lower() == "length":
+        if fr_norm in ("length", "max_tokens"):
             logger.warning(
-                "AI response truncated by max_tokens: provider=KIE model=%s finish_reason=length trace_id=%s",
+                "AI response truncated by max_tokens: provider=KIE model=%s finish_reason=%s trace_id=%s",
                 model_name,
+                finish_reason,
                 get_trace_id(),
             )
-        usage, cost_usd = _extract_usage_and_cost(data.get("raw_payload"))
+            raise TruncatedAIResponseError(
+                f"KIE returned truncated response (finish_reason={finish_reason})",
+                raw_text=text,
+                finish_reason=str(finish_reason),
+            )
+        usage, cost_usd = _extract_usage_and_cost(raw_payload)
         diagnostics = _merge_ai_diagnostics(
             data.get("diagnostics"),
             provider=canonical_provider,
@@ -879,7 +911,7 @@ async def _generate_chat_response(
         )
         return StructuredAIResponse(
             text=text,
-            raw_payload=data.get("raw_payload"),
+            raw_payload=raw_payload,
             http_status=data.get("http_status"),
             finish_reason=finish_reason,
             diagnostics=diagnostics,
@@ -919,18 +951,25 @@ async def _generate_chat_response(
     msg_obj = getattr(choice, "message", None)
     content = (getattr(msg_obj, "content", None) or "")
     finish_reason = getattr(choice, "finish_reason", None)
-    if str(finish_reason or "").lower() == "error":
+    fr_norm = str(finish_reason or "").strip().lower()
+    if fr_norm == "error":
         raise InvalidAIResponseError(f"{canonical_provider} returned finish_reason=error")
     if not str(content).strip():
         raise EmptyAIResponseError(
             f"{canonical_provider} returned empty content (finish_reason={finish_reason or 'none'})"
         )
-    if str(finish_reason or "").lower() == "length":
+    if fr_norm in ("length", "max_tokens"):
         logger.warning(
-            "AI response truncated by max_tokens: provider=%s model=%s finish_reason=length trace_id=%s",
+            "AI response truncated by max_tokens: provider=%s model=%s finish_reason=%s trace_id=%s",
             canonical_provider,
             model_name,
+            finish_reason,
             get_trace_id(),
+        )
+        raise TruncatedAIResponseError(
+            f"{canonical_provider} returned truncated response (finish_reason={finish_reason})",
+            raw_text=str(content),
+            finish_reason=str(finish_reason),
         )
 
     usage, cost_usd = _extract_usage_and_cost(raw_payload, response=response)
@@ -1035,6 +1074,100 @@ async def _process_ai_automation_and_clean_text(
     return clean_visible_text
 
 
+def _validate_attempt_output(
+    ai_res: Any,
+    *,
+    provider: str,
+    scenario: str,
+    topic_slug: Optional[str] = None,
+) -> str:
+    """Validate an AI response attempt before accepting it as successful.
+
+    Enforces non-empty output, rejects `finish_reason` in (`error`, `length`, `max_tokens`),
+    and rejects malformed/truncated `[[METADATA_JSON]]` in structured `journal_summary` responses.
+    """
+    raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
+    finish_reason = None if isinstance(ai_res, str) else getattr(ai_res, "finish_reason", None)
+    fr_norm = str(finish_reason or "").strip().lower()
+    if fr_norm == "error":
+        raise InvalidAIResponseError(f"{provider} returned finish_reason=error")
+    if not raw_text.strip():
+        raise EmptyAIResponseError(f"{provider} returned empty response")
+    if fr_norm in ("length", "max_tokens"):
+        raise TruncatedAIResponseError(
+            f"{provider} returned truncated response (finish_reason={finish_reason})",
+            raw_text=raw_text,
+            finish_reason=str(finish_reason),
+        )
+    if scenario == "journal_summary":
+        clean_for_validation, _, _ = extract_service_data(raw_text)
+        meta_match = re.search(r"\[\[METADATA_JSON\]\]\s*(.*?)(?=\[\[|\Z)", clean_for_validation, re.DOTALL | re.IGNORECASE)
+        if meta_match:
+            raw_json = meta_match.group(1).strip()
+            raw_json = re.sub(r"^```(?:json)?\s*", "", raw_json, flags=re.MULTILINE)
+            raw_json = re.sub(r"\s*```$", "", raw_json, flags=re.MULTILINE).strip()
+            try:
+                parsed_meta = json.loads(raw_json)
+                if not isinstance(parsed_meta, dict):
+                    raise ValueError("metadata_not_dict")
+            except Exception as meta_err:
+                raise TruncatedAIResponseError(
+                    f"{provider} returned invalid/truncated [[METADATA_JSON]] in journal summary",
+                    raw_text=raw_text,
+                    finish_reason=str(finish_reason or "invalid_json"),
+                ) from meta_err
+    return raw_text
+
+
+async def _preserve_crisis_on_rejected_response(
+    exc: BaseException,
+    *,
+    user_id: Optional[int],
+    dialogue_id: int,
+    scope: str,
+    topic_slug: Optional[str],
+    bot: Optional[Any],
+    user_text: Optional[str],
+    alert_metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Persist any crisis `<DATA>` (or funnel crisis mode) embedded in a rejected/truncated AI response."""
+    if user_id is None:
+        return
+    raw_text = str(getattr(exc, "raw_text", "") or "")
+    if not raw_text.strip():
+        return
+    try:
+        await _process_ai_automation_and_clean_text(
+            None,
+            raw_text=raw_text,
+            user_id=user_id,
+            dialogue_id=dialogue_id,
+            scope=scope,
+            topic_slug=topic_slug,
+            bot=bot,
+            user_text=user_text,
+            alert_metadata=alert_metadata,
+        )
+    except Exception as safety_exc:
+        logger.warning(
+            "Crisis preservation on rejected response failed: user_id=%s error_type=%s",
+            user_id,
+            type(safety_exc).__name__,
+        )
+    if topic_slug == "funnel_demo" and re.search(r'"mode"\s*:\s*"crisis"', raw_text, re.IGNORECASE):
+        try:
+            from database import async_session_maker as db_session_maker
+            async with db_session_maker() as crisis_session:
+                await mark_crisis_detected(crisis_session, user_id)
+                await crisis_session.commit()
+        except Exception as safety_exc:
+            logger.warning(
+                "Funnel crisis mode preservation failed: user_id=%s error_type=%s",
+                user_id,
+                type(safety_exc).__name__,
+            )
+
+
 async def _apply_crisis_marker_protection(
     session,
     *,
@@ -1135,12 +1268,20 @@ async def get_standalone_ai_response(
                     req_messages,
                 )
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_resp = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                if not raw_resp.strip():
-                    raise EmptyAIResponseError(f"{primary_prov} returned empty response")
+                raw_resp = _validate_attempt_output(ai_res, provider=primary_prov, scenario=request_type)
             except Exception as e:
                 primary_err = e
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                await _preserve_crisis_on_rejected_response(
+                    e,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="standalone",
+                    topic_slug=None,
+                    bot=bot,
+                    user_text=user_prompt,
+                    alert_metadata={"request_type": request_type},
+                )
                 err_cls, _ = classify_external_error(e, provider=primary_prov)
                 err_http = getattr(e, "status_code", getattr(e, "http_status", None))
                 safe_primary_err = build_safe_error_summary(
@@ -1174,6 +1315,7 @@ async def get_standalone_ai_response(
                     error_message=safe_primary_err,
                     error_classification=err_cls,
                     http_status=err_http,
+                    finish_reason=getattr(e, "finish_reason", None),
                     request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_err_diag,
                     request_group_id=eff_group_id,
@@ -1221,15 +1363,23 @@ async def get_standalone_ai_response(
                         fb_client_arg = None if fallback_provider == "KIE" else fallback_client
                         ai_res = await _generate_chat_response(fb_cfg, fb_client_arg, fallback_model, req_messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
-                        raw_resp = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                        if not raw_resp.strip():
-                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback response")
+                        raw_resp = _validate_attempt_output(ai_res, provider=fallback_provider, scenario=request_type)
                         used_provider = fallback_provider
                         used_model = fallback_model
                         used_attempt_no = 2
                         used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        await _preserve_crisis_on_rejected_response(
+                            fb_err,
+                            user_id=user_id,
+                            dialogue_id=1,
+                            scope="standalone",
+                            topic_slug=None,
+                            bot=bot,
+                            user_text=user_prompt,
+                            alert_metadata={"request_type": request_type},
+                        )
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
                         fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
                         safe_fb_err = build_safe_error_summary(
@@ -1258,6 +1408,7 @@ async def get_standalone_ai_response(
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
+                            finish_reason=getattr(fb_err, "finish_reason", None),
                             request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=eff_group_id,
@@ -1659,9 +1810,9 @@ async def get_ai_response_for_topic(
                 )
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                if not raw_text.strip():
-                    raise EmptyAIResponseError(f"{primary_prov} returned empty response")
+                raw_text = _validate_attempt_output(
+                    ai_res, provider=primary_prov, scenario="chat", topic_slug=active_topic_slug
+                )
                 logger.info(
                     "AI response success: user_id=%s topic=%s provider=%s model=%s latency=%sms",
                     user_id,
@@ -1672,6 +1823,16 @@ async def get_ai_response_for_topic(
                 )
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                await _preserve_crisis_on_rejected_response(
+                    e,
+                    user_id=user_id,
+                    dialogue_id=active_dialogue_id,
+                    scope="topic" if active_topic_slug else "main",
+                    topic_slug=active_topic_slug,
+                    bot=bot,
+                    user_text=alert_user_text or user_prompt,
+                    alert_metadata=alert_metadata,
+                )
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
                 safe_primary_err = build_safe_error_summary(
@@ -1720,6 +1881,7 @@ async def get_ai_response_for_topic(
                     error_message=safe_primary_err,
                     error_classification=primary_cls,
                     http_status=primary_http,
+                    finish_reason=getattr(e, "finish_reason", None),
                     request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
@@ -1755,15 +1917,25 @@ async def get_ai_response_for_topic(
                         fb_client_arg = None if fallback_provider == "KIE" else fallback_client
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
-                        raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                        if not raw_text.strip():
-                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback response")
+                        raw_text = _validate_attempt_output(
+                            ai_res, provider=fallback_provider, scenario="chat", topic_slug=active_topic_slug
+                        )
                         used_provider = fallback_provider
                         used_model = fallback_model
                         used_attempt_no = 2
                         used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        await _preserve_crisis_on_rejected_response(
+                            fb_err,
+                            user_id=user_id,
+                            dialogue_id=active_dialogue_id,
+                            scope="topic" if active_topic_slug else "main",
+                            topic_slug=active_topic_slug,
+                            bot=bot,
+                            user_text=alert_user_text or user_prompt,
+                            alert_metadata=alert_metadata,
+                        )
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
                         fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
                         safe_fb_err = build_safe_error_summary(
@@ -1808,6 +1980,7 @@ async def get_ai_response_for_topic(
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
+                            finish_reason=getattr(fb_err, "finish_reason", None),
                             request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
@@ -2062,8 +2235,18 @@ async def analyze_image(image_bytes: bytes, prompt: str) -> str:
                 max_tokens=_resolve_effective_max_tokens(config, model),
             )
             txt = str(res.get("text") or "")
+            fr = res.get("finish_reason")
+            fr_norm = str(fr or "").strip().lower()
+            if fr_norm == "error":
+                raise InvalidAIResponseError("KIE vision returned finish_reason=error")
             if not txt.strip():
                 raise EmptyAIResponseError("KIE vision returned empty content")
+            if fr_norm in ("length", "max_tokens"):
+                raise TruncatedAIResponseError(
+                    f"KIE vision returned truncated response (finish_reason={fr})",
+                    raw_text=txt,
+                    finish_reason=str(fr),
+                )
             usage, cost_usd = _extract_usage_and_cost(res.get("raw_payload"))
             diag = _merge_ai_diagnostics(res.get("diagnostics"), provider="KIE", model=model, usage=usage, cost_usd=cost_usd)
             return txt, diag
@@ -2328,6 +2511,8 @@ async def transcribe_audio(audio_bytes: bytes, filename: str) -> str:
             result = await client.audio.transcriptions.create(model="whisper-1", file=(filename, audio_bytes))
             raw_text = str(getattr(result, "text", "") or "")
             clean_text = extract_service_data(raw_text)[0]
+            if not clean_text.strip():
+                raise EmptyAIResponseError("OpenAI Whisper returned empty transcription")
             w_latency = int((time.monotonic() - w_start) * 1000)
             safe_fields = _build_safe_ai_log_fields(
                 scenario="transcription",
@@ -2428,6 +2613,8 @@ async def transcribe_audio(audio_bytes: bytes, filename: str) -> str:
             filename,
         )
         clean_text = extract_service_data(raw_result)[0]
+        if not clean_text.strip():
+            raise EmptyAIResponseError("KIE returned empty transcription")
         k_latency = int((time.monotonic() - k_start) * 1000)
         safe_fields = _build_safe_ai_log_fields(
             scenario="transcription",
@@ -2712,11 +2899,21 @@ async def generate_journal_daily_summary(
                 logger.info("Journal summary AI request: op_id=%s user_id=%s prov=%s", op_id, user_id, primary_prov)
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                if not raw_text.strip():
-                    raise EmptyAIResponseError(f"{primary_prov} returned empty journal summary")
+                raw_text = _validate_attempt_output(
+                    ai_res, provider=primary_prov, scenario="journal_summary", topic_slug="journal"
+                )
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                await _preserve_crisis_on_rejected_response(
+                    e,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="main",
+                    topic_slug="journal",
+                    bot=bot,
+                    user_text=user_prompt,
+                    alert_metadata={"journal": "daily_summary"},
+                )
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
                 safe_primary_err = build_safe_error_summary(
@@ -2767,6 +2964,7 @@ async def generate_journal_daily_summary(
                     error_message=safe_primary_err,
                     error_classification=primary_cls,
                     http_status=primary_http,
+                    finish_reason=getattr(e, "finish_reason", None),
                     request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
@@ -2802,15 +3000,25 @@ async def generate_journal_daily_summary(
                         fb_client_arg = None if fallback_provider == "KIE" else fallback_client
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
-                        raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                        if not raw_text.strip():
-                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal summary")
+                        raw_text = _validate_attempt_output(
+                            ai_res, provider=fallback_provider, scenario="journal_summary", topic_slug="journal"
+                        )
                         used_provider = fallback_provider
                         used_model = fallback_model
                         used_attempt_no = 2
                         used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        await _preserve_crisis_on_rejected_response(
+                            fb_err,
+                            user_id=user_id,
+                            dialogue_id=1,
+                            scope="main",
+                            topic_slug="journal",
+                            bot=bot,
+                            user_text=user_prompt,
+                            alert_metadata={"journal": "daily_summary"},
+                        )
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
                         fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
                         safe_fb_err = build_safe_error_summary(
@@ -2856,6 +3064,7 @@ async def generate_journal_daily_summary(
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
+                            finish_reason=getattr(fb_err, "finish_reason", None),
                             request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
@@ -3191,11 +3400,21 @@ async def generate_journal_dynamics_analysis(
                 logger.info("Journal dynamics AI request: op_id=%s user_id=%s days=%s prov=%s", op_id, user_id, days, primary_prov)
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                if not raw_text.strip():
-                    raise EmptyAIResponseError(f"{primary_prov} returned empty journal dynamics response")
+                raw_text = _validate_attempt_output(
+                    ai_res, provider=primary_prov, scenario="journal_dynamics", topic_slug="journal"
+                )
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                await _preserve_crisis_on_rejected_response(
+                    e,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="main",
+                    topic_slug="journal",
+                    bot=bot,
+                    user_text=user_prompt,
+                    alert_metadata={"journal": f"dynamics_{days}"},
+                )
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
                 safe_primary_err = build_safe_error_summary(
@@ -3247,6 +3466,7 @@ async def generate_journal_dynamics_analysis(
                     error_message=safe_primary_err,
                     error_classification=primary_cls,
                     http_status=primary_http,
+                    finish_reason=getattr(e, "finish_reason", None),
                     request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
@@ -3282,15 +3502,25 @@ async def generate_journal_dynamics_analysis(
                         fb_client_arg = None if fallback_provider == "KIE" else fallback_client
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
-                        raw_text = ai_res.text if hasattr(ai_res, "text") else (str(ai_res) if ai_res else "")
-                        if not raw_text.strip():
-                            raise EmptyAIResponseError(f"{fallback_provider} returned empty fallback journal dynamics response")
+                        raw_text = _validate_attempt_output(
+                            ai_res, provider=fallback_provider, scenario="journal_dynamics", topic_slug="journal"
+                        )
                         used_provider = fallback_provider
                         used_model = fallback_model
                         used_attempt_no = 2
                         used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        await _preserve_crisis_on_rejected_response(
+                            fb_err,
+                            user_id=user_id,
+                            dialogue_id=1,
+                            scope="main",
+                            topic_slug="journal",
+                            bot=bot,
+                            user_text=user_prompt,
+                            alert_metadata={"journal": f"dynamics_{days}"},
+                        )
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
                         fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
                         safe_fb_err = build_safe_error_summary(
@@ -3336,6 +3566,7 @@ async def generate_journal_dynamics_analysis(
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
+                            finish_reason=getattr(fb_err, "finish_reason", None),
                             request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,
@@ -3765,11 +3996,21 @@ async def generate_journal_quick_note_analysis(
                 )
                 ai_res = await _generate_chat_response(ai_cfg_snapshot, chat_client, model_name, messages)
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                if not raw_text.strip():
-                    raise EmptyAIResponseError("Empty AI response text for quick note")
+                raw_text = _validate_attempt_output(
+                    ai_res, provider=primary_prov, scenario="journal_note", topic_slug="journal_note"
+                )
             except Exception as e:
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
+                await _preserve_crisis_on_rejected_response(
+                    e,
+                    user_id=user_id,
+                    dialogue_id=1,
+                    scope="topic",
+                    topic_slug="journal_note",
+                    bot=bot,
+                    user_text=note_text,
+                    alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
+                )
                 primary_cls, _ = classify_external_error(e, provider=primary_prov)
                 primary_http = getattr(e, "status_code", getattr(e, "http_status", None))
                 safe_primary_err = build_safe_error_summary(
@@ -3821,6 +4062,7 @@ async def generate_journal_quick_note_analysis(
                     error_message=safe_primary_err,
                     error_classification=primary_cls,
                     http_status=primary_http,
+                    finish_reason=getattr(e, "finish_reason", None),
                     request_capture=safe_err_fields["request_capture"],
                     diagnostics=safe_primary_diag,
                     request_group_id=request_group_id,
@@ -3861,15 +4103,25 @@ async def generate_journal_quick_note_analysis(
                         fb_client_arg = None if fallback_provider == "KIE" else fallback_client
                         ai_res = await _generate_chat_response(dummy_cfg, fb_client_arg, fallback_model, messages)
                         latency_ms = int((time.monotonic() - fb_start) * 1000)
-                        raw_text = ai_res if isinstance(ai_res, str) else (getattr(ai_res, "text", "") or "")
-                        if not raw_text.strip():
-                            raise EmptyAIResponseError("Empty AI fallback response text for quick note")
+                        raw_text = _validate_attempt_output(
+                            ai_res, provider=fallback_provider, scenario="journal_note", topic_slug="journal_note"
+                        )
                         used_provider = fallback_provider
                         used_model = fallback_model
                         used_attempt_no = 2
                         used_role = "fallback"
                     except Exception as fb_err:
                         fb_latency = int((time.monotonic() - fb_start) * 1000)
+                        await _preserve_crisis_on_rejected_response(
+                            fb_err,
+                            user_id=user_id,
+                            dialogue_id=1,
+                            scope="topic",
+                            topic_slug="journal_note",
+                            bot=bot,
+                            user_text=note_text,
+                            alert_metadata={"journal": "quick_note_ai", "quick_note_id": note_id},
+                        )
                         fb_cls, _ = classify_external_error(fb_err, provider=fallback_provider)
                         fb_http = getattr(fb_err, "status_code", getattr(fb_err, "http_status", None))
                         safe_fb_err = build_safe_error_summary(
@@ -3915,6 +4167,7 @@ async def generate_journal_quick_note_analysis(
                             error_message=safe_fb_err,
                             error_classification=fb_cls,
                             http_status=fb_http,
+                            finish_reason=getattr(fb_err, "finish_reason", None),
                             request_capture=safe_err_fields["request_capture"],
                             diagnostics=safe_fb_diag,
                             request_group_id=request_group_id,

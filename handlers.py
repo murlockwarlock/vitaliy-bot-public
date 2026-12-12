@@ -4817,11 +4817,18 @@ async def process_image_edit(message: Message, bot: Bot):
             pass
 
 
+_last_refund_alert_delivered: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_last_refund_alert_delivered", default=False
+)
+
+
 async def _refund_user_tokens_atomic(user_id: int, amount: float, *, bot: Bot | None = None) -> bool:
     """Atomically refund `amount` tokens after an AI/media processing failure.
 
     Returns True when refund succeeded (or amount <= 0), False on DB error (after CRITICAL log & admin alert).
+    Records admin alert delivery result in `_last_refund_alert_delivered`.
     """
+    _last_refund_alert_delivered.set(False)
     refund_amount = round_tokens(amount)
     if refund_amount <= 0:
         return True
@@ -4846,32 +4853,64 @@ async def _refund_user_tokens_atomic(user_id: int, amount: float, *, bot: Bot | 
         )
         return True
     except Exception as exc:
+        import traceback
+        tb_frames = (
+            sanitize_secret_values("".join(traceback.format_tb(exc.__traceback__)))[-1500:]
+            if exc.__traceback__ is not None
+            else ""
+        )
         payments_logger.critical(
-            "CRITICAL: Failed to refund %s tokens for user_id=%s trace_id=%s",
+            "CRITICAL: Failed to refund %s tokens for user_id=%s error_type=%s trace_id=%s\n%s",
             refund_amount,
             user_id,
+            type(exc).__name__,
             get_trace_id(),
-            exc_info=True,
+            tb_frames,
         )
+        alert_delivered = False
         try:
-            await notify_admins_about_error(
-                source="token_refund",
-                exception=exc,
-                bot=bot,
-                user_id=user_id,
-                details=f"Не удалось вернуть {refund_amount:g} токенов пользователю {user_id}. Требуется ручная проверка.",
+            alert_delivered = bool(
+                await notify_admins_about_error(
+                    bot=bot,
+                    title="Сбой автоматического возврата токенов",
+                    stage="token_refund",
+                    user_id=user_id,
+                    details=(
+                        f"Не удалось вернуть {refund_amount:g} токенов пользователю {user_id} "
+                        f"(error_type={type(exc).__name__}, trace_id={get_trace_id()}). "
+                        "Требуется ручная проверка."
+                    ),
+                    extra={
+                        "user_id": user_id,
+                        "refund_amount": refund_amount,
+                        "error_type": type(exc).__name__,
+                        "trace_id": get_trace_id(),
+                    },
+                    classification_override="application_internal",
+                    include_traceback=False,
+                    cooldown_key=f"token_refund:{user_id}:{type(exc).__name__}",
+                )
             )
         except Exception:
-            pass
+            alert_delivered = False
+        _last_refund_alert_delivered.set(alert_delivered)
         return False
 
 
-def _format_refund_notice(refunded_amt: float, refund_ok: bool) -> str:
+def _format_refund_notice(
+    refunded_amt: float,
+    refund_ok: bool,
+    *,
+    admin_notified: bool | None = None,
+) -> str:
     if refunded_amt <= 0:
         return ""
     if refund_ok:
         return f"\n\n💰 Списанные токены ({refunded_amt:g}) возвращены на твой баланс."
-    return "\n\n⚠️ Не удалось автоматически вернуть списанные токены — администратор уже уведомлён."
+    notified = _last_refund_alert_delivered.get() if admin_notified is None else bool(admin_notified)
+    if notified:
+        return "\n\n⚠️ Не удалось автоматически вернуть списанные токены — администратор уже уведомлён."
+    return "\n\n⚠️ Не удалось автоматически вернуть списанные токены. Напиши в поддержку — мы проверим и вернём их вручную."
 
 
 async def _delete_orphan_user_messages(message_ids: list[int]) -> None:
@@ -5129,7 +5168,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         message_id=getattr(message, "message_id", None),
                     ):
                         if debited_tokens > 0:
-                            await _refund_user_tokens_atomic(user_id, debited_tokens)
+                            await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                             debited_tokens = 0.0
                         return
 
@@ -5226,7 +5265,7 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         pass
     except Exception:
         if debited_tokens > 0:
-            await _refund_user_tokens_atomic(user_id, debited_tokens)
+            await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise
@@ -5414,7 +5453,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         message_id=getattr(message, "message_id", None),
                     ):
                         if debited_tokens > 0:
-                            await _refund_user_tokens_atomic(user_id, debited_tokens)
+                            await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
                             debited_tokens = 0.0
                         return
 
@@ -5520,7 +5559,7 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         pass
     except Exception:
         if debited_tokens > 0:
-            await _refund_user_tokens_atomic(user_id, debited_tokens)
+            await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise
@@ -5829,7 +5868,7 @@ async def _process_chat_messages(
                 )
     except Exception:
         if debited_tokens > 0:
-            await _refund_user_tokens_atomic(user_id, debited_tokens)
+            await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
         if not persisted:
             release_telegram_message_claim(claim_key)
         raise

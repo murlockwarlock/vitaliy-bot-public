@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from kie_client import (
     KIEError,
@@ -8,6 +9,8 @@ from kie_client import (
     KIE_IMAGE_MODELS,
     KIE_TRANSCRIPTION_MODELS,
     _validate,
+    chat,
+    chat_structured,
     image_edit_input,
     image_input,
     model_base_url,
@@ -41,6 +44,29 @@ class KIEContractTests(unittest.TestCase):
         self.assertEqual(edit["image_urls"], ["https://example.test/image.jpg"])
         with self.assertRaises(KIEError):
             image_input("unknown", "test")
+
+
+class KIEAsyncContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_and_chat_structured_reject_finish_reason_error(self):
+        fake_response = MagicMock()
+        fake_response.status_code = 200
+        fake_response.text = '{"choices":[{"message":{"content":"partial"},"finish_reason":"error"}]}'
+        fake_response.json.return_value = {
+            "choices": [{"message": {"content": "partial"}, "finish_reason": "error"}]
+        }
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post = AsyncMock(return_value=fake_response)
+
+        with patch("kie_client.httpx.AsyncClient", return_value=fake_client):
+            with self.assertRaises(KIEError) as cm_chat:
+                await chat("k", "https://api.kie.ai", "gemini-3-flash", [{"role": "user", "content": "hi"}])
+            self.assertIn("finish_reason=error", str(cm_chat.exception))
+
+            with self.assertRaises(KIEError) as cm_struct:
+                await chat_structured("k", "https://api.kie.ai", "gemini-3-flash", [{"role": "user", "content": "hi"}])
+            self.assertIn("finish_reason=error", str(cm_struct.exception))
 
 
 if __name__ == "__main__":

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Coroutine, Optional
 
 from error_reporting import notify_admins_about_error, sanitize_secret_values
-from logging_config import ensure_trace_id, get_logger, reset_log_context, set_log_context
+from logging_config import ensure_trace_id, get_logger, get_trace_id, reset_log_context, set_log_context
 from time_utils import msk_now
 
 logger = get_logger("workers")
@@ -57,7 +58,7 @@ def record_worker_error(name: str, exc: BaseException) -> WorkerStatus:
     entry = register_worker(name)
     entry.last_error_at = msk_now()
     entry.last_error_type = type(exc).__name__
-    entry.last_error_summary = sanitize_secret_values(str(exc))[:180] or type(exc).__name__
+    entry.last_error_summary = f"{type(exc).__name__} [detail_redacted=true]"
     entry.consecutive_failures += 1
     entry.status = "degraded"
     return entry
@@ -120,22 +121,40 @@ async def supervise_worker(
         except Exception as exc:
             status.restart_count += 1
             record_worker_error(name, exc)
-            logger.exception(
-                "Supervised worker '%s' crashed (restart #%s, consecutive=%s): error_type=%s",
+            tb_frames = (
+                sanitize_secret_values("".join(traceback.format_tb(exc.__traceback__)))[-1500:]
+                if exc.__traceback__ is not None
+                else ""
+            )
+            logger.error(
+                "Supervised worker '%s' crashed (restart #%s, consecutive=%s): error_type=%s trace=%s\n%s",
                 name,
                 status.restart_count,
                 status.consecutive_failures,
                 type(exc).__name__,
+                get_trace_id(),
+                tb_frames,
             )
             try:
                 await notify_admins_about_error(
-                    source=f"worker:{name}",
-                    exception=exc,
                     bot=bot,
+                    title=f"Аварийная остановка фонового воркера: {name}",
+                    stage=f"worker:{name}",
                     details=(
-                        f"Фоновый воркер <b>{name}</b> аварийно завершился "
-                        f"(перезапуск #{status.restart_count}). Запланирован автоматический перезапуск."
+                        f"Фоновый воркер '{name}' аварийно завершился "
+                        f"(error_type={type(exc).__name__}, перезапуск #{status.restart_count}). "
+                        "Запланирован автоматический перезапуск."
                     ),
+                    extra={
+                        "worker": name,
+                        "restart_count": status.restart_count,
+                        "consecutive_failures": status.consecutive_failures,
+                        "error_type": type(exc).__name__,
+                        "trace_id": get_trace_id(),
+                    },
+                    classification_override="application_internal",
+                    include_traceback=False,
+                    cooldown_key=f"worker:{name}:{type(exc).__name__}",
                 )
             except Exception as alert_exc:
                 logger.warning("Failed to dispatch worker crash alert for '%s': %s", name, type(alert_exc).__name__)
@@ -166,12 +185,17 @@ def spawn_background_task(
             return
         exc = done_task.exception()
         if exc is not None:
+            tb_frames = (
+                sanitize_secret_values("".join(traceback.format_tb(exc.__traceback__)))[-1500:]
+                if exc.__traceback__ is not None
+                else ""
+            )
             logger.error(
-                "Unhandled exception in background task '%s': error_type=%s detail=%s",
+                "Unhandled exception in background task '%s': error_type=%s trace=%s\n%s",
                 name,
                 type(exc).__name__,
-                sanitize_secret_values(str(exc))[:240],
-                exc_info=(type(exc), exc, exc.__traceback__),
+                get_trace_id(),
+                tb_frames,
             )
 
     task.add_done_callback(_on_done)
