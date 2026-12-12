@@ -162,11 +162,11 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("OPENROUTER_PROXY", None)
             self.assertEqual(ai_integration.resolve_openrouter_proxy(), "socks5://127.0.0.1:1080")
 
-        # 2. Explicit timeouts on clients
+        # 2. Explicit timeouts on clients (compatible with both httpx and httpx2 in openai v2)
         async with async_session_maker() as session:
             _, emb_client, chat_client, _, err = await ai_integration._prepare_clients(session)
             self.assertIsNone(err)
-            self.assertIsInstance(chat_client.timeout, httpx.Timeout)
+            self.assertEqual(chat_client.timeout.connect, 10.0)
             self.assertEqual(chat_client.timeout.read, 45.0)
             self.assertEqual(chat_client.max_retries, 1)
             await ai_integration._close_ai_client(chat_client)
@@ -175,7 +175,7 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
 
         bg_client = await background_worker.get_openai_client()
         self.assertIsNotNone(bg_client)
-        self.assertIsInstance(bg_client.timeout, httpx.Timeout)
+        self.assertEqual(bg_client.timeout.connect, 10.0)
         self.assertEqual(bg_client.timeout.read, 45.0)
         await bg_client.close()
 

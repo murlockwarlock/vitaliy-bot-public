@@ -11,6 +11,7 @@ import time
 import chromadb
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlencode, urlparse
 from weakref import WeakValueDictionary
 from aiohttp import ClientSession
@@ -3780,6 +3781,10 @@ async def _check_summary_access(callback: CallbackQuery, bot: Bot, topic_slug: s
         if cfg is not None and not bool(cfg.summary_generation_enabled):
             await callback.answer("Функция формирования итога отключена для этой темы.", show_alert=True)
             return False
+        pay_conf = await session.get(PaymentConfig, 1)
+        pay_mode = pay_conf.mode if pay_conf else "free"
+    if user is None and pay_mode == "free":
+        return True
     if not await check_paid_access(callback, bot, topic_slug=topic_slug):
         return False
     return True

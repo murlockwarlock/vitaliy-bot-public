@@ -96,12 +96,13 @@ async def _get_mailing_recipients(session, audience: str, bot=None) -> list[int]
 
 
 async def get_openai_client():
+    from ai_integration import DEFAULT_AI_OPENAI_TIMEOUT
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if config and config.openai_api_key:
             return AsyncOpenAI(
                 api_key=config.openai_api_key,
-                timeout=httpx.Timeout(45.0, connect=10.0),
+                timeout=DEFAULT_AI_OPENAI_TIMEOUT,
                 max_retries=1,
             )
     return None
@@ -591,7 +592,7 @@ async def process_payment_monitor(bot, now: datetime | None = None):
                     "notif_low_balance",
                     DEFAULT_NOTIF_LOW_BALANCE,
                     balance=f"{round_tokens(user.balance):g}",
-                    threshold=f"{round_tokens(conf.low_balance_threshold):g}",
+                    threshold=conf.low_balance_threshold,
                 )
                 payments_logger.info(f"Low token balance reminder for user {user.id}")
                 delivered_or_blocked = False

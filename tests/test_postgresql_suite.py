@@ -2320,6 +2320,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             FSMStateRecord,
             FunnelConfig,
             PendingAiFlow,
+            Topic,
             User,
             UserTopicSession,
             dialect_upsert,
@@ -2360,6 +2361,8 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         try:
             async with self.session_maker() as session:
                 session.add(User(id=uid, first_name="PgAiUser", username=f"pg_ai_{uid}"))
+                if (await session.scalar(select(Topic).where(Topic.slug == "stress"))) is None:
+                    session.add(Topic(slug="stress", name="Стресс", system_prompt="Ты помощник"))
                 f_cfg = await session.get(FunnelConfig, 1)
                 if f_cfg:
                     orig_timeout = f_cfg.meditation_timeout_hours

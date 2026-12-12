@@ -126,7 +126,20 @@ DEFAULT_PROVIDER_MODELS = {
     "OpenRouter": OPENROUTER_DEFAULT_MODEL,
 }
 
+def build_openai_sdk_timeout(read: float = 45.0, connect: float = 10.0) -> Any:
+    """Return a Timeout object compatible with whichever HTTP library `openai` SDK binds (`httpx2` or `httpx`)."""
+    try:
+        import openai._base_client as _oai_base
+        _sdk_httpx = getattr(_oai_base, "httpx", None)
+        if _sdk_httpx is not None and hasattr(_sdk_httpx, "Timeout"):
+            return _sdk_httpx.Timeout(read, connect=connect)
+    except Exception:
+        pass
+    return float(read)
+
+
 DEFAULT_AI_HTTP_TIMEOUT = httpx.Timeout(45.0, connect=10.0)
+DEFAULT_AI_OPENAI_TIMEOUT = build_openai_sdk_timeout(45.0, connect=10.0)
 DEFAULT_AI_MAX_RETRIES = 1
 DEFAULT_AI_MAX_TOKENS = 4096
 _REASONING_NO_TEMP_TOKENS = ("o1", "o3", "o4-mini", "deepseek-reasoner")
@@ -349,6 +362,14 @@ def build_openrouter_client(
     - If proxy connection fails, fails closed without silent fallback to direct production IP.
     """
     eff_timeout = timeout if timeout is not None else DEFAULT_AI_HTTP_TIMEOUT
+    eff_sdk_timeout = (
+        DEFAULT_AI_OPENAI_TIMEOUT
+        if timeout is None
+        else build_openai_sdk_timeout(
+            float(getattr(timeout, "read", 45.0) or 45.0),
+            connect=float(getattr(timeout, "connect", 10.0) or 10.0),
+        )
+    )
     eff_proxy = proxy_url if proxy_url is not None else resolve_openrouter_proxy()
     if transport is not None:
         http_client = httpx.AsyncClient(transport=transport, trust_env=False, timeout=eff_timeout)
@@ -366,7 +387,7 @@ def build_openrouter_client(
         "api_key": api_key,
         "base_url": base_url,
         "http_client": http_client,
-        "timeout": eff_timeout,
+        "timeout": eff_sdk_timeout,
         "max_retries": eff_retries,
     }
     return AsyncOpenAI(**kwargs)
@@ -385,7 +406,7 @@ async def _prepare_clients(session):
     if ai_config.openai_api_key:
         embedding_client = AsyncOpenAI(
             api_key=ai_config.openai_api_key,
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=DEFAULT_AI_MAX_RETRIES,
         )
 
@@ -402,7 +423,7 @@ async def _prepare_clients(session):
         chat_client = AsyncOpenAI(
             api_key=ai_config.deepseek_api_key,
             base_url="https://api.deepseek.com",
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=eff_retries,
         )
         model_name = ai_config.deepseek_model or DEFAULT_PROVIDER_MODELS['DeepSeek']
@@ -414,7 +435,7 @@ async def _prepare_clients(session):
 
         chat_client = AsyncOpenAI(
             api_key=ai_config.openai_api_key,
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=eff_retries,
         )
         model_name = ai_config.openai_model or DEFAULT_PROVIDER_MODELS['OpenAI']
@@ -484,7 +505,7 @@ def _prepare_fallback_client(
             return None, None, None
         fallback_client = AsyncOpenAI(
             api_key=ai_config.openai_api_key,
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=0,
         )
         return fallback_provider, fallback_model, fallback_client
@@ -498,7 +519,7 @@ def _prepare_fallback_client(
         fallback_client = AsyncOpenAI(
             api_key=ai_config.deepseek_api_key,
             base_url="https://api.deepseek.com",
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=0,
         )
         return fallback_provider, fallback_model, fallback_client
@@ -2029,7 +2050,7 @@ async def analyze_image(image_bytes: bytes, prompt: str) -> str:
             data_url = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode('ascii')}"
             client = AsyncOpenAI(
                 api_key=config.openai_api_key,
-                timeout=DEFAULT_AI_HTTP_TIMEOUT,
+                timeout=DEFAULT_AI_OPENAI_TIMEOUT,
                 max_retries=DEFAULT_AI_MAX_RETRIES,
             )
             try:
@@ -2257,7 +2278,7 @@ async def transcribe_audio(audio_bytes: bytes, filename: str) -> str:
         w_start = time.monotonic()
         client = AsyncOpenAI(
             api_key=config.openai_api_key,
-            timeout=DEFAULT_AI_HTTP_TIMEOUT,
+            timeout=DEFAULT_AI_OPENAI_TIMEOUT,
             max_retries=DEFAULT_AI_MAX_RETRIES if attempt_no == 1 else 0,
         )
         try:
