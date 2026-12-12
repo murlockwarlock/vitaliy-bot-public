@@ -194,11 +194,18 @@ def crisis_contacts_keyboard() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+_HOMOGLYPH_CHARS = frozenset("aceopxykmhbt")
+
+
 def _fold_mixed_homoglyphs(text: str) -> str:
-    """Fold Latin lookalike characters inside tokens containing Cyrillic letters."""
+    """Fold Latin lookalike characters inside Cyrillic tokens or short lookalike tokens in Cyrillic text."""
+    has_cyrillic_in_text = bool(_CYRILLIC_CHAR_RE.search(text))
+
     def _replace_word(match: re.Match[str]) -> str:
         word = match.group(0)
         if _CYRILLIC_CHAR_RE.search(word):
+            return word.translate(_LATIN_TO_CYRILLIC_HOMOGLYPHS)
+        if has_cyrillic_in_text and all(ch in _HOMOGLYPH_CHARS for ch in word):
             return word.translate(_LATIN_TO_CYRILLIC_HOMOGLYPHS)
         return word
 
@@ -597,6 +604,8 @@ async def send_crisis_contacts_if_active(
         user = await session.get(User, user_id)
         if user and user.crisis_detected_at:
             episode_ts = user.crisis_detected_at
+            if _delivered_contact_episodes.get(user_id) == episode_ts:
+                return False
         elif not force_if_unregistered:
             return False
         contacts_text = await get_crisis_contacts_text(session)

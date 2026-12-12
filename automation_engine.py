@@ -16,7 +16,8 @@ DATA_BLOCK_RE = re.compile(
     r"(?P<fence_open>(?:```[a-zA-Z0-9_-]*\s*)?)"
     r"(?:(?P<xml><DATA(?:\s[^>]*)?>(?P<xml_content>.*?)</DATA>)"
     r"|(?P<square>\[DATA(?:\s[^\]]*)?\](?P<square_content>.*?)\[/DATA\]))"
-    r"(?P<fence_close>(?:\s*```)?)",
+    r"(?P<fence_close>(?:\s*```)?)"
+    r"|(?P<fenced_data>```\s*DATA\b[^\n]*\n(?P<fenced_content>.*?)\n?```)",
     re.DOTALL | re.IGNORECASE,
 )
 SELF_CLOSING_DATA_RE = re.compile(r"<DATA(?:\s[^>]*)?/>|\[DATA(?:\s[^\]]*)?/\]", re.IGNORECASE)
@@ -119,7 +120,12 @@ def extract_service_data(text: Optional[str]) -> Tuple[str, List[Dict[str, Any]]
     invalid_count = 0
 
     for match in DATA_BLOCK_RE.finditer(raw_text):
-        content = match.group("xml_content") or match.group("square_content") or ""
+        content = (
+            match.group("xml_content")
+            or match.group("square_content")
+            or match.group("fenced_content")
+            or ""
+        )
         content = content.strip()
         try:
             payload = json.loads(content)

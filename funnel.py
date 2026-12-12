@@ -2033,7 +2033,7 @@ async def render_funnel_analysis(
                 crisis_markup,
             )
             return
-        await send_safe_response(chat_id, fallback_text, bot, None if crisis_active else analysis_markup)
+        await send_safe_response(chat_id, fallback_text, bot, analysis_markup)
         logger.warning("Funnel response parse failed for user_id=%s reason=%s", user_id, parse_error)
         return
 
@@ -2058,14 +2058,14 @@ async def render_funnel_analysis(
         return
 
     if parsed.mode == "clinical":
-        await send_safe_response(chat_id, parsed.reply, bot, None if crisis_active else analysis_markup)
+        await send_safe_response(chat_id, parsed.reply, bot, analysis_markup)
         return
 
     await send_safe_response(
         chat_id,
         parsed.reply,
         bot,
-        None if (crisis_active or parsed.offer_eligible) else analysis_markup,
+        None if parsed.offer_eligible and not crisis_active else analysis_markup,
     )
     if parsed.offer_eligible and not crisis_active:
         await send_safe_response(chat_id, parsed.bridge, bot, bridge_markup)

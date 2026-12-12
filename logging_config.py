@@ -61,7 +61,13 @@ def _redact_log_text(text: str) -> str:
         return text
 
 
+_LOG_FORMAT = "%(asctime)s [%(levelname)s] [trace=%(trace_id)s] %(name)s: %(message)s"
+
+
 class MskFormatter(logging.Formatter):
+    def __init__(self, fmt: str = _LOG_FORMAT, datefmt: str | None = None):
+        super().__init__(fmt=fmt, datefmt=datefmt)
+
     def formatTime(self, record, datefmt=None):
         dt = datetime.fromtimestamp(record.created, MSK_TZ)
         if datefmt:
@@ -73,9 +79,6 @@ class MskFormatter(logging.Formatter):
             record.trace_id = _log_trace_id.get() or "-"
         formatted = super().format(record)
         return _redact_log_text(formatted)
-
-
-_LOG_FORMAT = "%(asctime)s [%(levelname)s] [trace=%(trace_id)s] %(name)s: %(message)s"
 
 
 def _build_file_handler(path: str, level: int = logging.INFO) -> RotatingFileHandler:

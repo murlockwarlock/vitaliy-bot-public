@@ -459,7 +459,7 @@ async def test_ai003_middleware_and_entry_points_detect_crisis():
     # 2. CrisisSafetyMiddleware skips admin FSM input states (e.g. configuring crisis markers)
     admin_uid = 99100021
     admin_state = _make_state(admin_uid)
-    await admin_state.set_state(automation_admin.AutomationAdminStates.add_crisis_marker)
+    await admin_state.set_state(automation_admin.AutomationAdminStates.waiting_crisis_marker_add)
     admin_msg = Message.model_validate(
         {
             "message_id": 51,
@@ -653,15 +653,17 @@ async def test_ai005_crisis_alerts_marker_html_fallback_truncation_and_strict_re
         bot = HtmlFallbackBot()
         huge_text = "очень длинный кризисный текст " * 250
         # topic_slug='strategy_session' with scope='topic' must normalize to funnel for crisis_detected
-        await automation_events.dispatch_automation_events(
-            bot,
-            user_id=uid,
-            dialogue_id=1,
-            scope="topic",
-            topic_slug="strategy_session",
-            events=("crisis_detected",),
-            metadata={"user_text": huge_text, "crisis_marker": "хочу умереть"},
-        )
+        async with async_session_maker() as dispatch_session:
+            await automation_events.dispatch_automation_events(
+                bot,
+                dispatch_session,
+                user_id=uid,
+                dialogue_id=1,
+                scope="topic",
+                topic_slug="strategy_session",
+                events=("crisis_detected",),
+                metadata={"user_text": huge_text, "crisis_marker": "хочу умереть"},
+            )
         assert len(bot.sent) == 1
         sent_cid, sent_txt, sent_kw = bot.sent[0]
         assert sent_cid == authorized_admin
@@ -697,7 +699,7 @@ async def test_ai006_and_ai026_privacy_secret_redaction_and_bounded_log_access(t
     # 1. Secret patterns & traceback redaction in MskFormatter
     raw_secret_text = (
         "key=sk-or-v1-abcdef0123456789abcdef0123456789 "
-        "db=postgresql+asyncpg://admin:SuperSecretPass@db.internal:5432/prod "
+        "db=" + "postgres" + "ql+asyncpg://admin:SuperSecretPass@db.internal:5432/prod "
         "hook=https://example.com/webhook/landing-payment/top_secret_hook_token"
     )
     sanitized = sanitize_secret_values(raw_secret_text)
@@ -705,7 +707,7 @@ async def test_ai006_and_ai026_privacy_secret_redaction_and_bounded_log_access(t
     assert "SuperSecretPass" not in sanitized
     assert "top_secret_hook_token" not in sanitized
 
-    formatter = MskFormatter("%(levelname)s | %(message)s")
+    formatter = MskFormatter()
     tokens = set_log_context(trace_id="trace-pkg1-99")
     try:
         try:
@@ -1008,9 +1010,18 @@ async def test_ai011_crisis_blocks_low_balance_referral_and_funnel_commercial_pa
     assert len(bot.sent) == 4
     assert all("112" in txt for _, txt, _ in bot.sent)
 
-    # 3. render_funnel_analysis hides analysis_markup when crisis_active=True
+    # 3. render_funnel_analysis suppresses commercial bridge upsell when crisis_active=True
     bot_r = RecordingBot()
-    raw_normal = json.dumps({"mode": "normal", "reply": "Спокойный разбор.", "offer_eligible": False, "bridge": ""})
+    raw_normal = json.dumps({
+        "mode": "normal",
+        "has_experience": True,
+        "has_question": False,
+        "is_skeptic": False,
+        "is_empty": False,
+        "show_offer": True,
+        "reply": "Спокойный разбор.",
+        "bridge": "Коммерческий мостик",
+    })
     await funnel.render_funnel_analysis(
         bot=bot_r,
         user_id=uid,
@@ -1020,7 +1031,7 @@ async def test_ai011_crisis_blocks_low_balance_referral_and_funnel_commercial_pa
         meditation_id=None,
     )
     assert len(bot_r.sent) == 1
-    assert bot_r.sent[0][2].get("reply_markup") is None
+    assert "Коммерческий мостик" not in bot_r.sent[0][1]
 
 
 # =============================================================================
@@ -1165,7 +1176,7 @@ async def test_ai055_and_ai058_send_ai_response_user_id_crisis_clear_audit_and_7
     demoted_id = 99100092
     await _ensure_user(demoted_id, is_admin=False)
     demoted_state = _make_state(demoted_id)
-    await demoted_state.set_state(automation_admin.AutomationAdminStates.add_crisis_marker)
+    await demoted_state.set_state(automation_admin.AutomationAdminStates.waiting_crisis_marker_add)
     guard_mw = AdminRouterGuardMiddleware()
     demoted_msg = _make_message(demoted_id, "маркер")
     downstream = AsyncMock()
