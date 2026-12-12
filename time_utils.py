@@ -21,7 +21,7 @@ MSK_TZ = timezone(timedelta(hours=MSK_OFFSET_HOURS))
 
 
 def msk_now() -> datetime:
-    return datetime.utcnow() + timedelta(hours=MSK_OFFSET_HOURS)
+    return datetime.now(MSK_TZ).replace(tzinfo=None)
 
 
 def normalize_msk_naive(dt: datetime | None) -> datetime:

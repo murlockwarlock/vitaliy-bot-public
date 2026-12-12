@@ -95,6 +95,7 @@ from database import (
     async_session_maker,
     engine,
     init_db,
+    reset_sqlite_test_db_from_template,
 )
 from time_utils import msk_now
 
@@ -354,10 +355,7 @@ class TopicLifecycleAndSettingsE2ETests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         handlers._ai_start_locks.clear()
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await init_db()
+        await reset_sqlite_test_db_from_template(engine)
         invalidate_content_cache()
 
         for r in self._ROUTERS:

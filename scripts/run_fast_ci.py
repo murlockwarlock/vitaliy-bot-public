@@ -39,13 +39,19 @@ def check_syntax(root_dir: Path) -> None:
     print(f"Syntax check passed: {compiled} Python files")
 
 
+def _default_fast_db_url() -> str:
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "sqlite+aiosqlite:////dev/shm/ci_fast.db"
+    return "sqlite+aiosqlite:////tmp/ci_fast.db"
+
+
 def check_imports() -> None:
     root_dir = str(Path.cwd())
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     os.environ.setdefault("TESTING", "1")
     os.environ.setdefault("BOT_TOKEN", "ci-test-token")
-    os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:////tmp/ci_fast.db")
+    os.environ.setdefault("DATABASE_URL", _default_fast_db_url())
     for module in CORE_IMPORT_MODULES:
         importlib.import_module(module)
     print(f"Core import check passed: {len(CORE_IMPORT_MODULES)} modules")

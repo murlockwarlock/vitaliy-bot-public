@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Discover, verify, and run isolated CI test partitions."""
+"""Discover, verify, and run isolated CI test partitions using single-pass collection."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
 POSTGRES_MARKER = "postgres_integration"
 POSTGRES_EXPRESSION = f"{POSTGRES_MARKER}"
+DEFAULT_TOTAL_SHARDS = 6
 PREFLIGHT_TEST_FILES = (
     "tests/test_startup_router_smoke.py",
     "tests/test_safety_test_mode.py",
@@ -23,24 +26,101 @@ PREFLIGHT_TEST_FILES = (
 COLOCATED_TEST_GROUPS = (
     ("tests/test_openrouter_integration.py", "tests/test_presentation_audit_v2.py"),
 )
-# The v5 file is large enough to dominate a runner; its tests are isolated
-# unittest cases, so splitting its collected nodes keeps the suite balanced.
+# Large behavioral suites are split across shards so 6 parallel runners stay
+# closely balanced by measured duration.
 SPLIT_TEST_FILES = {
+    "tests/test_v5_behavioral.py": 6,
+    "tests/test_v6_ai_dialogue.py": 6,
+    "tests/test_journal_feature.py": 4,
+    "tests/test_button_management.py": 4,
+    "tests/test_pr7_topic_lifecycle_and_settings.py": 3,
+    "tests/test_v8_behavioral_e2e.py": 3,
+    "tests/test_admin_automation_navigation_e2e.py": 2,
+}
+# Per-test runtime weight multipliers calibrated from measured SQLite CI runtimes
+# (run 49019281794) after template DB reset & single-pass collection.
+FILE_NODE_WEIGHT_MULTIPLIER = {
+    "tests/test_admin_automation_navigation_e2e.py": 6,
+    "tests/test_pr7_topic_lifecycle_and_settings.py": 5,
+    "tests/test_final_item15_chat_messages.py": 5,
+    "tests/test_ci_optimization.py": 6,
     "tests/test_v5_behavioral.py": 3,
     "tests/test_v6_ai_dialogue.py": 3,
-    "tests/test_journal_feature.py": 3,
-    "tests/test_v8_behavioral_e2e.py": 3,
     "tests/test_button_management.py": 3,
-}
-# Per-test runtime weight multipliers reflecting measured SQLite CI duration
-# (heavy DB-reset behavioral suites and subprocess collection verification).
-FILE_NODE_WEIGHT_MULTIPLIER = {
-    "tests/test_v5_behavioral.py": 4,
-    "tests/test_v6_ai_dialogue.py": 3,
+    "tests/test_v7_platform_architecture.py": 3,
+    "tests/test_tz_v6_and_clients_sort.py": 3,
+    "tests/test_admin_roles.py": 3,
+    "tests/test_ai_contour_package2_gateway_diagnostics_billing.py": 3,
     "tests/test_journal_feature.py": 2,
     "tests/test_v8_behavioral_e2e.py": 2,
-    "tests/test_ci_optimization.py": 15,
+    "tests/test_habit_timezones.py": 2,
+    "tests/test_notifications_and_broken_streak.py": 2,
+    "tests/test_admin_confirmation_regressions.py": 2,
+    "tests/test_v9_route_behavioral.py": 2,
+    "tests/test_v9_mutations.py": 2,
 }
+
+_COLLECT_SENTINEL = "__CI_PYTEST_COLLECT_JSON__:"
+_COLLECT_INLINE_SCRIPT = r"""
+import json, sys
+import pytest
+
+sentinel = sys.argv[1]
+marker_name = sys.argv[2]
+targets = sys.argv[3:]
+
+class _Collector:
+    def __init__(self):
+        self.items = []
+    def pytest_collection_modifyitems(self, session, config, items):
+        for item in items:
+            nodeid = item.nodeid.replace("\\", "/")
+            file_path = nodeid.split("::", 1)[0]
+            has_pg = item.get_closest_marker(marker_name) is not None
+            self.items.append({"nodeid": nodeid, "file": file_path, "postgres": has_pg})
+
+collector = _Collector()
+rc = pytest.main(["--collect-only", "-q", "--no-header", "--no-summary", *targets], plugins=[collector])
+if rc not in (0, 5):
+    sys.exit(rc)
+print(sentinel + json.dumps(collector.items, ensure_ascii=False))
+"""
+
+
+@dataclass(frozen=True)
+class CollectedSuite:
+    all_nodes_ordered: tuple[str, ...]
+    pg_nodes_ordered: tuple[str, ...]
+    sqlite_nodes_ordered: tuple[str, ...]
+    preflight_nodes_ordered: tuple[str, ...]
+    regression_nodes_ordered: tuple[str, ...]
+
+    @property
+    def all_nodes(self) -> set[str]:
+        return set(self.all_nodes_ordered)
+
+    @property
+    def pg_nodes(self) -> set[str]:
+        return set(self.pg_nodes_ordered)
+
+    @property
+    def sqlite_nodes(self) -> set[str]:
+        return set(self.sqlite_nodes_ordered)
+
+    @property
+    def preflight_nodes(self) -> set[str]:
+        return set(self.preflight_nodes_ordered)
+
+    @property
+    def regression_nodes(self) -> set[str]:
+        return set(self.regression_nodes_ordered)
+
+
+_COLLECTION_CACHE: dict[tuple[str, tuple[str, ...], str], CollectedSuite] = {}
+
+
+def clear_collection_cache() -> None:
+    _COLLECTION_CACHE.clear()
 
 
 def discover_test_files(tests_dir: str = "tests") -> list[str]:
@@ -55,20 +135,122 @@ def discover_test_files(tests_dir: str = "tests") -> list[str]:
     )
 
 
-def _node_ids(output: str, tests_dir: str = "tests") -> set[str]:
-    return set(_node_id_list(output, tests_dir))
+def _normalize_target_path(target: str) -> str:
+    return target.replace("\\", "/").lstrip("./")
 
 
-def _node_id_list(output: str, tests_dir: str = "tests") -> list[str]:
-    prefix = Path(tests_dir).as_posix().rstrip("/") + "/"
-    result: list[str] = []
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if "::" not in line or not line.startswith(prefix):
+def collect_suite(
+    tests_dir: str = "tests",
+    files: list[str] | None = None,
+    python_exe: str | None = None,
+    *,
+    use_cache: bool = True,
+) -> CollectedSuite:
+    """Collect all test items with marker metadata in ONE single pytest invocation."""
+    exe = python_exe or sys.executable
+    targets = tuple(_normalize_target_path(t) for t in (files if files is not None else [tests_dir]))
+    cache_key = (os.path.abspath(tests_dir), targets, exe)
+    if use_cache and cache_key in _COLLECTION_CACHE:
+        return _COLLECTION_CACHE[cache_key]
+
+    cmd = [exe, "-c", _COLLECT_INLINE_SCRIPT, _COLLECT_SENTINEL, POSTGRES_MARKER, *targets]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode not in (0, 5):
+        raise RuntimeError(
+            f"pytest single-pass collection failed (rc={proc.returncode}):\n"
+            f"{proc.stdout.strip()}\n{proc.stderr.strip()}"
+        )
+
+    payload_raw = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(_COLLECT_SENTINEL):
+            payload_raw = line[len(_COLLECT_SENTINEL) :]
+            break
+    if payload_raw is None:
+        raise RuntimeError(
+            f"pytest single-pass collection produced no payload:\n{proc.stdout.strip()}\n{proc.stderr.strip()}"
+        )
+
+    raw_items = json.loads(payload_raw)
+    preflight_set = set(PREFLIGHT_TEST_FILES)
+    seen: set[str] = set()
+    all_ordered: list[str] = []
+    pg_ordered: list[str] = []
+    sqlite_ordered: list[str] = []
+    preflight_ordered: list[str] = []
+    regression_ordered: list[str] = []
+
+    for entry in raw_items:
+        nodeid = _normalize_target_path(str(entry["nodeid"]))
+        if nodeid in seen:
             continue
-        if line not in result:
-            result.append(line)
-    return result
+        seen.add(nodeid)
+        file_path = _normalize_target_path(str(entry["file"]))
+        is_pg = bool(entry["postgres"])
+        all_ordered.append(nodeid)
+        if is_pg:
+            pg_ordered.append(nodeid)
+        else:
+            sqlite_ordered.append(nodeid)
+            if file_path in preflight_set:
+                preflight_ordered.append(nodeid)
+            else:
+                regression_ordered.append(nodeid)
+
+    suite = CollectedSuite(
+        all_nodes_ordered=tuple(all_ordered),
+        pg_nodes_ordered=tuple(pg_ordered),
+        sqlite_nodes_ordered=tuple(sqlite_ordered),
+        preflight_nodes_ordered=tuple(preflight_ordered),
+        regression_nodes_ordered=tuple(regression_ordered),
+    )
+    if use_cache:
+        _COLLECTION_CACHE[cache_key] = suite
+    return suite
+
+
+def expand_selectors_to_nodes(
+    selectors: list[str] | tuple[str, ...],
+    available_nodes: list[str] | tuple[str, ...] | set[str],
+) -> list[str]:
+    """Expand file/nodeid selectors deterministically against an authoritative collection."""
+    available_list = list(available_nodes)
+    available_set = set(available_list)
+    by_file: dict[str, list[str]] = {}
+    for node in available_list:
+        by_file.setdefault(node.split("::", 1)[0], []).append(node)
+
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw_sel in selectors:
+        sel = _normalize_target_path(raw_sel)
+        if "::" in sel:
+            if sel in available_set and sel not in seen:
+                expanded.append(sel)
+                seen.add(sel)
+            else:
+                prefix = sel + "::"
+                for node in available_list:
+                    if node.startswith(prefix) and node not in seen:
+                        expanded.append(node)
+                        seen.add(node)
+        else:
+            for node in by_file.get(sel, ()):
+                if node not in seen:
+                    expanded.append(node)
+                    seen.add(node)
+    return expanded
+
+
+def _filter_suite_by_marker(suite: CollectedSuite, marker: str | None) -> list[str]:
+    if not marker:
+        return list(suite.all_nodes_ordered)
+    norm = marker.strip()
+    if norm == POSTGRES_EXPRESSION:
+        return list(suite.pg_nodes_ordered)
+    if norm == f"not {POSTGRES_EXPRESSION}":
+        return list(suite.sqlite_nodes_ordered)
+    raise ValueError(f"Unsupported marker expression for single-pass collector: {marker!r}")
 
 
 def collect_node_ids(
@@ -77,16 +259,20 @@ def collect_node_ids(
     files: list[str] | None = None,
     python_exe: str | None = None,
 ) -> set[str]:
-    cmd = [python_exe or sys.executable, "-m", "pytest", "--collect-only", "-q"]
-    if marker:
-        cmd.extend(["-m", marker])
-    cmd.extend(files or [tests_dir])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode not in (0, 5):
-        raise RuntimeError(
-            f"pytest collection failed with returncode {proc.returncode}:\n{proc.stderr.strip()}"
-        )
-    return _node_ids(proc.stdout, tests_dir)
+    # Reuse the single full-suite collection whenever selectors are inside tests_dir
+    if files is None:
+        suite = collect_suite(tests_dir=tests_dir, python_exe=python_exe)
+        return set(_filter_suite_by_marker(suite, marker))
+
+    norm_files = [_normalize_target_path(f) for f in files]
+    prefix = _normalize_target_path(tests_dir).rstrip("/") + "/"
+    if all(f.startswith(prefix) for f in norm_files):
+        suite = collect_suite(tests_dir=tests_dir, python_exe=python_exe)
+        pool = _filter_suite_by_marker(suite, marker)
+        return set(expand_selectors_to_nodes(norm_files, pool))
+
+    suite = collect_suite(tests_dir=tests_dir, files=norm_files, python_exe=python_exe, use_cache=False)
+    return set(_filter_suite_by_marker(suite, marker))
 
 
 def collect_node_id_list(
@@ -94,24 +280,26 @@ def collect_node_id_list(
     marker: str | None = None,
     python_exe: str | None = None,
 ) -> list[str]:
-    cmd = [python_exe or sys.executable, "-m", "pytest", "--collect-only", "-q"]
-    if marker:
-        cmd.extend(["-m", marker])
-    cmd.append(tests_dir)
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode not in (0, 5):
-        raise RuntimeError(
-            f"pytest collection failed with returncode {proc.returncode}:\n{proc.stderr.strip()}"
-        )
-    return _node_id_list(proc.stdout, tests_dir)
+    suite = collect_suite(tests_dir=tests_dir, python_exe=python_exe)
+    return _filter_suite_by_marker(suite, marker)
 
 
-def _files_from_nodes(nodes: set[str]) -> set[str]:
+def _files_from_nodes(nodes: set[str] | list[str]) -> set[str]:
     return {node.split("::", 1)[0] for node in nodes}
 
 
+def expand_colocated_files(files: list[str] | set[str]) -> list[str]:
+    """Ensure colocated test group partners are always executed together."""
+    expanded = {_normalize_target_path(f) for f in files}
+    for group in COLOCATED_TEST_GROUPS:
+        group_set = {_normalize_target_path(p) for p in group}
+        if expanded & group_set:
+            expanded.update(p for p in group_set if Path(p).exists())
+    return sorted(expanded)
+
+
 def get_shards(
-    total_shards: int = 3,
+    total_shards: int = DEFAULT_TOTAL_SHARDS,
     test_files: list[str] | None = None,
 ) -> list[list[str]]:
     if total_shards <= 0:
@@ -121,9 +309,6 @@ def get_shards(
     shards: list[list[str]] = [[] for _ in range(total_shards)]
     shard_weights = [0] * total_shards
 
-    # File size is a stable duration proxy for this suite: the largest behavioral
-    # files contain the measured slow paths. Greedy placement keeps runner times
-    # balanced while remaining deterministic and automatically covering new files.
     file_set = set(files)
     grouped: list[tuple[tuple[str, ...], int]] = []
     grouped_paths: set[str] = set()
@@ -177,8 +362,12 @@ def get_shard_selectors(
         group_is_complete = all(
             _nodes_for_file(complete_collection, path) <= selected_nodes for path in selected
         )
+        weight = sum(
+            len(_nodes_for_file(selected_nodes, path)) * FILE_NODE_WEIGHT_MULTIPLIER.get(path, 1)
+            for path in selected
+        )
         if group_is_complete:
-            units.append((selected, max(1, len(group_nodes))))
+            units.append((selected, max(1, weight)))
         else:
             units.extend(((node,), 1) for node in sorted(group_nodes))
         grouped_paths.update(selected)
@@ -196,7 +385,8 @@ def get_shard_selectors(
             else:
                 units.extend(((node,), node_mult) for node in sorted(nodes))
             continue
-        chunk_size = (len(nodes) + split_count - 1) // split_count
+        eff_splits = min(split_count, max(1, len(nodes)))
+        chunk_size = (len(nodes) + eff_splits - 1) // eff_splits
         for offset in range(0, len(nodes), chunk_size):
             chunk = tuple(nodes[offset : offset + chunk_size])
             units.append((chunk, max(1, len(chunk) * node_mult)))
@@ -249,18 +439,17 @@ def audit_postgres_tests(tests_dir: str = "tests") -> tuple[bool, str]:
 
 
 def verify_collection_coverage(
-    total_shards: int = 3,
+    total_shards: int = DEFAULT_TOTAL_SHARDS,
     tests_dir: str = "tests",
 ) -> tuple[bool, str]:
-    all_nodes = collect_node_ids(tests_dir)
-    pg_nodes = collect_node_ids(tests_dir, f"{POSTGRES_EXPRESSION}")
-    sqlite_nodes = collect_node_ids(tests_dir, f"not {POSTGRES_EXPRESSION}")
-    preflight_nodes = collect_node_ids(
-        tests_dir,
-        f"not {POSTGRES_EXPRESSION}",
-        files=list(PREFLIGHT_TEST_FILES),
-    )
-    regression_nodes = sqlite_nodes - preflight_nodes
+    """Verify exact 100% disjoint coverage across preflight, PostgreSQL, and all SQLite shards in 1 pass."""
+    suite = collect_suite(tests_dir=tests_dir)
+    all_nodes = suite.all_nodes
+    pg_nodes = suite.pg_nodes
+    sqlite_nodes = suite.sqlite_nodes
+    preflight_nodes = suite.preflight_nodes
+    regression_nodes = suite.regression_nodes
+
     partitions = {
         "PostgreSQL": pg_nodes,
         "preflight": preflight_nodes,
@@ -281,23 +470,29 @@ def verify_collection_coverage(
         extra = sorted(assigned - all_nodes)
         return False, f"Collection job partition mismatch; missing={missing[:5]}, extra={extra[:5]}"
 
-    sqlite_nodes_ordered = [
-        node
-        for node in collect_node_id_list(tests_dir, f"not {POSTGRES_EXPRESSION}")
-        if node not in preflight_nodes
-    ]
-    shards = get_shard_selectors(total_shards, sqlite_nodes_ordered, all_sqlite_nodes=sqlite_nodes)
+    shards = get_shard_selectors(
+        total_shards,
+        list(suite.regression_nodes_ordered),
+        all_sqlite_nodes=sqlite_nodes,
+    )
     assigned_nodes: set[str] = set()
     shard_counts: list[int] = []
     for index, shard in enumerate(shards, start=1):
-        shard_nodes = collect_node_ids(tests_dir, f"not {POSTGRES_EXPRESSION}", shard)
+        shard_nodes = set(expand_selectors_to_nodes(shard, suite.sqlite_nodes_ordered))
         duplicate = assigned_nodes.intersection(shard_nodes)
         if duplicate:
             return False, f"Shard {index} overlaps previous shard: {sorted(duplicate)[:5]}"
+        if not shard_nodes:
+            return False, f"Shard {index}/{total_shards} has 0 assigned tests"
         assigned_nodes.update(shard_nodes)
         shard_counts.append(len(shard_nodes))
     if assigned_nodes != regression_nodes:
-        return False, "Not every SQLite test node is assigned to exactly one shard"
+        missing_r = sorted(regression_nodes - assigned_nodes)
+        extra_r = sorted(assigned_nodes - regression_nodes)
+        return False, (
+            f"Not every SQLite test node is assigned to exactly one shard: "
+            f"missing={missing_r[:5]}, extra={extra_r[:5]}"
+        )
 
     audit_ok, audit_message = audit_postgres_tests(tests_dir)
     if not audit_ok:
@@ -359,7 +554,8 @@ def run_preflight(files: list[str] | None = None) -> int:
     if unknown_files:
         print(f"Unsupported preflight files: {unknown_files}", file=sys.stderr)
         return 1
-    expected = len(collect_node_ids(marker=f"not {POSTGRES_EXPRESSION}", files=selected_files))
+    suite = collect_suite(files=selected_files, use_cache=False)
+    expected = len(suite.sqlite_nodes_ordered)
     if expected == 0:
         print("No preflight tests collected", file=sys.stderr)
         return 1
@@ -376,9 +572,40 @@ def run_preflight(files: list[str] | None = None) -> int:
     return _run_and_require_all(cmd, expected, "Preflight suite")
 
 
+def run_targeted_sqlite(targets: list[str]) -> int:
+    """Run targeted SQLite regression test files/nodeids with exact-count verification."""
+    if not targets:
+        print("No targeted SQLite files provided", file=sys.stderr)
+        return 1
+    expanded_targets = expand_colocated_files(targets)
+    suite = collect_suite(files=expanded_targets, use_cache=False)
+    expected = len(suite.sqlite_nodes_ordered)
+    if expected == 0:
+        print(f"No SQLite tests collected for targets: {expanded_targets}", file=sys.stderr)
+        return 1
+    print(
+        f"Running targeted SQLite suite: {len(expanded_targets)} targets, {expected} tests "
+        f"({', '.join(expanded_targets)})",
+        flush=True,
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-v",
+        "-rs",
+        "-o",
+        "faulthandler_timeout=120",
+        "-m",
+        f"not {POSTGRES_EXPRESSION}",
+        *expanded_targets,
+    ]
+    return _run_and_require_all(cmd, expected, "Targeted SQLite suite")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic CI test sharding")
-    parser.add_argument("--total-shards", type=int, default=3)
+    parser = argparse.ArgumentParser(description="Deterministic CI test sharding (single-pass collection)")
+    parser.add_argument("--total-shards", type=int, default=DEFAULT_TOTAL_SHARDS)
     parser.add_argument("--shard", type=int)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--audit-postgres", action="store_true")
@@ -386,6 +613,8 @@ def main() -> int:
     parser.add_argument("--run-preflight", action="store_true")
     parser.add_argument("--preflight-file", action="append", dest="preflight_files")
     parser.add_argument("--run-postgres", action="store_true")
+    parser.add_argument("--run-targeted-files", nargs="+", dest="targeted_files")
+    parser.add_argument("--run-targeted-files-env", dest="targeted_files_env")
     args = parser.parse_args()
 
     if args.verify or args.audit_postgres:
@@ -403,33 +632,41 @@ def main() -> int:
     if args.run_preflight:
         return run_preflight(args.preflight_files)
 
+    if args.targeted_files or args.targeted_files_env:
+        targets = list(args.targeted_files or [])
+        if args.targeted_files_env:
+            import shlex
+            targets.extend(shlex.split(os.environ.get(args.targeted_files_env, "")))
+        return run_targeted_sqlite(targets)
+
     if args.run_postgres:
-        expected = len(collect_node_ids(marker=POSTGRES_EXPRESSION))
+        suite = collect_suite()
+        expected = len(suite.pg_nodes_ordered)
         if expected == 0:
             print("No PostgreSQL tests collected", file=sys.stderr)
             return 1
-        pg_files = sorted(_files_from_nodes(collect_node_ids(marker=POSTGRES_EXPRESSION)))
+        pg_files = sorted(_files_from_nodes(suite.pg_nodes_ordered))
         cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-m", POSTGRES_EXPRESSION, *pg_files]
         return _run_and_require_all(cmd, expected, "PostgreSQL suite")
 
     if not args.run or args.shard is None or not 1 <= args.shard <= args.total_shards:
         parser.error("use --run with a valid 1-indexed --shard, or --verify/--audit-postgres")
 
-    all_sqlite_nodes = collect_node_id_list(marker=f"not {POSTGRES_EXPRESSION}")
-    preflight_nodes = collect_node_ids(
-        marker=f"not {POSTGRES_EXPRESSION}",
-        files=list(PREFLIGHT_TEST_FILES),
+    suite = collect_suite()
+    shards = get_shard_selectors(
+        args.total_shards,
+        list(suite.regression_nodes_ordered),
+        all_sqlite_nodes=suite.sqlite_nodes,
     )
-    sqlite_nodes = [node for node in all_sqlite_nodes if node not in preflight_nodes]
-    shards = get_shard_selectors(args.total_shards, sqlite_nodes, all_sqlite_nodes=all_sqlite_nodes)
     selected = shards[args.shard - 1]
-    expected = len(collect_node_ids(marker=f"not {POSTGRES_EXPRESSION}", files=selected))
+    selected_nodes = expand_selectors_to_nodes(selected, suite.sqlite_nodes_ordered)
+    expected = len(selected_nodes)
     if expected == 0:
         print(f"Shard {args.shard}/{args.total_shards} has no SQLite tests", file=sys.stderr)
         return 1
     print(
         f"Running SQLite shard {args.shard}/{args.total_shards}: "
-        f"{len(_files_from_nodes(set(selected)))} files, {expected} tests",
+        f"{len(_files_from_nodes(selected_nodes))} files, {expected} tests",
         flush=True,
     )
     cmd = [

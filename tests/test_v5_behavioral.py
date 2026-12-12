@@ -18,7 +18,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:////tmp/vitaliy_v5_test.
 sys.modules.setdefault("vector_store", SimpleNamespace(get_collection=lambda: None, get_active_path=lambda: None))
 
 from database import (
-    Base, engine, async_session_maker, init_db, User, PromoCode, PaymentIntent,
+    Base, engine, async_session_maker, init_db, reset_sqlite_test_db_from_template, User, PromoCode, PaymentIntent,
     UserSubscription, SubscriptionPlan, SubscriptionConfig, ReferralConfig,
     ReferralPaymentLog, Content, ContentMedia, FunnelState, FunnelMeditation,
     FunnelConfig, FunnelEvent, FunnelLanding, LandingNotificationClaim,
@@ -143,10 +143,7 @@ class MockBot:
 
 class BehavioralV5Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await init_db()
+        await reset_sqlite_test_db_from_template(engine)
 
     # =========================================================================
     # TC-01 to TC-10: Guardrail 11 - Customer Paths

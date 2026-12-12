@@ -1,9 +1,16 @@
 import asyncio
+import atexit
 import json
 import logging
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, BigInteger, Table, text, Float, Date, select, MetaData, update, delete, UniqueConstraint, event, Index, func
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, selectinload, backref, synonym, deferred
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.exc import IntegrityError
@@ -15,18 +22,153 @@ from universal_tests import is_esoteric_question, is_test_set_ready
 engine = create_async_engine(DATABASE_URL, echo=False)
 async_session_maker = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
+_SQLITE_DURABILITY_MODE: bool = False
+_TEST_DB_TEMPLATE_PATH: str | None = None
+_TEST_DB_TEMPLATE_LOCK: asyncio.Lock | None = None
+_TEST_DB_TEMPLATE_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 
-@event.listens_for(engine.sync_engine, "connect")
+
+def set_sqlite_durability_mode(enabled: bool) -> None:
+    """Toggle real SQLite FULL durability mode (disables CI fast-sync for durability/integrity tests)."""
+    global _SQLITE_DURABILITY_MODE
+    _SQLITE_DURABILITY_MODE = bool(enabled)
+
+
+def is_sqlite_fast_sync_eligible(db_path: str | None) -> bool:
+    """Return True ONLY for ephemeral CI test SQLite DBs in /dev/shm or /tmp when durability mode is off."""
+    if os.getenv("TESTING") != "1":
+        return False
+    if os.getenv("CI_SQLITE_FAST_SYNC") != "1":
+        return False
+    if _SQLITE_DURABILITY_MODE or os.getenv("CI_SQLITE_DURABILITY_MODE") == "1":
+        return False
+    if not db_path or db_path == ":memory:":
+        return False
+    abs_path = os.path.abspath(db_path)
+    return abs_path.startswith("/dev/shm/") or abs_path.startswith("/tmp/")
+
+
+def _sqlite_connection_db_path(cursor) -> str | None:
+    try:
+        rows = cursor.execute("PRAGMA database_list;").fetchall()
+        for row in rows:
+            if len(row) >= 3 and row[1] == "main":
+                return row[2] or None
+    except Exception:
+        return None
+    return None
+
+
+@event.listens_for(Engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
-    if engine.dialect.name != "sqlite":
+    mod = type(dbapi_connection).__module__
+    if "sqlite" not in mod:
         return
     try:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA busy_timeout=30000;")
+        db_path = _sqlite_connection_db_path(cursor)
+        if is_sqlite_fast_sync_eligible(db_path):
+            cursor.execute("PRAGMA synchronous=OFF;")
+            cursor.execute("PRAGMA temp_store=MEMORY;")
+        elif _SQLITE_DURABILITY_MODE or os.getenv("CI_SQLITE_DURABILITY_MODE") == "1":
+            cursor.execute("PRAGMA synchronous=FULL;")
         cursor.close()
     except Exception:
         pass
+
+
+def _cleanup_test_db_template() -> None:
+    global _TEST_DB_TEMPLATE_PATH
+    path = _TEST_DB_TEMPLATE_PATH
+    _TEST_DB_TEMPLATE_PATH = None
+    if not path:
+        return
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            if os.path.exists(path + suffix):
+                os.unlink(path + suffix)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_test_db_template)
+
+
+async def reset_sqlite_test_db_from_template(
+    target_engine=None,
+    *,
+    target_db_path: str | None = None,
+) -> None:
+    """Fast, byte-for-byte isolated test DB reset for TESTING=1 SQLite file databases.
+
+    Builds a verified, WAL-checkpointed template once per process via real
+    ``drop_all`` + ``create_all`` + ``init_db()``, then restores a fresh copy
+    for subsequent test cases without skipping any explicit ``init_db()``
+    migration/idempotency tests.
+    """
+    global _TEST_DB_TEMPLATE_PATH, _TEST_DB_TEMPLATE_LOCK, _TEST_DB_TEMPLATE_LOCK_LOOP
+    if os.getenv("TESTING") != "1":
+        raise RuntimeError("reset_sqlite_test_db_from_template is strictly restricted to TESTING=1")
+
+    eff_engine = target_engine or engine
+    db_path = target_db_path or (eff_engine.url.database if eff_engine.dialect.name == "sqlite" else None)
+
+    if (
+        os.getenv("CI_SQLITE_TEMPLATE_RESET") == "0"
+        or eff_engine.dialect.name != "sqlite"
+        or not db_path
+        or db_path == ":memory:"
+    ):
+        async with eff_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        await init_db()
+        if "content_service" in sys.modules:
+            sys.modules["content_service"].invalidate_content_cache()
+        return
+
+    loop = asyncio.get_running_loop()
+    if _TEST_DB_TEMPLATE_LOCK is None or _TEST_DB_TEMPLATE_LOCK_LOOP is not loop:
+        _TEST_DB_TEMPLATE_LOCK = asyncio.Lock()
+        _TEST_DB_TEMPLATE_LOCK_LOOP = loop
+
+    async with _TEST_DB_TEMPLATE_LOCK:
+        if not _TEST_DB_TEMPLATE_PATH or not os.path.exists(_TEST_DB_TEMPLATE_PATH):
+            async with eff_engine.begin() as conn:
+                await conn.run_sync(Base.metadata.drop_all)
+                await conn.run_sync(Base.metadata.create_all)
+            await init_db()
+            await eff_engine.dispose()
+
+            tpl_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
+            tpl_path = os.path.join(tpl_dir, f"vitaliy_ci_tpl_{os.getpid()}_{uuid.uuid4().hex[:8]}.db")
+            conn_chk = sqlite3.connect(db_path, timeout=30.0)
+            try:
+                conn_chk.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                res = conn_chk.execute("PRAGMA quick_check;").fetchall()
+                if res != [("ok",)]:
+                    raise RuntimeError(f"Template DB quick_check failed: {res}")
+            finally:
+                conn_chk.close()
+            shutil.copyfile(db_path, tpl_path)
+            _TEST_DB_TEMPLATE_PATH = tpl_path
+            if "content_service" in sys.modules:
+                sys.modules["content_service"].invalidate_content_cache()
+            return
+
+        await eff_engine.dispose()
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path + suffix
+            if os.path.exists(sidecar):
+                try:
+                    os.unlink(sidecar)
+                except OSError:
+                    pass
+        shutil.copyfile(_TEST_DB_TEMPLATE_PATH, db_path)
+        if "content_service" in sys.modules:
+            sys.modules["content_service"].invalidate_content_cache()
 
 
 def dialect_upsert(session_or_conn, model):
@@ -1399,8 +1541,29 @@ async def _ensure_sqlite_compat_schema(conn):
             f'ALTER TABLE "bot_config" ADD COLUMN "crisis_markers_json" TEXT NOT NULL DEFAULT \'{default_markers}\''
         ))
 
+    existing_tables = {
+        row[0]
+        for row in (await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))).fetchall()
+    }
+    existing_indexes = {
+        row[0]
+        for row in (await conn.execute(text("SELECT name FROM sqlite_master WHERE type='index'"))).fetchall()
+    }
+    cached_table_cols: dict[str, set[str]] = {}
+    if existing_user_cols:
+        cached_table_cols["users"] = set(existing_user_cols) | {"journal_points", "admin_role"}
+    if existing_bot_config_cols:
+        cached_table_cols["bot_config"] = set(existing_bot_config_cols) | {
+            "crisis_marker_protection_enabled",
+            "crisis_markers_json",
+        }
+
     for table in Base.metadata.sorted_tables:
-        existing_columns = await _sqlite_table_columns(conn, table.name)
+        if table.name not in existing_tables:
+            continue
+        existing_columns = cached_table_cols.get(table.name)
+        if existing_columns is None:
+            existing_columns = await _sqlite_table_columns(conn, table.name)
         if not existing_columns:
             continue
 
@@ -1448,8 +1611,11 @@ async def _ensure_sqlite_compat_schema(conn):
             ))
 
         for index in table.indexes:
+            if index.name in existing_indexes:
+                continue
             try:
                 await conn.run_sync(lambda sync_conn, idx=index: idx.create(sync_conn, checkfirst=True))
+                existing_indexes.add(index.name)
             except Exception as idx_exc:
                 logging.getLogger("database").warning(
                     "SQLite index %s creation skipped/failed on %s: %s",
@@ -2097,12 +2263,11 @@ async def init_db():
             ),
         ]
 
+        existing_topic_slugs = set((await session.scalars(select(Topic.slug))).all())
         for slug, name, prompt in default_topics:
-            stmt = await session.execute(
-                text("SELECT 1 FROM topics WHERE slug = :slug"), {"slug": slug}
-            )
-            if not stmt.scalar():
+            if slug not in existing_topic_slugs:
                 session.add(Topic(slug=slug, name=name, system_prompt=prompt))
+                existing_topic_slugs.add(slug)
 
         default_content = [
             ("start_msg", "Приветственное сообщение", None),
@@ -2394,9 +2559,11 @@ async def init_db():
             ("notif_low_balance", DEFAULT_NOTIF_LOW_BALANCE, None),
         ]
 
+        existing_content_keys = set((await session.scalars(select(Content.key))).all())
         for key, content_text, url in default_content:
-            if not await session.get(Content, key):
+            if key not in existing_content_keys:
                 session.add(Content(key=key, text_content=content_text, button_text=None, link_url=url))
+                existing_content_keys.add(key)
 
         template_check = await session.execute(select(Habit).where(Habit.user_id == None))
         if not template_check.scalars().first():
@@ -2469,9 +2636,11 @@ async def _seed_menu_configuration(session: AsyncSession) -> None:
         "subscription_info": ("Подписка: доступ", 111),
         "ai_completed": ("ИИ-сессии: завершение", 120),
     }
+    existing_section_keys = set((await session.scalars(select(MenuSection.key))).all())
     for key, (title, order_num) in sections.items():
-        if not await session.get(MenuSection, key):
+        if key not in existing_section_keys:
             session.add(MenuSection(key=key, title=title, enabled=True, order_num=order_num))
+            existing_section_keys.add(key)
     await session.flush()
 
     buttons = {
@@ -2647,15 +2816,28 @@ async def _seed_menu_configuration(session: AsyncSession) -> None:
             ("🏠 Главное меню", "callback", "main_menu_action", None),
         ],
     }
-    for section_key, entries in buttons.items():
-        existing_count = await session.scalar(select(func.count(MenuButton.id)).where(MenuButton.section_key == section_key))
-        if existing_count:
-            continue
+    populated_sections = set((await session.scalars(select(MenuButton.section_key).distinct())).all())
+    content_button_texts: dict[str, str | None] = {}
+    missing_sections = [sk for sk in buttons if sk not in populated_sections]
+    if missing_sections:
+        needed_content_keys = {
+            ck
+            for sk in missing_sections
+            for (_, _, _, ck) in buttons[sk]
+            if ck
+        }
+        if needed_content_keys:
+            rows_c = (
+                await session.scalars(select(Content).where(Content.key.in_(needed_content_keys)))
+            ).all()
+            content_button_texts = {c.key: c.button_text for c in rows_c}
+    for section_key in missing_sections:
+        entries = buttons[section_key]
         for order_num, (label, action_type, action_value, content_key) in enumerate(entries):
             if content_key:
-                content = await session.get(Content, content_key)
-                if content and content.button_text:
-                    label = content.button_text
+                c_btn_text = content_button_texts.get(content_key)
+                if c_btn_text:
+                    label = c_btn_text
             session.add(MenuButton(
                 section_key=section_key,
                 label=label,
@@ -2944,10 +3126,17 @@ async def run_data_migrations(session: AsyncSession):
         ("notif_low_balance", DEFAULT_NOTIF_LOW_BALANCE, None),
     ]
 
+    new_default_keys = [key for key, _, _ in new_defaults]
+    existing_new_defaults = {
+        item.key: item
+        for item in (await session.scalars(select(Content).where(Content.key.in_(new_default_keys)))).all()
+    }
     for key, text_content, url in new_defaults:
-        item = await session.get(Content, key)
+        item = existing_new_defaults.get(key)
         if not item:
-            session.add(Content(key=key, text_content=text_content, button_text=None, link_url=url))
+            new_item = Content(key=key, text_content=text_content, button_text=None, link_url=url)
+            session.add(new_item)
+            existing_new_defaults[key] = new_item
         elif key == "habit_reminder_text" and item.text_content and "Выполнил(а)?" in item.text_content:
             item.text_content = DEFAULT_HABIT_REMINDER_TEXT
 
@@ -3077,32 +3266,32 @@ async def run_data_migrations(session: AsyncSession):
 
     # 7. TopicDialogueConfig defaults
     all_topics = (await session.execute(select(Topic))).scalars().all()
+    existing_tdc_slugs = set((await session.scalars(select(TopicDialogueConfig.topic_slug))).all())
     thematic_slugs = {
         "stress", "self_esteem", "relationships",
         "sleep_recovery", "motivation_goals", "emotional_intelligence"
     }
     for t in all_topics:
-        existing_cfg = (await session.execute(
-            select(TopicDialogueConfig).where(TopicDialogueConfig.topic_slug == t.slug)
-        )).scalar_one_or_none()
+        if t.slug in existing_tdc_slugs:
+            continue
         is_diagnostics = (t.slug == "diagnostics")
         is_express = (t.slug == "express")
         is_thematic = (t.slug in thematic_slugs)
-        if not existing_cfg:
-            session.add(TopicDialogueConfig(
-                topic_slug=t.slug,
-                welcome_text=None,
-                welcome_media_type=None,
-                welcome_media_id=None,
-                reset_dialogue_on_entry=not is_thematic,
-                start_dialogue_button_enabled=False,
-                start_dialogue_button_text="Начать диалог",
-                prerecorded_first_message=None,
-                pre_dialogue_test_enabled=(diag_ready if is_diagnostics else (profile_ready if is_express else False)),
-                test_set_id=diag_set.id if is_diagnostics else (profile_set.id if is_express else None),
-                summary_generation_enabled=False if is_diagnostics else is_thematic,
-                summary_prompt=None,
-            ))
+        session.add(TopicDialogueConfig(
+            topic_slug=t.slug,
+            welcome_text=None,
+            welcome_media_type=None,
+            welcome_media_id=None,
+            reset_dialogue_on_entry=not is_thematic,
+            start_dialogue_button_enabled=False,
+            start_dialogue_button_text="Начать диалог",
+            prerecorded_first_message=None,
+            pre_dialogue_test_enabled=(diag_ready if is_diagnostics else (profile_ready if is_express else False)),
+            test_set_id=diag_set.id if is_diagnostics else (profile_set.id if is_express else None),
+            summary_generation_enabled=False if is_diagnostics else is_thematic,
+            summary_prompt=None,
+        ))
+        existing_tdc_slugs.add(t.slug)
 
     funnel_topic = await session.scalar(select(Topic).where(Topic.slug == "funnel_demo"))
     if funnel_topic and funnel_topic.system_prompt and "show_offer" not in funnel_topic.system_prompt:
