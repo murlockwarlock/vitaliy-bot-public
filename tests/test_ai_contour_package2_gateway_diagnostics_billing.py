@@ -1477,7 +1477,7 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         uid_f = 9200204
         await self._create_user(uid_f, balance=5.0)
         async with async_session_maker() as session:
-            session.add(FunnelState(user_id=uid_f, stage="waiting_reflection", active=True))
+            session.add(FunnelState(user_id=uid_f, stage="waiting_reflection", is_active=True))
             await session.commit()
 
         funnel_bot = AsyncMock()
@@ -1563,7 +1563,7 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
             audio=None,
             caption=None,
             message_id=777,
-            answer=AsyncMock(side_effect=[waiting_mock, AsyncMock()]),
+            answer=AsyncMock(return_value=waiting_mock),
         )
         with patch("ai_integration.kie_transcribe", new=AsyncMock(return_value="")), \
              patch("ai_integration.AsyncOpenAI", return_value=whisper_empty_client):
