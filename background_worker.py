@@ -899,7 +899,7 @@ async def cleanup_old_ai_logs(
     - Deletes rows older than `retention_days`.
     - In `dry_run=True`, counts eligible rows without mutating data.
     """
-    ref_now = now or msk_now()
+    ref_now = now or datetime.utcnow()
     delete_cutoff = ref_now - timedelta(days=max(1, int(retention_days)))
     payload_cutoff = ref_now - timedelta(days=max(1, int(payload_retention_days)))
 
@@ -912,8 +912,8 @@ async def cleanup_old_ai_logs(
             select(sa_func.count(AILog.id)).where(
                 AILog.created_at >= delete_cutoff,
                 AILog.created_at < payload_cutoff,
-                (AILog.request_capture_json.is_not(None))
-                | (AILog.raw_response_text.is_not(None))
+                (AILog.request_payload.is_not(None))
+                | (AILog.raw_response.is_not(None))
                 | (AILog.provider_response_payload.is_not(None)),
             )
         ) or 0
@@ -924,13 +924,13 @@ async def cleanup_old_ai_logs(
         .where(
             AILog.created_at >= delete_cutoff,
             AILog.created_at < payload_cutoff,
-            (AILog.request_capture_json.is_not(None))
-            | (AILog.raw_response_text.is_not(None))
+            (AILog.request_payload.is_not(None))
+            | (AILog.raw_response.is_not(None))
             | (AILog.provider_response_payload.is_not(None)),
         )
         .values(
-            request_capture_json=None,
-            raw_response_text=None,
+            request_payload=None,
+            raw_response=None,
             provider_response_payload=None,
         )
     )

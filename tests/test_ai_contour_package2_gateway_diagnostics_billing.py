@@ -326,7 +326,19 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(f_state.stage, "post_analysis", "Funnel stage must NOT advance on AI error")
 
         # Valid JSON funnel analysis stores clean parsed reply in DBMessage (not raw JSON)
-        valid_json = json.dumps({"reply": "Чистый разбор без JSON", "bridge": "Хочешь глубже?", "status": "ok"}, ensure_ascii=False)
+        valid_json = json.dumps(
+            {
+                "mode": "normal",
+                "has_experience": True,
+                "has_question": False,
+                "is_skeptic": False,
+                "is_empty": False,
+                "show_offer": True,
+                "reply": "Чистый разбор без JSON",
+                "bridge": "Хочешь глубже?",
+            },
+            ensure_ascii=False,
+        )
         with patch("funnel.get_ai_response_for_topic", new=AsyncMock(return_value=valid_json)), \
              patch("funnel.render_funnel_analysis", new=AsyncMock()):
             await funnel.deliver_analysis_core(bot, uid, uid, "Повторный опыт")
@@ -384,17 +396,46 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
 
             await state.set_state(handlers.AdminStates.set_ai_temperature)
             await state.update_data(message_id_to_edit=10)
-            msg_temp = SimpleNamespace(text="0.3", chat=SimpleNamespace(id=999999999), answer=AsyncMock(), delete=AsyncMock())
+            msg_temp_denied = SimpleNamespace(
+                text="0.9",
+                from_user=SimpleNamespace(id=555555),
+                chat=SimpleNamespace(id=555555),
+                answer=AsyncMock(),
+                delete=AsyncMock(),
+            )
+            await handlers.save_ai_temperature(msg_temp_denied, state, bot)
+
+            await state.set_state(handlers.AdminStates.set_ai_temperature)
+            await state.update_data(message_id_to_edit=10)
+            msg_temp = SimpleNamespace(
+                text="0.3",
+                from_user=SimpleNamespace(id=999999999),
+                chat=SimpleNamespace(id=999999999),
+                answer=AsyncMock(),
+                delete=AsyncMock(),
+            )
             await handlers.save_ai_temperature(msg_temp, state, bot)
 
             await state.set_state(handlers.AdminStates.set_ai_max_tokens)
             await state.update_data(message_id_to_edit=10)
-            msg_tok = SimpleNamespace(text="2048", chat=SimpleNamespace(id=999999999), answer=AsyncMock(), delete=AsyncMock())
+            msg_tok = SimpleNamespace(
+                text="2048",
+                from_user=SimpleNamespace(id=999999999),
+                chat=SimpleNamespace(id=999999999),
+                answer=AsyncMock(),
+                delete=AsyncMock(),
+            )
             await handlers.save_ai_max_tokens(msg_tok, state, bot)
 
             await state.set_state(handlers.AdminStates.set_max_voice_duration)
             await state.update_data(message_id_to_edit=10)
-            msg_voice = SimpleNamespace(text="90", chat=SimpleNamespace(id=999999999), answer=AsyncMock(), delete=AsyncMock())
+            msg_voice = SimpleNamespace(
+                text="90",
+                from_user=SimpleNamespace(id=999999999),
+                chat=SimpleNamespace(id=999999999),
+                answer=AsyncMock(),
+                delete=AsyncMock(),
+            )
             await handlers.save_max_voice_duration(msg_voice, state, bot)
 
         async with async_session_maker() as session:
@@ -728,11 +769,29 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sk-secret", exported_json)
 
         # AI-026 retention cleanup: dry_run leaves data intact; explicit run trims old payloads & deletes expired rows
-        old_dt = msk_now() - timedelta(days=45)
-        mid_dt = msk_now() - timedelta(days=12)
+        old_dt = datetime.utcnow() - timedelta(days=45)
+        mid_dt = datetime.utcnow() - timedelta(days=12)
         async with async_session_maker() as session:
-            session.add(AILog(provider="OpenAI", model="gpt-4o", status="success", created_at=old_dt, raw_response_text="old"))
-            session.add(AILog(provider="OpenAI", model="gpt-4o", status="success", created_at=mid_dt, raw_response_text="mid"))
+            session.add(
+                AILog(
+                    provider="OpenAI",
+                    model="gpt-4o",
+                    status="success",
+                    created_at=old_dt,
+                    raw_response="old",
+                    request_payload='{"messages":[]}',
+                )
+            )
+            session.add(
+                AILog(
+                    provider="OpenAI",
+                    model="gpt-4o",
+                    status="success",
+                    created_at=mid_dt,
+                    raw_response="mid",
+                    request_payload='{"messages":[]}',
+                )
+            )
             await session.commit()
 
             dry = await background_worker.cleanup_old_ai_logs(session, retention_days=30, payload_retention_days=7, dry_run=True)
@@ -745,7 +804,9 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
 
             remaining_mid = await session.scalar(select(AILog).where(AILog.created_at == mid_dt))
             self.assertIsNotNone(remaining_mid)
-            self.assertIsNone(remaining_mid.raw_response_text)
+            self.assertIsNone(remaining_mid.raw_response)
+            self.assertIsNone(remaining_mid.request_payload)
+            self.assertEqual(remaining_mid.provider, "OpenAI")
 
     # ------------------------------------------------------------------
     # AI-042: Error classification, cooldown only on delivery & recovery alert
@@ -753,11 +814,11 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai042_error_classification_cooldown_and_recovery_alert(self):
         e402 = RuntimeError("payment needed")
         e402.status_code = 402
-        self.assertEqual(error_reporting.classify_external_error(e402)[0], "insufficient_quota")
+        self.assertEqual(error_reporting.classify_external_error(e402)[0], "insufficient_balance")
 
         e429_quota = RuntimeError("Error 429: insufficient_quota exceeded")
         e429_quota.status_code = 429
-        self.assertEqual(error_reporting.classify_external_error(e429_quota)[0], "insufficient_quota")
+        self.assertEqual(error_reporting.classify_external_error(e429_quota)[0], "insufficient_balance")
 
         self.assertEqual(error_reporting.classify_external_error(asyncio.TimeoutError())[0], "timeout")
 
@@ -893,18 +954,39 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("положительное конечное число", m.answer.call_args[0][0].lower())
 
         # 3. process_payment_monitor populates {balance} placeholder
+        from database import Content
+        orig_low_bal_text = None
         async with async_session_maker() as session:
             p_cfg = await session.get(PaymentConfig, 1)
             p_cfg.mode = "token"
             p_cfg.low_balance_threshold = 5.0
+            low_content = await session.get(Content, "notif_low_balance")
+            if low_content is None:
+                session.add(
+                    Content(
+                        key="notif_low_balance",
+                        text_content="⚠️ Осталось {balance} токенов (порог {threshold}).",
+                    )
+                )
+            else:
+                orig_low_bal_text = low_content.text_content
+                low_content.text_content = "⚠️ Осталось {balance} токенов (порог {threshold})."
             await session.commit()
 
-        bot_pm = AsyncMock()
-        await background_worker.process_payment_monitor(bot_pm)
-        pm_texts = [c.args[1] for c in bot_pm.send_message.await_args_list if c.args and c.args[0] == uid]
-        self.assertEqual(len(pm_texts), 1)
-        self.assertNotIn("{balance}", pm_texts[0])
-        self.assertIn("3", pm_texts[0])
+        try:
+            bot_pm = AsyncMock()
+            await background_worker.process_payment_monitor(bot_pm)
+            pm_texts = [c.args[1] for c in bot_pm.send_message.await_args_list if c.args and c.args[0] == uid]
+            self.assertEqual(len(pm_texts), 1)
+            self.assertNotIn("{balance}", pm_texts[0])
+            self.assertIn("3", pm_texts[0])
+            self.assertIn("5.0", pm_texts[0])
+        finally:
+            async with async_session_maker() as session:
+                low_content = await session.get(Content, "notif_low_balance")
+                if low_content is not None and orig_low_bal_text is not None:
+                    low_content.text_content = orig_low_bal_text
+                    await session.commit()
 
         # 4. ureset_dialog clears persisted FSMStateRecord and live storage
         fsm_storage = SQLAlchemyFSMStorage()

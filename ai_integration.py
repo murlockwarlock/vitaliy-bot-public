@@ -128,13 +128,50 @@ DEFAULT_PROVIDER_MODELS = {
 
 def build_openai_sdk_timeout(read: float = 45.0, connect: float = 10.0) -> Any:
     """Return a Timeout object compatible with whichever HTTP library `openai` SDK binds (`httpx2` or `httpx`)."""
+    candidates = []
+    # 1. Exact runtime Timeout class used by openai._constants.DEFAULT_TIMEOUT / _base_client.DEFAULT_TIMEOUT
+    for _mod_name in ("openai._constants", "openai._base_client"):
+        try:
+            _mod = __import__(_mod_name, fromlist=["DEFAULT_TIMEOUT"])
+            _dt = getattr(_mod, "DEFAULT_TIMEOUT", None)
+            if _dt is not None and not isinstance(_dt, (int, float, tuple)):
+                candidates.append(type(_dt))
+            for _http_attr in ("httpx2", "httpx"):
+                _sdk_http = getattr(_mod, _http_attr, None)
+                if _sdk_http is not None and hasattr(_sdk_http, "Timeout"):
+                    candidates.append(_sdk_http.Timeout)
+        except Exception:
+            pass
     try:
-        import openai._base_client as _oai_base
-        _sdk_httpx = getattr(_oai_base, "httpx", None)
-        if _sdk_httpx is not None and hasattr(_sdk_httpx, "Timeout"):
-            return _sdk_httpx.Timeout(read, connect=connect)
+        import openai as _openai_mod
+        _oai_timeout = getattr(_openai_mod, "Timeout", None)
+        if isinstance(_oai_timeout, type):
+            candidates.append(_oai_timeout)
     except Exception:
         pass
+    try:
+        import httpx2 as _httpx2
+        if hasattr(_httpx2, "Timeout"):
+            candidates.append(_httpx2.Timeout)
+    except Exception:
+        pass
+
+    seen: set[int] = set()
+    for _timeout_cls in candidates:
+        if id(_timeout_cls) in seen:
+            continue
+        seen.add(id(_timeout_cls))
+        for _factory in (
+            lambda cls: cls(read, connect=connect),
+            lambda cls: cls(timeout=read, connect=connect),
+            lambda cls: cls(connect=connect, read=read, write=read, pool=connect),
+        ):
+            try:
+                obj = _factory(_timeout_cls)
+                if getattr(obj, "connect", None) == connect:
+                    return obj
+            except Exception:
+                continue
     return float(read)
 
 

@@ -2310,6 +2310,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai007_ai022_postgresql_upserts_schema_and_persistent_fsm(self):
         """AI-007 & AI-022: Verify dialect_upsert, CASE monotonic guard, float timeout, schema compat & SQLAlchemyFSMStorage on PostgreSQL 18."""
         from aiogram.fsm.storage.base import StorageKey
+        from time_utils import msk_now
         import ai_dialogue_service
         import database as db_mod
         import fsm_storage
