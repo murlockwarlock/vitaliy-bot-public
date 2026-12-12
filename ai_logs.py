@@ -7,8 +7,216 @@ from typing import Any, Optional
 
 from database import AILog, Base, async_session_maker
 from error_reporting import sanitize_secret_values
+from logging_config import get_trace_id
 
 logger = logging.getLogger("ai_logs")
+
+REDACTED_PRIVATE_CONTENT_NOTICE = "[REDACTED: приватное содержимое скрыто по политике доступа]"
+
+# Strictly allowlisted technical keys permitted inside sanitized diagnostics_json and SUPPORT views.
+# Free-form provider error prose (e.g. provider_message, raw_body, prompt, messages) is excluded.
+SAFE_DIAGNOSTIC_KEYS = frozenset({
+    "provider",
+    "model",
+    "trace_id",
+    "request_group_id",
+    "usage",
+    "cost_usd",
+    "period_days",
+    "quick_note_id",
+    "entry_id",
+    "command",
+    "prompt_chars",
+    "result_bytes",
+    "http_status",
+    "provider_code",
+    "finish_reason",
+    "attempt_no",
+    "attempt_role",
+    "error_classification",
+    "error_type",
+    "redacted",
+    "mock",
+})
+_SAFE_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_TECH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/@ -]{1,80}$")
+_ALLOWED_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_SAFE_INT_DIAG_KEYS = frozenset({
+    "period_days",
+    "quick_note_id",
+    "entry_id",
+    "prompt_chars",
+    "result_bytes",
+    "http_status",
+    "attempt_no",
+})
+_SAFE_BOOL_DIAG_KEYS = frozenset({"redacted", "mock"})
+_SAFE_CODE_DIAG_KEYS = frozenset({
+    "trace_id",
+    "request_group_id",
+    "command",
+    "provider_code",
+    "finish_reason",
+    "attempt_role",
+    "error_classification",
+    "error_type",
+})
+_SAFE_LABEL_DIAG_KEYS = frozenset({"provider", "model"})
+
+
+def format_safe_metadata_token(value: Any, fallback: str = "не зафиксировано") -> str:
+    """Return value only if it is a short ASCII technical identifier; otherwise redact."""
+    if value is None:
+        return fallback
+    text = sanitize_secret_values(str(value)).strip()
+    if not text:
+        return fallback
+    if _SAFE_CODE_TOKEN_RE.match(text):
+        return text
+    return REDACTED_PRIVATE_CONTENT_NOTICE
+
+
+def sanitize_diagnostics_allowlist(diagnostics: Any) -> dict[str, Any]:
+    """Extract strictly allowlisted technical fields from diagnostics (dict or JSON string).
+
+    Drops arbitrary free-form fields (such as provider_message, raw_body, prompt, messages, or
+    unstructured strings) that may echo private user dialogue/diary text from an AI provider.
+    """
+    parsed = diagnostics
+    if isinstance(parsed, str):
+        raw = parsed.strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+
+    clean: dict[str, Any] = {}
+    for key, value in parsed.items():
+        if key not in SAFE_DIAGNOSTIC_KEYS or value is None:
+            continue
+        if key == "usage":
+            if isinstance(value, dict):
+                safe_usage: dict[str, int] = {}
+                for ukey in _ALLOWED_USAGE_KEYS:
+                    uval = value.get(ukey)
+                    if isinstance(uval, int) and not isinstance(uval, bool) and uval >= 0:
+                        safe_usage[ukey] = uval
+                if safe_usage:
+                    clean["usage"] = safe_usage
+        elif key == "cost_usd":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                clean["cost_usd"] = float(value)
+        elif key in _SAFE_INT_DIAG_KEYS:
+            if isinstance(value, int) and not isinstance(value, bool):
+                clean[key] = value
+        elif key in _SAFE_BOOL_DIAG_KEYS:
+            if isinstance(value, bool):
+                clean[key] = value
+        elif key in _SAFE_CODE_DIAG_KEYS:
+            if isinstance(value, int) and not isinstance(value, bool):
+                clean[key] = str(value)
+            elif isinstance(value, str):
+                candidate = sanitize_secret_values(value).strip()
+                if candidate and _SAFE_CODE_TOKEN_RE.match(candidate):
+                    clean[key] = candidate
+        elif key in _SAFE_LABEL_DIAG_KEYS:
+            if isinstance(value, str):
+                candidate = sanitize_secret_values(value).strip()
+                if candidate and _SAFE_TECH_TOKEN_RE.match(candidate):
+                    clean[key] = candidate
+    return clean
+
+
+def build_safe_error_summary(
+    exc: Any,
+    *,
+    error_classification: Optional[str] = None,
+    http_status: Optional[int] = None,
+    provider: Optional[str] = None,
+    allow_raw: bool = False,
+) -> str:
+    """Build a technical error summary that NEVER leaks raw provider/user prose by default.
+
+    AI provider SDK exceptions frequently quote user prompts, diary excerpts, or safety-filtered
+    fragments inside str(exc). When allow_raw=False (default), only structured technical tokens
+    (exception class, error classification, provider, HTTP status, allowlisted code, char length)
+    are emitted.
+    """
+    if allow_raw:
+        raw_text = sanitize_secret_values(str(exc) if exc is not None else "")
+        return raw_text[:500] or "UnknownError"
+
+    exc_type = type(exc).__name__ if isinstance(exc, BaseException) else "AIServiceError"
+    eff_http = http_status
+    if eff_http is None and isinstance(exc, BaseException):
+        raw_http = getattr(exc, "status_code", getattr(exc, "http_status", None))
+        if isinstance(raw_http, int) and not isinstance(raw_http, bool):
+            eff_http = raw_http
+
+    raw_code = getattr(exc, "code", None) if isinstance(exc, BaseException) else None
+    safe_code: Optional[str] = None
+    if isinstance(raw_code, str) and _SAFE_CODE_TOKEN_RE.match(raw_code.strip()):
+        safe_code = raw_code.strip()
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        safe_code = str(raw_code)
+
+    cls_token = (
+        error_classification.strip()
+        if isinstance(error_classification, str) and _SAFE_CODE_TOKEN_RE.match(error_classification.strip())
+        else "unknown"
+    )
+    parts = [f"category={cls_token}"]
+    if isinstance(provider, str) and _SAFE_TECH_TOKEN_RE.match(provider.strip()):
+        parts.append(f"provider={provider.strip()}")
+    if isinstance(eff_http, int) and not isinstance(eff_http, bool):
+        parts.append(f"http_status={eff_http}")
+    if safe_code:
+        parts.append(f"code={safe_code}")
+    raw_len = len(str(exc)) if exc is not None else 0
+    parts.append("detail_redacted=true")
+    parts.append(f"raw_chars={raw_len}")
+    return f"{exc_type} [{', '.join(parts)}]"
+
+
+def build_safe_error_diagnostics(
+    exc: Any,
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    error_classification: Optional[str] = None,
+    http_status: Optional[int] = None,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build strictly allowlisted technical diagnostics for an AI error attempt."""
+    eff_http = http_status
+    if eff_http is None and isinstance(exc, BaseException):
+        raw_http = getattr(exc, "status_code", getattr(exc, "http_status", None))
+        if isinstance(raw_http, int) and not isinstance(raw_http, bool):
+            eff_http = raw_http
+
+    raw_code = getattr(exc, "code", None) if isinstance(exc, BaseException) else None
+    payload: dict[str, Any] = dict(extra or {})
+    if provider is not None:
+        payload["provider"] = provider
+    if model is not None:
+        payload["model"] = model
+    if isinstance(exc, BaseException):
+        payload["error_type"] = type(exc).__name__
+    if error_classification is not None:
+        payload["error_classification"] = error_classification
+    if eff_http is not None:
+        payload["http_status"] = eff_http
+    if raw_code is not None:
+        payload["provider_code"] = raw_code
+    trace_id = get_trace_id()
+    if trace_id and trace_id != "-":
+        payload.setdefault("trace_id", trace_id)
+    payload["redacted"] = True
+    return sanitize_diagnostics_allowlist(payload)
 
 AI_PLATFORM_TELEGRAM = "telegram"
 AI_CONTEXT_MAIN = "main"
@@ -61,8 +269,8 @@ def format_msk(dt: Optional[datetime], fmt: str = "%d.%m %H:%M") -> str:
     return msk_dt.strftime(fmt)
 
 
-def build_ai_attempt_txt_file(log_entry: Any) -> str:
-    """Format full, downloadable raw diagnostic log file matching PsychoBot 1:1 format."""
+def build_ai_attempt_txt_file(log_entry: Any, *, redact_private_content: bool = False) -> str:
+    """Format downloadable diagnostic log file with mandatory secret sanitization and optional content redaction."""
     status = (getattr(log_entry, "status", None) or "success").upper()
     req_group = getattr(log_entry, "request_group_id", None) or "не зафиксирован"
     attempt = getattr(log_entry, "attempt_no", None) or 1
@@ -86,37 +294,67 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
     http_status = getattr(log_entry, "http_status", None)
     http_str = str(http_status) if http_status is not None else "не зафиксирован"
 
-    error_type = getattr(log_entry, "error_type", None) or "не зафиксировано"
-    error_cls = getattr(log_entry, "error_classification", None) or "не зафиксировано"
-    error_msg = getattr(log_entry, "error_message", None) or "не зафиксировано"
-    diagnostics = getattr(log_entry, "diagnostics_json", None) or "не зафиксировано"
-    finish_reason = getattr(log_entry, "finish_reason", None) or "не зафиксирован"
+    raw_error_type = getattr(log_entry, "error_type", None)
+    raw_error_cls = getattr(log_entry, "error_classification", None)
+    raw_error_msg = getattr(log_entry, "error_message", None)
+    raw_diagnostics = getattr(log_entry, "diagnostics_json", None)
+    raw_finish_reason = getattr(log_entry, "finish_reason", None)
 
-    request_payload = getattr(log_entry, "request_payload", None) or "<none>"
-    raw_provider_resp = (
-        getattr(log_entry, "provider_response_payload", None)
-        or getattr(log_entry, "raw_response", None)
-        or "<none>"
-    )
-
-    if status == "ERROR":
-        app_error = f"{error_type}: {error_msg}"
-        clean_text = getattr(log_entry, "clean_text", None) or "не зафиксирован"
+    if redact_private_content:
+        error_type = format_safe_metadata_token(raw_error_type, "не зафиксировано")
+        error_cls = format_safe_metadata_token(raw_error_cls, "не зафиксировано")
+        finish_reason = format_safe_metadata_token(raw_finish_reason, "не зафиксирован")
+        error_msg = (
+            REDACTED_PRIVATE_CONTENT_NOTICE
+            if (status == "ERROR" or (raw_error_msg is not None and str(raw_error_msg).strip()))
+            else "не зафиксировано"
+        )
+        safe_diag = sanitize_diagnostics_allowlist(raw_diagnostics)
+        if safe_diag:
+            diagnostics = json.dumps(safe_diag, ensure_ascii=False)
+        elif raw_diagnostics is not None and str(raw_diagnostics).strip():
+            diagnostics = REDACTED_PRIVATE_CONTENT_NOTICE
+        else:
+            diagnostics = "не зафиксировано"
+        req_payload_content = REDACTED_PRIVATE_CONTENT_NOTICE
+        raw_provider_resp = REDACTED_PRIVATE_CONTENT_NOTICE
+        clean_text = REDACTED_PRIVATE_CONTENT_NOTICE
+        app_error = (
+            f"{error_type} ({error_cls}) — {REDACTED_PRIVATE_CONTENT_NOTICE}"
+            if status == "ERROR"
+            else "не зафиксировано"
+        )
     else:
-        app_error = "не зафиксировано"
-        clean_text = (
-            getattr(log_entry, "clean_text", None)
+        error_type = raw_error_type or "не зафиксировано"
+        error_cls = raw_error_cls or "не зафиксировано"
+        error_msg = raw_error_msg or "не зафиксировано"
+        diagnostics = raw_diagnostics or "не зафиксировано"
+        finish_reason = raw_finish_reason or "не зафиксирован"
+        request_payload = getattr(log_entry, "request_payload", None) or "<none>"
+        raw_provider_resp = (
+            getattr(log_entry, "provider_response_payload", None)
             or getattr(log_entry, "raw_response", None)
-            or "не зафиксирован"
+            or "<none>"
         )
 
-    req_payload_content = (
-        request_payload
-        if (request_payload and request_payload.strip() and request_payload != "<none>")
-        else "не зафиксирован"
-    )
+        if status == "ERROR":
+            app_error = f"{error_type}: {error_msg}"
+            clean_text = getattr(log_entry, "clean_text", None) or "не зафиксирован"
+        else:
+            app_error = "не зафиксировано"
+            clean_text = (
+                getattr(log_entry, "clean_text", None)
+                or getattr(log_entry, "raw_response", None)
+                or "не зафиксирован"
+            )
 
-    return (
+        req_payload_content = (
+            request_payload
+            if (request_payload and request_payload.strip() and request_payload != "<none>")
+            else "не зафиксирован"
+        )
+
+    rendered = (
         f"========================================\n"
         f"AI LOG RECORD #{getattr(log_entry, 'id', 0)}\n"
         f"========================================\n\n"
@@ -150,10 +388,11 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
         f"----------------------------------------\n"
         f"{app_error}\n\n"
         f"========================================\n"
-        f"💬 [3] CLEAN TEXT SENT TO USER:\n"
+        f"💬 [4] CLEAN TEXT SENT TO USER:\n"
         f"----------------------------------------\n"
         f"{clean_text}\n"
     )
+    return sanitize_secret_values(rendered)
 
 
 async def record_ai_attempt_log(
@@ -185,6 +424,7 @@ async def record_ai_attempt_log(
     diagnostics: Optional[Any] = None,
     provider_response_payload: Optional[str] = None,
     session: Optional[Any] = None,
+    enforce_allowlist: bool = False,
 ) -> Optional[int]:
     """Safely records structured AI attempt in AILog table.
 
@@ -212,14 +452,26 @@ async def record_ai_attempt_log(
         sanitized_prompt_sum = sanitize_secret_values(prompt_summary) if prompt_summary is not None else None
 
         diag_str: Optional[str] = None
-        if diagnostics is not None:
+        trace_id = get_trace_id()
+        effective_diagnostics = diagnostics
+        if enforce_allowlist:
+            effective_diagnostics = sanitize_diagnostics_allowlist(effective_diagnostics)
+        if trace_id and trace_id != "-":
+            if isinstance(effective_diagnostics, dict):
+                if "trace_id" not in effective_diagnostics:
+                    effective_diagnostics = {**effective_diagnostics, "trace_id": trace_id}
+            elif effective_diagnostics is None:
+                effective_diagnostics = {"trace_id": trace_id}
+        if enforce_allowlist and isinstance(effective_diagnostics, dict):
+            effective_diagnostics = sanitize_diagnostics_allowlist(effective_diagnostics)
+        if effective_diagnostics is not None:
             try:
-                if isinstance(diagnostics, (dict, list)):
-                    diag_str = sanitize_secret_values(json.dumps(diagnostics, ensure_ascii=False, default=str))
+                if isinstance(effective_diagnostics, (dict, list)):
+                    diag_str = sanitize_secret_values(json.dumps(effective_diagnostics, ensure_ascii=False, default=str))
                 else:
-                    diag_str = sanitize_secret_values(str(diagnostics))
+                    diag_str = sanitize_secret_values(str(effective_diagnostics))
             except Exception:
-                diag_str = sanitize_secret_values(str(diagnostics))
+                diag_str = sanitize_secret_values(str(effective_diagnostics))
 
         provider_resp_str: Optional[str] = None
         if provider_response_payload is not None:

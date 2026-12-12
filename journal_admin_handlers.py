@@ -826,3 +826,8 @@ async def admin_journal_pts_edit_submit(message: Message, state: FSMContext):
         f"• Всего вопросов: <b>{total_q}</b> (активных: <b>{active_q}</b>)\n"
     )
     await message.answer(text, reply_markup=journal_admin_menu_keyboard(), parse_mode="HTML")
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

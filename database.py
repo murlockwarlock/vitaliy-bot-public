@@ -1651,6 +1651,15 @@ async def _ensure_postgresql_compat_schema(conn):
         'ALTER TABLE "payment_reconciliation_events" ADD COLUMN IF NOT EXISTS "claimed_at" TIMESTAMP NULL'
     ))
     await conn.execute(text(
+        'ALTER TABLE "followup_deliveries" ADD COLUMN IF NOT EXISTS "retry_count" INTEGER NOT NULL DEFAULT 0'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "followup_deliveries" ADD COLUMN IF NOT EXISTS "next_retry_at" TIMESTAMP NULL'
+    ))
+    await conn.execute(text(
+        'ALTER TABLE "followup_deliveries" ADD COLUMN IF NOT EXISTS "cached_text" TEXT NULL'
+    ))
+    await conn.execute(text(
         'UPDATE "funnel_config" '
         'SET "meditation_timeouts_enabled" = COALESCE("meditation_timeouts_enabled", TRUE), '
         '"nurture_enabled" = COALESCE("nurture_enabled", TRUE), '

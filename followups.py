@@ -30,10 +30,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import relationship, selectinload
 
 from database import Base, User, async_session_maker
+from error_reporting import sanitize_secret_values
+from logging_config import ensure_trace_id, get_trace_id
 from time_utils import msk_now, next_allowed_reminder_at, resolve_habit_timezone
 from crisis_safety import automatic_send_allowed
 
 logger = logging.getLogger("followups")
+
+MAX_FOLLOWUP_RETRIES = 3
+FOLLOWUP_RETRY_BACKOFF_MINUTES = (5, 30, 120)
+_PERMANENT_TELEGRAM_BAD_REQUEST_MARKERS = (
+    "chat not found",
+    "user is deactivated",
+    "bot was blocked",
+    "user_is_blocked",
+    "chat_write_forbidden",
+    "button_url_invalid",
+    "wrong http url",
+    "have no rights to send",
+)
+
+
+def _is_permanent_telegram_bad_request(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _PERMANENT_TELEGRAM_BAD_REQUEST_MARKERS)
 
 
 class FollowupCampaign(Base):
@@ -113,10 +133,13 @@ class FollowupDelivery(Base):
     step_id = Column(Integer, ForeignKey('followup_steps.id', ondelete='CASCADE'), nullable=False, index=True)
     user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     dialogue_id = Column(Integer, default=1, nullable=False)
-    status = Column(String, default='delivered', nullable=False)  # 'delivered', 'failed', 'blocked', 'delivering'
+    status = Column(String, default='delivered', nullable=False)  # 'delivered', 'failed', 'failed_permanent', 'skipped', 'blocked', 'delivering'
     delivered_at = Column(DateTime, default=msk_now, nullable=False, index=True)
     claim_token = Column(String(64), nullable=True, index=True)
     error = Column(Text, nullable=True)
+    retry_count = Column(Integer, default=0, nullable=False)
+    next_retry_at = Column(DateTime, nullable=True)
+    cached_text = Column(Text, nullable=True)
 
     run = relationship("FollowupRun", back_populates="deliveries")
 
@@ -166,12 +189,18 @@ async def _validate_followup_send(
     session: AsyncSession,
     user: User,
     campaign: Optional[FollowupCampaign] = None,
+    *,
+    run_created_at: Optional[datetime] = None,
 ) -> Tuple[Optional[User], Optional[str]]:
     current_user = user
     if campaign is not None:
         current_user = await _refresh_followup_user(session, user.id)
         if current_user is None:
             return None, "user_missing"
+        if getattr(current_user, "is_blocked", False):
+            return None, "user_blocked"
+        if run_created_at is not None and current_user.last_activity_at and run_created_at < current_user.last_activity_at:
+            return None, "user_active_again"
         if not _followup_scope_matches_user(campaign, current_user):
             return None, "scope_mismatch_before_send"
         if _followup_quiet_now(campaign, current_user, msk_now()):
@@ -204,13 +233,13 @@ async def get_or_create_active_followup_run(
     if last_run is not None:
         if last_run.status == 'active':
             return last_run
-        if last_run.status in ('completed', 'blocked'):
+        if last_run.status in ('completed', 'blocked', 'failed'):
             if user_last_activity_at is None:
                 user_obj = await session.get(User, user_id)
                 user_last_activity_at = user_obj.last_activity_at if user_obj else None
             completion_time = last_run.updated_at or last_run.created_at
             if user_last_activity_at is None or user_last_activity_at <= completion_time:
-                # No new user activity since campaign completion -> do not restart
+                # No new user activity since campaign completion/failure -> do not restart
                 return None
 
     try:
@@ -429,10 +458,21 @@ async def send_followup_step_to_user(
     dialogue_id: int,
     campaign: Optional[FollowupCampaign] = None,
     claim_token: Optional[str] = None,
+    cached_text: Optional[str] = None,
+    run_created_at: Optional[datetime] = None,
 ) -> Tuple[bool, str, Optional[str]]:
     """Sends a follow-up step to user and returns (success, status, error)."""
-    if not await automatic_send_allowed(session, user.id, "generic_followup"):
-        return False, "skipped", "crisis_flag"
+    current_user, pre_blocked_reason = await _validate_followup_send(
+        session,
+        user,
+        campaign,
+        run_created_at=run_created_at,
+    )
+    if pre_blocked_reason:
+        return False, ("failed" if pre_blocked_reason == "quiet_hours" else "skipped"), pre_blocked_reason
+    if current_user is not None:
+        user = current_user
+
     reply_markup = None
     if step.button_text and step.button_action:
         kb = InlineKeyboardBuilder()
@@ -445,20 +485,48 @@ async def send_followup_step_to_user(
     text_to_send = step.message_text or ""
     is_ai_step = (step.step_type == "ai" and bool(step.ai_instruction))
     if is_ai_step:
-        try:
-            from ai_integration import get_standalone_ai_response
-            raw_user_name = getattr(user, 'name', None) or getattr(user, 'first_name', None) or "пользователь"
-            ai_prompt = (
-                f"Напиши теплое короткое напоминание пользователю по имени {raw_user_name}.\n"
-                f"Инструкция: {step.ai_instruction}"
-            )
-            text_to_send = await get_standalone_ai_response(
-                system_prompt="Ты бережный помощник и коуч. Напиши краткое напоминание пользователю.",
-                user_prompt=ai_prompt,
-            )
-        except Exception as exc:
-            logger.warning("AI generation failed for follow-up step id=%s: %s", step.id, exc)
-            text_to_send = step.message_text or "Привет! Напоминаю о нашей практике. Буду рад продолжить!"
+        if cached_text and str(cached_text).strip():
+            text_to_send = str(cached_text)
+        else:
+            try:
+                from ai_integration import get_standalone_ai_response
+                raw_user_name = getattr(user, 'name', None) or getattr(user, 'first_name', None) or "пользователь"
+                ai_prompt = (
+                    f"Напиши теплое короткое напоминание пользователю по имени {raw_user_name}.\n"
+                    f"Инструкция: {step.ai_instruction}"
+                )
+                text_to_send = await get_standalone_ai_response(
+                    system_prompt="Ты бережный помощник и коуч. Напиши краткое напоминание пользователю.",
+                    user_prompt=ai_prompt,
+                    user_id=user.id,
+                    request_type="followup",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "AI generation failed for follow-up step id=%s user_id=%s error=%s",
+                    step.id,
+                    user.id,
+                    sanitize_secret_values(exc),
+                )
+                text_to_send = step.message_text or "Привет! Напоминаю о нашей практике. Буду рад продолжить!"
+            if text_to_send and claim_token is not None:
+                try:
+                    await session.execute(
+                        update(FollowupDelivery)
+                        .where(
+                            FollowupDelivery.claim_token == claim_token,
+                            FollowupDelivery.status == "delivering",
+                        )
+                        .values(cached_text=text_to_send)
+                    )
+                    await session.commit()
+                except Exception as cache_exc:
+                    logger.warning(
+                        "Failed to cache generated follow-up text step_id=%s user_id=%s error=%s",
+                        step.id,
+                        user.id,
+                        sanitize_secret_values(cache_exc),
+                    )
 
     if not text_to_send:
         return False, "skipped", "empty text"
@@ -475,7 +543,12 @@ async def send_followup_step_to_user(
 
     async def _dispatch_message(text: str) -> Optional[str]:
         nonlocal user
-        current_user, blocked_reason = await _validate_followup_send(session, user, campaign)
+        current_user, blocked_reason = await _validate_followup_send(
+            session,
+            user,
+            campaign,
+            run_created_at=run_created_at,
+        )
         if blocked_reason:
             return blocked_reason
         if current_user is not None:
@@ -501,7 +574,12 @@ async def send_followup_step_to_user(
             if "can't parse entities" in err_msg or "entity" in err_msg:
                 logger.warning("Malformed HTML in followup step id=%s, falling back to clean plain text: %s", step.id, b_err)
                 plain_fallback = strip_telegram_html(text_to_send).replace("{name}", raw_user_name).replace("{first_name}", raw_user_name)
-                current_user, blocked_reason = await _validate_followup_send(session, user, campaign)
+                current_user, blocked_reason = await _validate_followup_send(
+                    session,
+                    user,
+                    campaign,
+                    run_created_at=run_created_at,
+                )
                 if blocked_reason:
                     return blocked_reason
                 if current_user is not None:
@@ -529,14 +607,22 @@ async def send_followup_step_to_user(
             if blocked_reason:
                 return False, "failed" if blocked_reason == "quiet_hours" else "skipped", blocked_reason
             return True, "delivered", None
+        except TelegramForbiddenError as e2:
+            return False, "blocked", sanitize_secret_values(e2)
+        except TelegramBadRequest as e2:
+            if _is_permanent_telegram_bad_request(e2):
+                return False, "failed_permanent", sanitize_secret_values(e2)
+            return False, "failed", sanitize_secret_values(e2)
         except Exception as e2:
-            return False, "failed", str(e2)
+            return False, "failed", sanitize_secret_values(e2)
     except TelegramForbiddenError as e:
-        return False, "blocked", str(e)
+        return False, "blocked", sanitize_secret_values(e)
     except TelegramBadRequest as e:
-        return False, "failed", str(e)
+        if _is_permanent_telegram_bad_request(e):
+            return False, "failed_permanent", sanitize_secret_values(e)
+        return False, "failed", sanitize_secret_values(e)
     except Exception as e:
-        return False, "failed", str(e)
+        return False, "failed", sanitize_secret_values(e)
 
 
 async def process_generic_followups(
@@ -647,6 +733,22 @@ async def process_generic_followups(
                         elif deliv.status == 'blocked':
                             # User blocked bot; terminal stop for this run
                             active_run.status = 'blocked'
+                            active_run.updated_at = msk_now()
+                            await session.flush()
+                            await session.commit()
+                            break
+                        elif deliv.status == 'failed_permanent':
+                            # Permanent delivery failure or exhausted retries; terminal stop for this run
+                            active_run.status = 'failed'
+                            active_run.updated_at = msk_now()
+                            await session.flush()
+                            await session.commit()
+                            break
+                        elif deliv.status == 'skipped':
+                            # Step skipped (scope switch, crisis flag, empty text, user active):
+                            # cancel run cleanly so it never deadlocks forever.
+                            active_run.status = 'cancelled'
+                            active_run.updated_at = msk_now()
                             await session.flush()
                             await session.commit()
                             break
@@ -654,11 +756,44 @@ async def process_generic_followups(
                             if (now - deliv.delivered_at).total_seconds() < 300:
                                 # Fresh in-flight claim by another worker; do not touch
                                 break
+                            if (deliv.retry_count or 0) >= MAX_FOLLOWUP_RETRIES:
+                                deliv.status = 'failed_permanent'
+                                deliv.next_retry_at = None
+                                active_run.status = 'failed'
+                                active_run.updated_at = msk_now()
+                                await session.flush()
+                                await session.commit()
+                                logger.error(
+                                    "Followup stale delivery exhausted retries user_id=%s step_id=%s run_id=%s retries=%s",
+                                    user.id,
+                                    step.id,
+                                    active_run.id,
+                                    deliv.retry_count,
+                                )
+                                break
                             # Stale in-flight (> 5m); recover and retry
                             step_to_send = step
                             existing_delivery_for_step = deliv
                             break
                         elif deliv.status == 'failed':
+                            if (deliv.retry_count or 0) >= MAX_FOLLOWUP_RETRIES:
+                                deliv.status = 'failed_permanent'
+                                deliv.next_retry_at = None
+                                active_run.status = 'failed'
+                                active_run.updated_at = msk_now()
+                                await session.flush()
+                                await session.commit()
+                                logger.error(
+                                    "Followup delivery exhausted retries user_id=%s step_id=%s run_id=%s retries=%s",
+                                    user.id,
+                                    step.id,
+                                    active_run.id,
+                                    deliv.retry_count,
+                                )
+                                break
+                            if deliv.next_retry_at is not None and now < deliv.next_retry_at:
+                                # Wait until exponential backoff window expires
+                                break
                             # Failed delivery: retryable!
                             step_to_send = step
                             existing_delivery_for_step = deliv
@@ -786,13 +921,25 @@ async def process_generic_followups(
                             )
                         )
                         if d_row:
-                            d_row.status = "failed"
+                            d_row.status = "skipped"
                             d_row.error = "scope_mismatch_before_send"
                             d_row.delivered_at = msk_now()
+                            d_row.next_retry_at = None
+                        r = await finish_session.get(FollowupRun, active_run.id)
+                        if r and r.status == "active":
+                            r.status = "cancelled"
+                            r.updated_at = msk_now()
                         await finish_session.commit()
+                    logger.info(
+                        "Followup skipped due to scope mismatch user_id=%s campaign_id=%s step_id=%s",
+                        user.id,
+                        campaign.id,
+                        step_to_send.id,
+                    )
                     continue
                 user = fresh_user
 
+                prior_cached_text = getattr(existing_delivery_for_step, "cached_text", None) if existing_delivery_for_step is not None else None
                 # Claim won: invoke external send
                 ok, status, err = await send_followup_step_to_user(
                     bot,
@@ -802,6 +949,8 @@ async def process_generic_followups(
                     dialogue_id=dialogue_id,
                     campaign=campaign,
                     claim_token=new_claim_token,
+                    cached_text=prior_cached_text,
+                    run_created_at=active_run.created_at,
                 )
 
                 async with sm() as finish_session:
@@ -813,24 +962,113 @@ async def process_generic_followups(
                     )
                     if d_row is None:
                         continue
-                    d_row.status = status
-                    d_row.error = str(err)[:1000] if err else None
-                    d_row.delivered_at = msk_now()
+                    finish_now = msk_now()
+                    d_row.error = sanitize_secret_values(str(err))[:1000] if err else None
+                    d_row.delivered_at = finish_now
                     if status == 'delivered':
+                        d_row.status = 'delivered'
+                        d_row.next_retry_at = None
                         delivered_count += 1
+                        logger.info(
+                            "Followup delivered user_id=%s campaign_id=%s step_id=%s run_id=%s trace_id=%s",
+                            user.id,
+                            campaign.id,
+                            step_to_send.id,
+                            active_run.id,
+                            get_trace_id() or "-",
+                        )
                         if step_to_send.step_number >= max((s.step_number for s in sorted_steps), default=1):
                             r = await finish_session.get(FollowupRun, active_run.id)
                             if r:
                                 r.status = 'completed'
-                                r.updated_at = msk_now()
+                                r.updated_at = finish_now
                     elif status == 'blocked':
+                        d_row.status = 'blocked'
+                        d_row.next_retry_at = None
+                        logger.info(
+                            "Followup user blocked bot user_id=%s campaign_id=%s step_id=%s",
+                            user.id,
+                            campaign.id,
+                            step_to_send.id,
+                        )
                         r = await finish_session.get(FollowupRun, active_run.id)
                         if r:
                             r.status = 'blocked'
-                            r.updated_at = msk_now()
+                            r.updated_at = finish_now
                         u = await finish_session.get(User, user.id)
                         if u:
                             u.is_blocked = True
+                    elif status == 'skipped':
+                        d_row.status = 'skipped'
+                        d_row.next_retry_at = None
+                        logger.info(
+                            "Followup skipped user_id=%s campaign_id=%s step_id=%s reason=%s",
+                            user.id,
+                            campaign.id,
+                            step_to_send.id,
+                            d_row.error or "skipped",
+                        )
+                        r = await finish_session.get(FollowupRun, active_run.id)
+                        if r and r.status == 'active':
+                            r.status = 'failed' if err == 'empty text' else 'cancelled'
+                            r.updated_at = finish_now
+                    elif status == 'failed_permanent':
+                        d_row.status = 'failed_permanent'
+                        d_row.next_retry_at = None
+                        logger.error(
+                            "Followup permanent failure user_id=%s campaign_id=%s step_id=%s error=%s",
+                            user.id,
+                            campaign.id,
+                            step_to_send.id,
+                            d_row.error,
+                        )
+                        r = await finish_session.get(FollowupRun, active_run.id)
+                        if r and r.status == 'active':
+                            r.status = 'failed'
+                            r.updated_at = finish_now
+                    else:
+                        if err == 'quiet_hours':
+                            d_row.status = 'failed'
+                            d_row.next_retry_at = next_allowed_reminder_at(finish_now, user.habit_timezone)
+                            logger.info(
+                                "Followup deferred for quiet hours user_id=%s step_id=%s next_retry_at=%s",
+                                user.id,
+                                step_to_send.id,
+                                d_row.next_retry_at,
+                            )
+                        else:
+                            new_retry_count = int(d_row.retry_count or 0) + 1
+                            d_row.retry_count = new_retry_count
+                            if new_retry_count >= MAX_FOLLOWUP_RETRIES:
+                                d_row.status = 'failed_permanent'
+                                d_row.next_retry_at = None
+                                r = await finish_session.get(FollowupRun, active_run.id)
+                                if r and r.status == 'active':
+                                    r.status = 'failed'
+                                    r.updated_at = finish_now
+                                logger.error(
+                                    "Followup exhausted max retries (%s) user_id=%s campaign_id=%s step_id=%s error=%s",
+                                    MAX_FOLLOWUP_RETRIES,
+                                    user.id,
+                                    campaign.id,
+                                    step_to_send.id,
+                                    d_row.error,
+                                )
+                            else:
+                                backoff_min = FOLLOWUP_RETRY_BACKOFF_MINUTES[
+                                    min(new_retry_count - 1, len(FOLLOWUP_RETRY_BACKOFF_MINUTES) - 1)
+                                ]
+                                d_row.status = 'failed'
+                                d_row.next_retry_at = finish_now + timedelta(minutes=backoff_min)
+                                logger.warning(
+                                    "Followup transient failure attempt=%s/%s user_id=%s step_id=%s backoff_min=%s error=%s",
+                                    new_retry_count,
+                                    MAX_FOLLOWUP_RETRIES,
+                                    user.id,
+                                    step_to_send.id,
+                                    backoff_min,
+                                    d_row.error,
+                                )
                     await finish_session.commit()
 
                 await asyncio.sleep(0.05)

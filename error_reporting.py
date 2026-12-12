@@ -15,43 +15,72 @@ from alert_cooldown import KeyedAlertCooldown
 
 logger = logging.getLogger("error_reporting")
 
-# Patterns for scrubbing secrets from error strings, URLs, and headers
+# Patterns for scrubbing secrets from error strings, URLs, tracebacks, and headers
 _SECRET_PATTERNS = [
-    (re.compile(r"([?&](?:key|token|secret)=)[^&\s'\"]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # Credentials embedded in URLs (proxy URLs, PostgreSQL URLs, Redis URLs, etc.)
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s'\"@]+:)([^@/\s'\"]+)(@)"), r"\1[REDACTED]\3"),
+    # Landing webhook secret embedded in URL path
+    (re.compile(r"(/webhook/landing-payment/)([^/?#\s'\"]+)", re.IGNORECASE), r"\1[REDACTED]"),
+    # Query parameters containing secrets/tokens/keys
+    (re.compile(r"([?&](?:key|token|secret|api_key|apikey|password|sig|signature)=)[^&\s'\"]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # Authorization / Bearer / X-API-Key headers
     (re.compile(r"(Bearer\s+)[A-Za-z0-9_\-\.]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(sk-(?:proj-)?[A-Za-z0-9_\-]{8,})", re.IGNORECASE), r"sk-[REDACTED]"),
-    (re.compile(r"(AIza[0-9A-Za-z-_]{20,})", re.IGNORECASE), r"AIza[REDACTED]"),
-    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_\-]{25,50}\b"), r"[REDACTED_TELEGRAM_TOKEN]"),
+    (re.compile(r"((?:x-api-key|api-key|authorization)\s*[:=]\s*[\"']?)[^\"'\s,}&]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # Provider keys (OpenAI, OpenRouter, Anthropic, DeepSeek, Google)
+    (re.compile(r"(sk-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_\-]{8,})", re.IGNORECASE), r"sk-[REDACTED]"),
+    (re.compile(r"(AIza[0-9A-Za-z\-_]{20,})", re.IGNORECASE), r"AIza[REDACTED]"),
+    # Telegram bot tokens (with or without 'bot' prefix)
+    (re.compile(r"\b(?:bot)?\d{6,12}:[A-Za-z0-9_\-]{25,50}\b"), r"[REDACTED_TELEGRAM_TOKEN]"),
     (re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{35}\b"), r"[REDACTED_API_KEY]"),
-    (re.compile(r"(api[_-]?key[\"'\s:=]+)[A-Za-z0-9_\-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
+    # Generic key/secret/password assignments
+    (
+        re.compile(
+            r"((?:openrouter_|openai_|deepseek_|kie_|prodamus_|bot_)?api[_-]?key[\"'\s:=]+)[A-Za-z0-9_\-\.]{8,}",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
     (
         re.compile(
             r"((?:password|passwd|secret|signature(?:value)?|token|access_token|client_secret|"
-            r"merchant_password|merchant_pass[12]|pass[12]|authorization|shop_id|webhook_secret)\s*[:=]\s*[\"']?)[^\"'\s,}&]+",
+            r"merchant_password|merchant_pass[12]|pass[12]|authorization|shop_id|webhook_secret|"
+            r"landing_webhook_secret|bot_token)\s*[:=]\s*[\"']?)[^\"'\s,}&]+",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
 ]
 
+_ENV_SECRET_KEYS = (
+    "BOT_TOKEN",
+    "LANDING_WEBHOOK_SECRET",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "KIE_API_KEY",
+    "PRODAMUS_SECRET_KEY",
+)
+
 
 def sanitize_secret_values(text: Any) -> str:
-    """Scrub known secret tokens, query params, passwords, and API keys from diagnostic strings."""
+    """Scrub known secret tokens, proxy/DB passwords, webhook paths, and API keys from diagnostic strings."""
     if text is None:
         return ""
     result = str(text)
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
+    for env_key in _ENV_SECRET_KEYS:
+        secret_val = os.getenv(env_key, "").strip()
+        if len(secret_val) >= 8 and secret_val in result:
+            result = result.replace(secret_val, "[REDACTED]")
     return result
 
 
 def is_testing_mode() -> bool:
     """Check if execution is under automated test harness."""
-    return (
-        os.getenv("TESTING", "").lower() in ("1", "true", "yes")
-        or "pytest" in sys.modules
-        or any("test" in arg for arg in sys.argv)
-    )
+    from config import detect_testing_mode
+
+    return detect_testing_mode()
 
 
 # In-memory alert capture for test assertions

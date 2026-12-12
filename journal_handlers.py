@@ -29,7 +29,7 @@ from database import (
     User,
     async_session_maker,
 )
-from handlers import check_and_request_ai_disclaimer, check_paid_access, send_smart_content
+from handlers import check_and_request_ai_disclaimer, check_paid_access, has_paid_access_silent, send_smart_content
 from crisis_safety import crisis_was_detected_in_turn, send_crisis_contacts_if_active
 from journal_keyboards import (
     journal_completed_today_keyboard,
@@ -534,6 +534,120 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
     async with lock:
         if await state.get_state() != JournalStates.quick_note_input.state:
             return
+
+        # 1. MANDATORY: Crisis marker detection ALWAYS precedes any paywall / paid access check!
+        from ai_integration import _apply_crisis_marker_protection, schedule_automation_events
+        from crisis_safety import (
+            _is_crisis_update_duplicate,
+            _mark_crisis_update_handled,
+            find_crisis_marker,
+            get_crisis_marker_settings,
+        )
+
+        msg_id = getattr(message, "message_id", None)
+        matched_crisis_phrase: str | None = None
+        async with async_session_maker() as crisis_check_session:
+            _, marker_enabled, markers = await get_crisis_marker_settings(crisis_check_session)
+            if marker_enabled:
+                matched_crisis_phrase = find_crisis_marker(text, markers)
+
+        if matched_crisis_phrase:
+            if _is_crisis_update_duplicate(message.chat.id, msg_id):
+                await state.clear()
+                return
+
+            data = await state.get_data()
+            operation_key = data.get("quick_note_operation_key")
+            saved_note_id: int | None = None
+
+            # Step 1a: Commit crisis flag & schedule authorized alert FIRST (never rolled back by paywall/note issues)
+            async with async_session_maker() as crisis_session:
+                user_row = await crisis_session.get(User, user_id)
+                if user_row is None:
+                    user_row = User(
+                        id=user_id,
+                        username=getattr(message.from_user, "username", None),
+                        first_name=getattr(message.from_user, "first_name", None) or "Пользователь",
+                        name=getattr(message.from_user, "first_name", None) or "Пользователь",
+                    )
+                    crisis_session.add(user_row)
+                    await crisis_session.flush()
+
+                crisis_was_detected_in_turn(user_id)
+                newly_matched = await _apply_crisis_marker_protection(
+                    crisis_session,
+                    user_id=user_id,
+                    user_text=text,
+                    bot=bot,
+                    dialogue_id=1,
+                    scope="topic",
+                    topic_slug="journal_note",
+                    alert_metadata={"journal": "quick_note"},
+                )
+                crisis_was_detected_in_turn(user_id)
+                await crisis_session.commit()
+                if not newly_matched and bot is not None:
+                    # Episode already active: dispatch idempotently (deduped if delivered, retries if failed)
+                    schedule_automation_events(
+                        bot,
+                        user_id=user_id,
+                        dialogue_id=1,
+                        scope="topic",
+                        topic_slug="journal_note",
+                        events=("crisis_detected",),
+                        metadata={
+                            "journal": "quick_note",
+                            "user_text": text,
+                            "crisis_marker": matched_crisis_phrase,
+                        },
+                    )
+
+            # Step 1b: Preserve note durability ONLY for users with valid paid access (silent check: zero paywall!)
+            if operation_key:
+                async with async_session_maker() as note_session:
+                    if await has_paid_access_silent(note_session, user_id, topic_slug="journal"):
+                        existing = await note_session.scalar(
+                            select(QuickNote).where(QuickNote.operation_key == operation_key)
+                        )
+                        if existing is None:
+                            note_obj = QuickNote(
+                                user_id=user_id,
+                                text=text,
+                                operation_key=operation_key,
+                            )
+                            note_session.add(note_obj)
+                            if await has_paid_access_silent(note_session, user_id, topic_slug="journal"):
+                                try:
+                                    await note_session.commit()
+                                    existing = note_obj
+                                except IntegrityError:
+                                    await note_session.rollback()
+                                    existing = await note_session.scalar(
+                                        select(QuickNote).where(QuickNote.operation_key == operation_key)
+                                    )
+                            else:
+                                await note_session.rollback()
+                        if existing is not None:
+                            saved_note_id = existing.id
+
+            await state.clear()
+            if saved_note_id is not None:
+                await message.answer(
+                    "✅ Запись сохранена.",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            delivered = await send_crisis_contacts_if_active(
+                bot,
+                user_id,
+                message.chat.id,
+                allow_repeat_response=True,
+            )
+            if delivered:
+                _mark_crisis_update_handled(message.chat.id, msg_id)
+            return
+
+        # 2. Non-crisis quick note: standard paid access & durability flow
         if not await check_paid_access(message, bot, topic_slug="journal"):
             await state.clear()
             return
@@ -543,7 +657,6 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
             await state.clear()
             return
 
-        crisis_triggered_now = False
         async with async_session_maker() as session:
             existing = await session.scalar(
                 select(QuickNote).where(QuickNote.operation_key == operation_key)
@@ -571,29 +684,6 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
                         raise
             note_id = existing.id
 
-            # Mandatory immediate crisis marker check upon saving, independent of AI button
-            from ai_integration import _apply_crisis_marker_protection
-            from crisis_safety import find_crisis_marker, get_crisis_marker_settings
-
-            crisis_was_detected_in_turn(user_id)
-            matched_marker = await _apply_crisis_marker_protection(
-                session,
-                user_id=user_id,
-                user_text=text,
-                bot=bot,
-                dialogue_id=1,
-                scope="topic",
-                topic_slug="journal_note",
-                alert_metadata={"journal": "quick_note", "quick_note_id": note_id},
-            )
-            crisis_triggered_now = crisis_was_detected_in_turn(user_id) or bool(matched_marker)
-            if not crisis_triggered_now:
-                _, marker_enabled, markers = await get_crisis_marker_settings(session)
-                if marker_enabled and find_crisis_marker(text, markers):
-                    user_row = await session.get(User, user_id)
-                    if user_row and user_row.crisis_detected_at:
-                        crisis_triggered_now = True
-
         page = data.get("quick_note_page", 0)
         await state.clear()
         await message.answer(
@@ -601,8 +691,6 @@ async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> 
             parse_mode="HTML",
             reply_markup=quick_note_saved_keyboard(note_id, page),
         )
-        if crisis_triggered_now:
-            await send_crisis_contacts_if_active(bot, user_id, message.chat.id)
 
 
 async def run_quick_note_ai_analysis(
@@ -1311,6 +1399,22 @@ async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> 
 
     if not answer_text:
         await message.answer("Пожалуйста, напиши свой ответ текстом.")
+        return
+
+    from crisis_safety import handle_incoming_crisis_message
+    if await handle_incoming_crisis_message(
+        bot,
+        user_id=user_id,
+        chat_id=chat_id,
+        user_text=answer_text,
+        state=state,
+        scope="main",
+        topic_slug="journal",
+        dialogue_id=1,
+        alert_metadata={"journal": "daily_answer"},
+        from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
+    ):
         return
 
     data = await state.get_data()

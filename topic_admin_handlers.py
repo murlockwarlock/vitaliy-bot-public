@@ -641,3 +641,8 @@ async def save_summary_prompt(message: Message, state: FSMContext):
         markup = _cfg_menu_keyboard(cfg)
     await state.clear()
     await message.answer("✅ Промпт итогов сохранен!\n\n" + text, reply_markup=markup, parse_mode="HTML")
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

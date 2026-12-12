@@ -5,11 +5,15 @@ from enum import Enum
 from functools import wraps
 from typing import Any
 
+from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery
 
 from config import OWNER_IDS
 import database
 from database import User
+from logging_config import get_logger, get_trace_id
+
+_rbac_logger = get_logger("admin_rbac")
 
 
 class AdminRole(str, Enum):
@@ -129,6 +133,13 @@ async def require_permission(
     role = await get_admin_role(user_id)
     if role is not None and role_has_permission(role, permission):
         return True
+    _rbac_logger.warning(
+        "admin_access_denied user_id=%s role=%s required=%s trace_id=%s",
+        user_id,
+        role.value if role else "none",
+        AdminPermission(permission).value,
+        get_trace_id() or "-",
+    )
     message = denial_message or "⛔️ Доступ запрещён."
     await _deny_event(event, clear_state=state, message=message)
     return False
@@ -532,18 +543,43 @@ async def _required_permission_for_event(event: Any, state: Any = None) -> Admin
     if required is not None:
         return required
 
-    text = getattr(event, "text", None)
+    text = getattr(event, "text", None) or getattr(event, "caption", None)
     if isinstance(text, str):
-        parts = text.split(maxsplit=1)
-        command = parts[0] if parts else ""
+        parts = text.strip().split(maxsplit=1)
+        raw_cmd = parts[0] if parts else ""
+        command = raw_cmd.split("@", 1)[0].lower() if raw_cmd.startswith("/") else ""
         if command == "/admin":
             return AdminPermission.PANEL
-        if command == "/help":
+        if command in {"/help", "/image", "/edit"}:
             return AdminPermission.SYSTEM
+        if command == "/test":
+            return AdminPermission.CONTENT
 
     if state is not None:
         return permission_for_state(await state.get_state())
     return None
+
+
+class AdminRouterGuardMiddleware(BaseMiddleware):
+    """Router-level outer middleware enforcing RBAC and clearing admin FSM on denial."""
+
+    async def __call__(self, handler, event, data):
+        state = data.get("state")
+        required = await _required_permission_for_event(event, state)
+        if required is not None and not await require_permission(event, required, state=state):
+            return None
+        return await handler(event, data)
+
+
+def install_admin_router_guards(router: Any) -> None:
+    """Attach AdminRouterGuardMiddleware to an admin router's message and callback observers."""
+    if getattr(router, "_admin_router_guard_installed", False):
+        return
+    guard = AdminRouterGuardMiddleware()
+    for observer in (getattr(router, "callback_query", None), getattr(router, "message", None)):
+        if observer is not None and hasattr(observer, "outer_middleware"):
+            observer.outer_middleware(guard)
+    router._admin_router_guard_installed = True
 
 
 def guard_admin_handler(callback):

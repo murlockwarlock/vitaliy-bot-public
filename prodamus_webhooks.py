@@ -1934,8 +1934,19 @@ async def _process_successful_payment(
             log.error("Prodamus: не удалось уведомить пользователя %s: %s", user_id, exc)
 
         if ref_notif:
+            from subscription_notifications import automatic_send_allowed
             try:
-                await bot.send_message(ref_notif["referrer_id"], ref_notif["text"], parse_mode="HTML")
+                async with async_session_maker() as ref_session:
+                    can_notify_ref = await automatic_send_allowed(
+                        ref_session, ref_notif["referrer_id"], "referral_payment_reward"
+                    )
+                if can_notify_ref:
+                    await bot.send_message(ref_notif["referrer_id"], ref_notif["text"], parse_mode="HTML")
+                else:
+                    log.info(
+                        "Prodamus: подавлено реферальное уведомление для %s (automatic_send_allowed=False)",
+                        ref_notif["referrer_id"],
+                    )
             except Exception as exc:
                 log.error("Prodamus: не удалось уведомить реферера %s: %s", ref_notif["referrer_id"], exc)
 

@@ -531,7 +531,8 @@ class Item15ChatMessagesE2ETests(unittest.IsolatedAsyncioTestCase):
         msg1_text = "Первое сообщение: устал на работе и плохо сплю."
         msg2_text = "Второе сообщение через 20 секунд: ещё сильно тревожусь перед встречами."
 
-        with patch("time_utils.msk_now", side_effect=lambda: clock[0]), \
+        with patch.dict(os.environ, {"AI_LOG_CAPTURE_CONTENT": "1"}), \
+             patch("time_utils.msk_now", side_effect=lambda: clock[0]), \
              patch("handlers.msk_now", side_effect=lambda: clock[0]), \
              patch("ai_dialogue_service.msk_now", side_effect=lambda: clock[0]), \
              patch.object(ai_integration, "_generate_chat_response", side_effect=fake_generate):

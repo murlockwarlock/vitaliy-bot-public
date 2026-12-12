@@ -1164,3 +1164,8 @@ async def admin_followup_test(callback: CallbackQuery, state: FSMContext | None 
                 await callback.answer(f"❌ Ошибка отправки: {err}", show_alert=True)
         else:
             await callback.answer("Бот недоступен.", show_alert=True)
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

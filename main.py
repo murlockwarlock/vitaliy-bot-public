@@ -9,7 +9,8 @@ from config import BOT_TOKEN, OWNER_IDS
 from funnel import router as funnel_router, process_funnel_followups
 from landing_webhook import run_landing_webhook_server
 from logging_config import setup_logging, get_logger
-from handlers import payment_events_router, router, UserActivityMiddleware
+from crisis_safety import CrisisSafetyMiddleware
+from handlers import payment_events_router, router, TraceContextMiddleware, UserActivityMiddleware
 from journal_handlers import router as journal_router
 from journal_admin_handlers import router as journal_admin_router
 from test_system_handlers import router as test_system_router
@@ -80,8 +81,13 @@ async def main():
     from ai_logs_admin import router as ai_logs_admin_router
     from automation_admin import router as automation_admin_router
     dp = create_payment_durable_dispatcher(storage=MemoryStorage())
+    trace_middleware = TraceContextMiddleware()
+    crisis_middleware = CrisisSafetyMiddleware()
     activity_middleware = UserActivityMiddleware()
+    dp.message.outer_middleware(trace_middleware)
+    dp.message.outer_middleware(crisis_middleware)
     dp.message.outer_middleware(activity_middleware)
+    dp.callback_query.outer_middleware(trace_middleware)
     dp.callback_query.outer_middleware(activity_middleware)
     # Payment events (pre_checkout_query & successful_payment) MUST be included FIRST
     # so no FSM state handler in any router can ever swallow a real paid update!

@@ -1588,3 +1588,8 @@ async def start_test_set_preview(callback: CallbackQuery, state: FSMContext, bot
     )
     if not ok:
         await callback.message.answer("⚠️ Не удалось запустить тестовый прогон. Проверьте, загружены ли вопросы.")
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

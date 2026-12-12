@@ -44,13 +44,14 @@ from ai_dialogue_service import (
     get_user_chat_lock,
     release_telegram_message_claim,
 )
-from ai_integration import get_ai_response_for_topic
+from ai_integration import get_ai_response_for_topic, is_ai_error_response
 from automation_events import schedule_automation_events
 from crisis_safety import (
     automatic_send_allowed,
     crisis_contacts_keyboard as safety_crisis_contacts_keyboard,
     crisis_was_detected_in_turn,
     get_crisis_contacts_text,
+    handle_incoming_crisis_message,
     is_crisis_active,
     mark_crisis_detected,
     send_crisis_contacts_if_active,
@@ -584,13 +585,14 @@ def _payload_preview(payload: str | None, limit: int = 240) -> str:
 
 
 def log_funnel_event(user_id: int, stage: str, event_type: str, meditation_id: int | None = None, payload: str | None = None):
+    payload_chars = len(payload) if payload else 0
     funnel_logger.info(
-        "event=%s user_id=%s stage=%s meditation_id=%s payload=%s",
+        "event=%s user_id=%s stage=%s meditation_id=%s payload_chars=%s",
         event_type,
         user_id,
         stage,
         meditation_id if meditation_id is not None else "-",
-        _payload_preview(payload),
+        payload_chars,
     )
 
 
@@ -1276,6 +1278,8 @@ async def show_post_analysis_prompt(target, bot=None):
 
 
 async def show_vitaly_method(target, bot=None):
+    if await _guard_crisis_commercial_path(target, bot):
+        return
     async with async_session_maker() as session:
         funnel_state = await get_or_create_funnel_state(session, target.from_user.id)
         await set_stage(session, funnel_state, "vitaly_method", active=True, reminder_enabled=True, ai_reply=funnel_state.last_ai_reply)
@@ -1314,6 +1318,8 @@ async def show_strategy_sales(target, bot=None):
 
 
 async def show_strategy_faq(target, bot=None):
+    if await _guard_crisis_commercial_path(target, bot):
+        return
     async with async_session_maker() as session:
         funnel_state = await get_or_create_funnel_state(session, target.from_user.id)
         await set_stage(session, funnel_state, "strategy_faq", active=True, reminder_enabled=True, ai_reply=funnel_state.last_ai_reply)
@@ -2055,16 +2061,6 @@ async def render_funnel_analysis(
         await send_safe_response(chat_id, parsed.reply, bot, analysis_markup)
         return
 
-    if crisis_detected_now:
-        await send_safe_response(chat_id, parsed.reply, bot, None)
-        await send_safe_response(
-            chat_id,
-            await get_crisis_contacts_text(),
-            bot,
-            crisis_markup,
-        )
-        return
-
     await send_safe_response(
         chat_id,
         parsed.reply,
@@ -2187,6 +2183,8 @@ async def resume_funnel_objection_after_disclaimer(callback, state: FSMContext, 
 
 
 async def start_strategy_session(target, state: FSMContext, bot=None, *, origin: str = "main"):
+    if await _guard_crisis_commercial_path(target, bot, state=state):
+        return
     user_id = target.from_user.id
 
     async with async_session_maker() as session:
@@ -2241,6 +2239,8 @@ async def open_landing(
 
 
 async def start_objection_dialogue(target, state: FSMContext, bot=None):
+    if await _guard_crisis_commercial_path(target, bot, state=state):
+        return
     user_id = target.from_user.id
 
     async with async_session_maker() as session:
@@ -2310,6 +2310,20 @@ async def _handle_funnel_dialogue_message(
     persisted = False
     try:
         async with get_user_chat_lock(user_id):
+            if await handle_incoming_crisis_message(
+                getattr(message, "bot", None),
+                user_id=user_id,
+                chat_id=chat_id,
+                user_text=combined_text,
+                state=state,
+                scope="funnel",
+                topic_slug=topic_slug,
+                dialogue_id=1,
+                alert_metadata={"entry": scope},
+                from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
+            ):
+                return
             data = await state.get_data() if state else {}
             dialogue_id = data.get(state_dialogue_key)
             if not dialogue_id:
@@ -2392,11 +2406,25 @@ async def _handle_funnel_dialogue_message(
                     message.from_user.first_name or "Пользователь",
                     **ai_kwargs,
                 )
+            except Exception:
+                if crisis_was_detected_in_turn(user_id):
+                    await send_crisis_contacts_if_active(getattr(message, "bot", None), user_id, chat_id)
+                raise
             finally:
                 try:
                     await wait_msg.delete()
                 except Exception as exc:
                     logger.warning("Failed to delete %s wait message for user_id=%s: %s", wait_label, user_id, exc)
+
+            if not response or is_ai_error_response(response):
+                if crisis_was_detected_in_turn(user_id):
+                    await send_crisis_contacts_if_active(getattr(message, "bot", None), user_id, chat_id)
+                err_user_msg = (
+                    getattr(response, "user_message", None)
+                    or "⚠️ Не удалось получить ответ — произошёл временный сбой сервиса. Попробуй позже."
+                )
+                await message.answer(err_user_msg)
+                return
 
             async with async_session_maker() as session:
                 funnel_state = await get_or_create_funnel_state(session, user_id)
@@ -2475,10 +2503,29 @@ async def handle_objection_message(
 
 @router.message(ProfileStates.waiting_name, ~F.text.startswith("/"))
 async def profile_name_handler(message: Message, state: FSMContext):
+    raw_name = (message.text or "").strip()
+    if await handle_incoming_crisis_message(
+        getattr(message, "bot", None),
+        user_id=message.from_user.id,
+        chat_id=message.chat.id if getattr(message, "chat", None) else message.from_user.id,
+        user_text=raw_name,
+        state=state,
+        scope="main",
+        alert_metadata={"entry": "profile_name"},
+        from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
+    ):
+        return
+    clean_name = re.sub(r"</?\s*DATA\b[^>]*>|\[/?\s*DATA\b[^\]]*\]", " ", raw_name, flags=re.IGNORECASE)
+    clean_name = " ".join(re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", clean_name).split()).strip()[:60]
+    if not clean_name:
+        await message.answer("Пожалуйста, напиши корректное имя (до 60 символов).")
+        return
     async with async_session_maker() as session:
         user = await session.get(User, message.from_user.id)
-        user.name = message.text.strip()
-        await session.commit()
+        if user:
+            user.name = clean_name
+            await session.commit()
 
     await state.set_state(ProfileStates.waiting_gender)
     await message.answer("Укажи пол:", reply_markup=kb.gender_selection_keyboard())
@@ -2617,6 +2664,21 @@ async def funnel_reflection_message(message: Message, state: FSMContext):
     persisted = False
     try:
         async with get_user_chat_lock(user_id):
+            chat_id = message.chat.id if hasattr(message, "chat") and message.chat else user_id
+            if await handle_incoming_crisis_message(
+                getattr(message, "bot", None),
+                user_id=user_id,
+                chat_id=chat_id,
+                user_text=message.text,
+                state=state,
+                scope="funnel",
+                topic_slug="funnel_demo",
+                dialogue_id=1,
+                alert_metadata={"entry": "funnel_reflection"},
+                from_user=message.from_user,
+                message_id=getattr(message, "message_id", None),
+            ):
+                return
             if state is not None and hasattr(state, "get_state"):
                 try:
                     cur_state = await state.get_state()
@@ -2859,6 +2921,20 @@ async def funnel_to_main(callback: CallbackQuery, state: FSMContext):
 
 @router.message(FunnelStates.post_analysis, F.text, ~F.text.startswith("/"))
 async def post_analysis_message(message: Message, state: FSMContext):
+    if await handle_incoming_crisis_message(
+        getattr(message, "bot", None),
+        user_id=message.from_user.id,
+        chat_id=message.chat.id if getattr(message, "chat", None) else message.from_user.id,
+        user_text=message.text,
+        state=state,
+        scope="funnel",
+        topic_slug="funnel_demo",
+        dialogue_id=1,
+        alert_metadata={"entry": "post_analysis"},
+        from_user=message.from_user,
+        message_id=getattr(message, "message_id", None),
+    ):
+        return
     if await _guard_crisis_commercial_path(message, state=state):
         return
     await message.answer("Выбери другую практику или вернись в главное меню.", reply_markup=await configured_analysis_keyboard())

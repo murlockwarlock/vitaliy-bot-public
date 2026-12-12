@@ -477,6 +477,29 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
                 AutomationActionExecution.status == "delivered",
             )
         ) or 0
+        failed_execs = await session.scalar(
+            select(func.count(AutomationActionExecution.id)).where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.status == "failed",
+            )
+        ) or 0
+        partial_execs = await session.scalar(
+            select(func.count(AutomationActionExecution.id)).where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.status == "delivered",
+                AutomationActionExecution.error_message.is_not(None),
+                AutomationActionExecution.error_message.like("partial_delivery_failed:%"),
+            )
+        ) or 0
+        last_error_msg = await session.scalar(
+            select(AutomationActionExecution.error_message)
+            .where(
+                AutomationActionExecution.handler_id == handler_id,
+                AutomationActionExecution.error_message.is_not(None),
+            )
+            .order_by(AutomationActionExecution.id.desc())
+            .limit(1)
+        )
 
     status_str = "✅ Активен" if handler.is_active else "⏸ На паузе"
     toggle_label = "⏸ Приостановить" if handler.is_active else "✅ Включить"
@@ -495,11 +518,19 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
         "send_user_message": "Отправить сообщение пользователю",
         "set_metadata": "Обновить метаданные диалога",
     }.get(handler.action_type, handler.action_type)
+    from automation_events import SAFETY_ALERT_EVENTS
+    is_safety_handler = (handler.event_name or "").strip().lower() in SAFETY_ALERT_EVENTS
     if handler.recipient_ids_json is None:
-        recipient_desc = "Все администраторы"
+        recipient_desc = (
+            "⚠️ не выбраны (алерты безопасности не рассылаются без получателей)"
+            if is_safety_handler
+            else "Все администраторы"
+        )
     else:
         recipient_ids = sorted(_parse_recipient_input(handler.recipient_ids_json))
-        recipient_desc = ", ".join(str(item) for item in recipient_ids) if recipient_ids else "не выбраны"
+        recipient_desc = ", ".join(str(item) for item in recipient_ids) if recipient_ids else (
+            "⚠️ не выбраны (уведомления не будут доставляться)" if is_safety_handler else "не выбраны"
+        )
 
     try:
         payload_data = json.loads(handler.action_payload_json or "{}")
@@ -508,6 +539,16 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
     payload_text = payload_data.get("text") if isinstance(payload_data, dict) else None
     payload_desc = html.escape(str(payload_text)) if payload_text else "Дополнительные настройки действия сохранены."
 
+    from error_reporting import sanitize_secret_values
+
+    stats_parts = [f"доставлено: {delivered_execs}", f"ошибок: {failed_execs}"]
+    if partial_execs:
+        stats_parts.append(f"частично: {partial_execs}")
+    last_error_line = ""
+    if last_error_msg:
+        safe_err = sanitize_secret_values(str(last_error_msg))[:220]
+        last_error_line = f"<b>Последняя ошибка доставки:</b> <code>{html.escape(safe_err)}</code>\n"
+
     text = (
         f"⚡ <b>Обработчик: {html.escape(handler.name)}</b>\n\n"
         f"<b>Статус:</b> {status_str}\n"
@@ -515,7 +556,8 @@ async def _show_handler_card(event: Message | CallbackQuery, handler_id: int):
         f"<b>Условие срабатывания:</b> {trigger_desc}\n"
         f"<b>Действие:</b> {action_label}\n"
         f"<b>Получатели:</b> <code>{html.escape(recipient_desc)}</code>\n"
-        f"<b>Срабатываний:</b> {total_execs} (доставлено: {delivered_execs})\n\n"
+        f"<b>Срабатываний:</b> {total_execs} ({', '.join(stats_parts)})\n"
+        f"{last_error_line}\n"
         f"<b>Текст действия:</b>\n{payload_desc}"
     )
 
@@ -983,7 +1025,11 @@ async def process_handler_action_text_input(message: Message, state: FSMContext)
         hid = handler.id
 
     await state.clear()
-    await message.answer(f"✅ Обработчик «{html.escape(name)}» успешно создан и активирован!")
+    await message.answer(
+        f"✅ Обработчик «{html.escape(name)}» создан и активирован!\n"
+        f"⚠️ Не забудьте назначить уполномоченных получателей в карточке ниже — без них уведомления безопасности не отправляются.",
+        parse_mode="HTML",
+    )
     await _show_handler_card(message, hid)
 
 
@@ -1021,6 +1067,20 @@ async def admin_automation_stage_stats(callback: CallbackQuery):
             )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Меню автоматизаций", callback_data="automation_menu")]])
+    rendered_stats = "\n".join(text_lines)
+    if len(rendered_stats) > 3900:
+        from admin_html_preview import truncate_html_preview
+
+        rendered_stats = truncate_html_preview(
+            rendered_stats,
+            max_length=3900,
+            suffix="\n\n<i>... (список этапов усечён под лимит Telegram)</i>",
+        )
     if callback.message:
-        await callback.message.edit_text("\n".join(text_lines), reply_markup=kb, parse_mode="HTML")
+        await callback.message.edit_text(rendered_stats, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

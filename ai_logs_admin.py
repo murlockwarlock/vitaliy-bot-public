@@ -18,13 +18,20 @@ from sqlalchemy import func, or_, select
 import keyboards as kb
 from ai_logs import (
     AILog,
+    REDACTED_PRIVATE_CONTENT_NOTICE,
     ai_log_context_label,
     build_ai_attempt_txt_file,
     format_msk,
+    format_safe_metadata_token,
+    sanitize_diagnostics_allowlist,
 )
 from admin_html_preview import truncate_html_preview
 from admin_roles import AdminPermission, user_has_permission
 from database import User, async_session_maker
+from error_reporting import sanitize_secret_values
+
+MAX_EXPORT_AI_LOGS = 500
+MAX_EXPORT_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
 
 
 def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
@@ -255,11 +262,17 @@ async def show_ai_log_detail(
         if u and getattr(u, "name", None):
             identity_lines.append(f"💬 <b>Имя для общения:</b> {html.escape(u.name)}")
 
+    actor_id = getattr(getattr(event, "from_user", None), "id", None)
+    can_view_private_content = bool(actor_id and await is_system_admin_actor(actor_id))
+
     lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms else "не измерялось"
     dt_str = format_msk(log_entry.created_at, "%d-%m-%Y %H:%M:%S МСК")
     log_type = getattr(log_entry, "request_type", "chat") or "chat"
-    request_preview = log_entry.request_payload or "не зафиксирован"
-    prompt_plain = request_preview[:600] + "..." if len(request_preview) > 600 else request_preview
+    if can_view_private_content:
+        request_preview = sanitize_secret_values(log_entry.request_payload or "не зафиксирован")
+        prompt_plain = request_preview[:600] + "..." if len(request_preview) > 600 else request_preview
+    else:
+        prompt_plain = REDACTED_PRIVATE_CONTENT_NOTICE
     prompt_str = html.escape(prompt_plain)
 
     log_status = getattr(log_entry, "status", None) or "success"
@@ -270,16 +283,32 @@ async def show_ai_log_detail(
     group_line = f"🔗 <b>Группа запроса:</b> <code>{group_id}</code>\n" if group_id else ""
 
     if log_status == "error":
-        err_type = log_entry.error_type or "UnknownError"
-        err_msg = log_entry.error_message or "не указано"
-        err_cls = log_entry.error_classification or "не классифицировано"
-        raw_resp_preview = log_entry.provider_response_payload or log_entry.raw_response or "не зафиксирован"
-        if len(raw_resp_preview) > 1000:
-            raw_resp_preview = raw_resp_preview[:1000] + "\n\n[...] (Полный файл скачайте по кнопке ниже)"
+        if can_view_private_content:
+            err_type = log_entry.error_type or "UnknownError"
+            err_msg = sanitize_secret_values(log_entry.error_message or "не указано")
+            err_cls = log_entry.error_classification or "не классифицировано"
+            raw_resp_preview = sanitize_secret_values(
+                log_entry.provider_response_payload or log_entry.raw_response or "не зафиксирован"
+            )
+            if len(raw_resp_preview) > 1000:
+                raw_resp_preview = raw_resp_preview[:1000] + "\n\n[...] (Полный файл скачайте по кнопке ниже)"
+        else:
+            err_type = format_safe_metadata_token(log_entry.error_type, "UnknownError")
+            err_msg = REDACTED_PRIVATE_CONTENT_NOTICE
+            err_cls = format_safe_metadata_token(log_entry.error_classification, "не классифицировано")
+            raw_resp_preview = REDACTED_PRIVATE_CONTENT_NOTICE
 
         diag_info = ""
         if log_entry.diagnostics_json:
-            diag_plain = log_entry.diagnostics_json[:300]
+            if can_view_private_content:
+                diag_plain = sanitize_secret_values(log_entry.diagnostics_json)[:300]
+            else:
+                safe_diag = sanitize_diagnostics_allowlist(log_entry.diagnostics_json)
+                diag_plain = (
+                    json.dumps(safe_diag, ensure_ascii=False)[:300]
+                    if safe_diag
+                    else REDACTED_PRIVATE_CONTENT_NOTICE
+                )
             diag_info = f"🔬 <b>Диагностика:</b>\n<code>{html.escape(diag_plain)}</code>\n\n"
 
         text = (
@@ -303,8 +332,11 @@ async def show_ai_log_detail(
             f"<code>{html.escape(raw_resp_preview)}</code>"
         )
     else:
-        raw_resp = log_entry.raw_response or ""
-        raw_plain = raw_resp[:1200] + "\n\n[...] (Полный сырой файл скачайте по кнопке ниже)" if len(raw_resp) > 1200 else raw_resp
+        if can_view_private_content:
+            raw_resp = sanitize_secret_values(log_entry.raw_response or "")
+            raw_plain = raw_resp[:1200] + "\n\n[...] (Полный сырой файл скачайте по кнопке ниже)" if len(raw_resp) > 1200 else raw_resp
+        else:
+            raw_plain = REDACTED_PRIVATE_CONTENT_NOTICE
         display_raw = html.escape(raw_plain)
 
         text = (
@@ -356,13 +388,20 @@ async def send_ai_log_file(
     if log_entry is None:
         return
 
-    content = build_ai_attempt_txt_file(log_entry)
+    actor_id = getattr(getattr(callback, "from_user", None), "id", None)
+    redact_private = not bool(actor_id and await is_system_admin_actor(actor_id))
+    content = build_ai_attempt_txt_file(log_entry, redact_private_content=redact_private)
     file_bytes = content.encode("utf-8")
     safe_provider = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.provider or "provider")
     safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.model or "model")
     filename = f"ai_log_{log_id}_{safe_provider}_{safe_model}.txt"
     input_file = BufferedInputFile(file_bytes, filename=filename)
-    await callback.message.answer_document(document=input_file, caption=f"📄 Полный сырой лог ИИ #{log_id}")
+    caption = (
+        f"📄 Технический лог ИИ #{log_id} (приватное содержимое скрыто)"
+        if redact_private
+        else f"📄 Полный сырой лог ИИ #{log_id}"
+    )
+    await callback.message.answer_document(document=input_file, caption=caption)
     await callback.answer()
 
 @router.callback_query(F.data.startswith("admin_ai_logs_"))
@@ -477,6 +516,8 @@ async def export_ai_logs_package(callback: CallbackQuery):
     period = parts[4] if len(parts) > 4 and parts[4] in AI_LOG_PERIOD_LABELS else "all"
     request_type = parts[5] if len(parts) > 5 and parts[5] in AI_LOG_TYPE_LABELS else "all"
     status = parts[6] if len(parts) > 6 and parts[6] in AI_LOG_STATUS_LABELS else "all"
+    actor_id = getattr(getattr(callback, "from_user", None), "id", None)
+    redact_private = not bool(actor_id and await is_system_admin_actor(actor_id))
     async with async_session_maker() as session:
         stmt = _apply_ai_log_filters(
             select(AILog).order_by(AILog.created_at.desc()),
@@ -484,19 +525,33 @@ async def export_ai_logs_package(callback: CallbackQuery):
             period=period,
             request_type=request_type,
             status=status,
-        )
-        logs = (await session.execute(stmt)).scalars().all()
-    if not logs:
+        ).limit(MAX_EXPORT_AI_LOGS + 1)
+        fetched_logs = (await session.execute(stmt)).scalars().all()
+    if not fetched_logs:
         await callback.answer("По выбранному фильтру логов нет.", show_alert=True)
         return
 
+    truncated = len(fetched_logs) > MAX_EXPORT_AI_LOGS
+    logs = fetched_logs[:MAX_EXPORT_AI_LOGS]
+
     archive_buffer = io.BytesIO()
+    cumulative_bytes = 0
+    exported_count = 0
     with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         manifest = []
         for log_entry in logs:
             safe_provider = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.provider or "provider")
             filename = f"ai_log_{log_entry.id}_{safe_provider}.txt"
-            archive.writestr(filename, build_ai_attempt_txt_file(log_entry))
+            txt_payload = build_ai_attempt_txt_file(log_entry, redact_private_content=redact_private)
+            encoded_len = len(txt_payload.encode("utf-8"))
+            if cumulative_bytes + encoded_len > MAX_EXPORT_UNCOMPRESSED_BYTES and exported_count > 0:
+                truncated = True
+                break
+            cumulative_bytes += encoded_len
+            exported_count += 1
+            archive.writestr(filename, txt_payload)
+            raw_err_type = getattr(log_entry, "error_type", None)
+            raw_err_cls = getattr(log_entry, "error_classification", None)
             manifest_entry = {
                 "id": log_entry.id,
                 "status": getattr(log_entry, "status", None) or "success",
@@ -509,18 +564,38 @@ async def export_ai_logs_package(callback: CallbackQuery):
                 "provider": log_entry.provider,
                 "model": log_entry.model,
                 "latency_ms": log_entry.latency_ms,
-                "error_type": getattr(log_entry, "error_type", None),
-                "error_classification": getattr(log_entry, "error_classification", None),
+                "error_type": format_safe_metadata_token(raw_err_type, None) if redact_private else raw_err_type,
+                "error_classification": format_safe_metadata_token(raw_err_cls, None) if redact_private else raw_err_cls,
                 "http_status": getattr(log_entry, "http_status", None),
+                "private_content_redacted": redact_private,
                 "file": filename,
             }
-            try:
-                diagnostics = json.loads(getattr(log_entry, "diagnostics_json", None) or "{}")
-            except (TypeError, ValueError):
-                diagnostics = {}
-            if isinstance(diagnostics, dict):
+            if redact_private:
+                diagnostics = sanitize_diagnostics_allowlist(getattr(log_entry, "diagnostics_json", None))
                 manifest_entry["provider_code"] = diagnostics.get("provider_code")
-                manifest_entry["provider_message"] = diagnostics.get("provider_message")
+                if "trace_id" in diagnostics:
+                    manifest_entry["trace_id"] = diagnostics["trace_id"]
+                if "usage" in diagnostics:
+                    manifest_entry["usage"] = diagnostics["usage"]
+                if "cost_usd" in diagnostics:
+                    manifest_entry["cost_usd"] = diagnostics["cost_usd"]
+            else:
+                try:
+                    diagnostics = json.loads(getattr(log_entry, "diagnostics_json", None) or "{}")
+                except (TypeError, ValueError):
+                    diagnostics = {}
+                if isinstance(diagnostics, dict):
+                    manifest_entry["provider_code"] = diagnostics.get("provider_code")
+                    raw_prov_msg = diagnostics.get("provider_message")
+                    manifest_entry["provider_message"] = (
+                        sanitize_secret_values(raw_prov_msg) if raw_prov_msg is not None else None
+                    )
+                    if "trace_id" in diagnostics:
+                        manifest_entry["trace_id"] = diagnostics.get("trace_id")
+                    if "usage" in diagnostics:
+                        manifest_entry["usage"] = diagnostics.get("usage")
+                    if "cost_usd" in diagnostics:
+                        manifest_entry["cost_usd"] = diagnostics.get("cost_usd")
             manifest.append(manifest_entry)
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
@@ -528,8 +603,15 @@ async def export_ai_logs_package(callback: CallbackQuery):
     user_suffix = f"_user_{filter_user_id}" if filter_user_id else ""
     zip_filename = f"ai_logs_{period}{user_suffix}_{datetime.utcnow():%Y%m%d_%H%M%S}.zip"
     input_file = BufferedInputFile(archive_buffer.getvalue(), filename=zip_filename)
+    trunc_note = " (урезано по лимиту выгрузки)" if truncated else ""
+    privacy_note = " • приватное содержимое скрыто" if redact_private else ""
     await callback.message.answer_document(
         document=input_file,
-        caption=f"📦 Логи ИИ: {len(logs)} шт., период — {AI_LOG_PERIOD_LABELS[period]}",
+        caption=f"📦 Логи ИИ: {exported_count} шт.{trunc_note}, период — {AI_LOG_PERIOD_LABELS[period]}{privacy_note}",
     )
     await callback.answer()
+
+
+from admin_roles import install_admin_router_guards as _install_admin_router_guards
+
+_install_admin_router_guards(router)

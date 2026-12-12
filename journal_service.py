@@ -850,8 +850,8 @@ def parse_journal_daily_summary_response(raw_text: str) -> dict[str, Any]:
             "metadata_json": "{}",
         }
 
-    # 1. Extract metadata block
-    meta_match = re.search(r"\[\[METADATA_JSON\]\]\s*(.*?)(?=\[\[|\Z)", raw_text, re.DOTALL)
+    # 1. Extract metadata block (case-insensitive to prevent lowercase [[metadata_json]] leaks)
+    meta_match = re.search(r"\[\[METADATA_JSON\]\]\s*(.*?)(?=\[\[|\Z)", raw_text, re.DOTALL | re.IGNORECASE)
     metadata_str = "{}"
     if meta_match:
         raw_json = meta_match.group(1).strip()
@@ -884,12 +884,17 @@ def parse_journal_daily_summary_response(raw_text: str) -> dict[str, Any]:
             metadata_str = "{}"
 
     # 2. Strip metadata block completely from visible text to prevent leakage
-    text_without_meta = re.sub(r"\[\[METADATA_JSON\]\]\s*.*?(?=\[\[|\Z)", "", raw_text, flags=re.DOTALL).strip()
+    text_without_meta = re.sub(
+        r"\[\[METADATA_JSON\]\]\s*.*?(?=\[\[|\Z)",
+        "",
+        raw_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    ).strip()
 
     # 3. Parse visible sections independently from text_without_meta
-    summary_match = re.search(r"\[\[SUMMARY\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL)
-    encouraging_match = re.search(r"\[\[ENCOURAGING\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL)
-    focus_match = re.search(r"\[\[FOCUS\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL)
+    summary_match = re.search(r"\[\[SUMMARY\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL | re.IGNORECASE)
+    encouraging_match = re.search(r"\[\[ENCOURAGING\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL | re.IGNORECASE)
+    focus_match = re.search(r"\[\[FOCUS\]\]\s*(.*?)(?=\[\[|\Z)", text_without_meta, re.DOTALL | re.IGNORECASE)
 
     summary_text = summary_match.group(1).strip() if summary_match else ""
     encouraging = encouraging_match.group(1).strip() if encouraging_match else None
@@ -915,9 +920,10 @@ def parse_journal_daily_summary_response(raw_text: str) -> dict[str, Any]:
             # No tags at all: entire non-metadata text is the summary
             summary_text = text_without_meta.strip()
 
-    # Absolute guarantee: no raw metadata markers or JSON in summary_text
-    if "[[METADATA_JSON]]" in summary_text:
-        summary_text = summary_text.split("[[METADATA_JSON]]")[0].strip()
+    # Absolute guarantee: no raw metadata markers or JSON in summary_text (case-insensitive)
+    meta_leak_match = re.search(r"\[\[METADATA_JSON\]\]", summary_text, re.IGNORECASE)
+    if meta_leak_match:
+        summary_text = summary_text[:meta_leak_match.start()].strip()
 
     return {
         "summary_text": summary_text,

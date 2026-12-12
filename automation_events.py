@@ -7,10 +7,12 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from admin_html_preview import truncate_html_preview
 from automation_engine import (
     AutomationActionExecution,
     AutomationConversationState,
@@ -19,6 +21,9 @@ from automation_engine import (
 )
 from config import IS_TESTING
 from database import Topic, User, async_session_maker, get_all_admin_ids
+from error_reporting import sanitize_secret_values
+from logging_config import get_trace_id
+from md_utils import strip_telegram_html
 from time_utils import msk_now
 
 logger = logging.getLogger("automation_events")
@@ -30,6 +35,10 @@ SAFETY_ALERT_EVENTS = {
     "offer_requested",
     "signup_clicked",
 }
+ALERT_USER_TEXT_MAX_CHARS = 1000
+ALERT_MESSAGE_MAX_CHARS = 4000
+ALERT_DELIVERY_MAX_ATTEMPTS = 3
+_FUNNEL_CRISIS_TOPICS = {"funnel_demo", "strategy_session", "strategy_objections"}
 _pending_automation_tasks: set[asyncio.Task] = set()
 _pending_test_automation_jobs: list[tuple[Bot, dict[str, Any]]] = []
 
@@ -55,11 +64,103 @@ def _parse_recipient_ids(value: Any) -> set[int]:
     return result
 
 
+def _truncate_alert_user_text(value: Any, limit: int = ALERT_USER_TEXT_MAX_CHARS) -> str:
+    text = sanitize_secret_values(value or "")
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 16)].rstrip() + " ... [truncated]"
+
+
 def _render_alert_template(template: str, context: dict[str, Any]) -> str:
     rendered = template
     for key, value in context.items():
         rendered = rendered.replace("{" + key + "}", html.escape(str(value or "")))
+    if len(rendered) > ALERT_MESSAGE_MAX_CHARS:
+        rendered = truncate_html_preview(
+            rendered,
+            max_length=ALERT_MESSAGE_MAX_CHARS,
+            suffix="\n... [обрезано под лимит Telegram]",
+        )
     return rendered
+
+
+async def _send_alert_with_bounded_retry(
+    bot: Bot,
+    recipient_id: int,
+    rendered_text: str,
+    *,
+    event_name: str,
+) -> bool:
+    """Send an alert to one authorized recipient with HTML fallback and bounded retries."""
+    plain_text = strip_telegram_html(rendered_text)[:ALERT_MESSAGE_MAX_CHARS]
+    for attempt in range(1, ALERT_DELIVERY_MAX_ATTEMPTS + 1):
+        try:
+            await bot.send_message(recipient_id, rendered_text, parse_mode="HTML")
+            return True
+        except TelegramForbiddenError as err:
+            logger.info(
+                "Automation alert blocked by recipient=%s event=%s error=%s trace_id=%s",
+                recipient_id,
+                event_name,
+                sanitize_secret_values(err),
+                get_trace_id(),
+            )
+            return False
+        except TelegramBadRequest as err:
+            err_lower = str(err).lower()
+            is_format_error = any(token in err_lower for token in ("parse", "entity", "entities", "tag", "too long"))
+            if not is_format_error:
+                logger.error(
+                    "Automation alert rejected permanently recipient=%s event=%s error=%s trace_id=%s",
+                    recipient_id,
+                    event_name,
+                    sanitize_secret_values(err),
+                    get_trace_id(),
+                )
+                return False
+            logger.warning(
+                "Automation alert HTML rejected recipient=%s event=%s error=%s; falling back to plain text trace_id=%s",
+                recipient_id,
+                event_name,
+                sanitize_secret_values(err),
+                get_trace_id(),
+            )
+            try:
+                await bot.send_message(recipient_id, plain_text, parse_mode=None)
+                return True
+            except Exception as plain_err:
+                logger.error(
+                    "Automation alert plain-text fallback failed recipient=%s event=%s error=%s trace_id=%s",
+                    recipient_id,
+                    event_name,
+                    sanitize_secret_values(plain_err),
+                    get_trace_id(),
+                )
+                return False
+        except TelegramRetryAfter as err:
+            wait_sec = min(max(float(getattr(err, "retry_after", 1) or 1), 0.1), 5.0)
+            logger.warning(
+                "Automation alert rate limited recipient=%s event=%s attempt=%s retry_after=%s trace_id=%s",
+                recipient_id,
+                event_name,
+                attempt,
+                wait_sec,
+                get_trace_id(),
+            )
+            if attempt < ALERT_DELIVERY_MAX_ATTEMPTS:
+                await asyncio.sleep(wait_sec)
+        except Exception as err:
+            logger.error(
+                "Failed to send automation alert to recipient %s event=%s attempt=%s: %s trace_id=%s",
+                recipient_id,
+                event_name,
+                attempt,
+                sanitize_secret_values(err),
+                get_trace_id(),
+            )
+            if attempt < ALERT_DELIVERY_MAX_ATTEMPTS:
+                await asyncio.sleep(0.25 * attempt)
+    return False
 
 
 async def _dispatch_automation_events_in_new_session(bot: Bot, kwargs: dict[str, Any]) -> None:
@@ -157,6 +258,7 @@ async def dispatch_automation_events(
     handlers = (await session.execute(query)).scalars().all()
 
     executed_handler_ids: List[int] = []
+    matched_crisis_handler = False
 
     for handler in handlers:
         if handler.topic_slug and handler.topic_slug != topic_slug:
@@ -175,12 +277,14 @@ async def dispatch_automation_events(
         normalized_matched_event = matched_event.strip().lower()
         event_scope = scope
         event_dialogue_id = dialogue_id
-        if normalized_matched_event == "crisis_detected" and topic_slug == "funnel_demo":
+        if normalized_matched_event == "crisis_detected" and topic_slug in _FUNNEL_CRISIS_TOPICS:
             event_scope = "funnel"
             event_dialogue_id = 1
 
         if handler.scope != 'global' and handler.scope != event_scope:
             continue
+        if normalized_matched_event == "crisis_detected":
+            matched_crisis_handler = True
 
         # Idempotency check via unique execution_key
         event_key = "crisis_detected" if normalized_matched_event == "crisis_detected" else matched_event
@@ -293,6 +397,7 @@ async def dispatch_automation_events(
         # The claim record is committed as 'delivering' BEFORE invoking external side effects.
         # If process crashes after bot.send_message() but before status='delivered' is committed,
         # the stale lease will expire after 300s and recover. This guarantees at-least-once execution.
+        partial_delivery_error: Optional[str] = None
         try:
             if handler.action_type == "send_admin_message":
                 text_template = action_payload.get("text", f"🔔 Автоматизация [{handler.name}]: событие {matched_event} для пользователя {user_id}")
@@ -303,7 +408,8 @@ async def dispatch_automation_events(
                     "scope": event_scope,
                     "username": f"@{user.username}" if user and user.username else "",
                     "first_name": (user.first_name or user.name) if user else "",
-                    "user_text": metadata.get("user_text") or metadata.get("text") or "",
+                    "user_text": _truncate_alert_user_text(metadata.get("user_text") or metadata.get("text") or ""),
+                    "crisis_marker": metadata.get("crisis_marker") or "",
                     "practice": metadata.get("practice") or metadata.get("practice_name") or "",
                     "topic": metadata.get("topic") or topic_name or topic_slug or "",
                     "time": metadata.get("time") or msk_now().strftime("%d.%m.%Y %H:%M:%S"),
@@ -319,25 +425,70 @@ async def dispatch_automation_events(
                         configured_recipients = await get_all_admin_ids()
 
                 if not configured_recipients:
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
+                        logger.critical(
+                            "safety_alert_no_authorized_recipients event=%s handler_id=%s user_id=%s trace_id=%s",
+                            normalized_matched_event,
+                            handler.id,
+                            user_id,
+                            get_trace_id(),
+                        )
                     raise RuntimeError("no_alert_recipients_configured")
+
+                if bot is None:
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
+                        logger.critical(
+                            "safety_alert_bot_unavailable event=%s handler_id=%s user_id=%s trace_id=%s",
+                            normalized_matched_event,
+                            handler.id,
+                            user_id,
+                            get_trace_id(),
+                        )
+                    raise RuntimeError("alert_bot_unavailable")
 
                 delivered_count = 0
                 failed_recipients = []
-                for aid in configured_recipients:
-                    try:
-                        await bot.send_message(aid, rendered_text, parse_mode="HTML")
-                        delivered_count += 1
-                    except Exception as err:
-                        failed_recipients.append(aid)
-                        logger.error("Failed to send automation alert to recipient %s: %s", aid, err)
-                if failed_recipients and delivered_count:
-                    logger.warning(
-                        "Automation alert partially delivered event=%s delivered=%s failed=%s",
-                        matched_event,
-                        delivered_count,
-                        failed_recipients,
+                for aid in sorted(configured_recipients):
+                    sent_ok = await _send_alert_with_bounded_retry(
+                        bot,
+                        aid,
+                        rendered_text,
+                        event_name=matched_event,
                     )
+                    if sent_ok:
+                        delivered_count += 1
+                    else:
+                        failed_recipients.append(aid)
+                if failed_recipients and delivered_count:
+                    partial_delivery_error = f"partial_delivery_failed:{failed_recipients}"
+                    if normalized_matched_event == "crisis_detected":
+                        logger.critical(
+                            "crisis_alert_partial_delivery_failed handler_id=%s user_id=%s delivered=%s failed=%s trace_id=%s",
+                            handler.id,
+                            user_id,
+                            delivered_count,
+                            failed_recipients,
+                            get_trace_id(),
+                        )
+                    else:
+                        logger.warning(
+                            "Automation alert partially delivered event=%s delivered=%s failed=%s trace_id=%s",
+                            matched_event,
+                            delivered_count,
+                            failed_recipients,
+                            get_trace_id(),
+                        )
                 if not delivered_count:
+                    if normalized_matched_event in SAFETY_ALERT_EVENTS:
+                        logger.critical(
+                            "safety_alert_delivery_exhausted event=%s handler_id=%s user_id=%s failed=%s attempts=%s trace_id=%s",
+                            normalized_matched_event,
+                            handler.id,
+                            user_id,
+                            failed_recipients,
+                            ALERT_DELIVERY_MAX_ATTEMPTS,
+                            get_trace_id(),
+                        )
                     raise RuntimeError(f"alert_delivery_failed:{failed_recipients}")
 
             elif handler.action_type == "send_user_message":
@@ -360,7 +511,8 @@ async def dispatch_automation_events(
                             "scope": event_scope,
                             "username": f"@{user.username}" if user and user.username else "",
                             "first_name": (user.first_name or user.name) if user else "",
-                            "user_text": metadata.get("user_text") or metadata.get("text") or "",
+                            "user_text": _truncate_alert_user_text(metadata.get("user_text") or metadata.get("text") or ""),
+                            "crisis_marker": metadata.get("crisis_marker") or "",
                             "practice": metadata.get("practice") or metadata.get("practice_name") or "",
                             "topic": metadata.get("topic") or topic_name or topic_slug or "",
                             "time": metadata.get("time") or msk_now().strftime("%d.%m.%Y %H:%M:%S"),
@@ -397,7 +549,7 @@ async def dispatch_automation_events(
                 )
                 .values(
                     status="delivered",
-                    error_message=None,
+                    error_message=partial_delivery_error,
                     updated_at=datetime.utcnow(),
                 )
             )
@@ -423,5 +575,14 @@ async def dispatch_automation_events(
                 await session.commit()
             except Exception:
                 await session.rollback()
+
+    if any(str(e).strip().lower() == "crisis_detected" for e in events) and not matched_crisis_handler:
+        logger.critical(
+            "crisis_detected_without_active_handler user_id=%s scope=%s topic=%s trace_id=%s",
+            user_id,
+            scope,
+            topic_slug or "none",
+            get_trace_id(),
+        )
 
     return executed_handler_ids

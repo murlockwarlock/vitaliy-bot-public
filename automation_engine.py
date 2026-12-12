@@ -13,14 +13,26 @@ from database import Base
 logger = logging.getLogger("automation_engine")
 
 DATA_BLOCK_RE = re.compile(
-    r"(?P<xml><DATA>(?P<xml_content>.*?)</DATA>)|(?P<square>\[DATA\](?P<square_content>.*?)\[/DATA\])",
+    r"(?P<fence_open>(?:```[a-zA-Z0-9_-]*\s*)?)"
+    r"(?:(?P<xml><DATA(?:\s[^>]*)?>(?P<xml_content>.*?)</DATA>)"
+    r"|(?P<square>\[DATA(?:\s[^\]]*)?\](?P<square_content>.*?)\[/DATA\]))"
+    r"(?P<fence_close>(?:\s*```)?)"
+    r"|(?P<fenced_data>```\s*DATA\b[^\n]*\n(?P<fenced_content>.*?)\n?```)",
     re.DOTALL | re.IGNORECASE,
 )
-SELF_CLOSING_DATA_RE = re.compile(r"<DATA\s*/>", re.IGNORECASE)
+SELF_CLOSING_DATA_RE = re.compile(r"<DATA(?:\s[^>]*)?/>|\[DATA(?:\s[^\]]*)?/\]", re.IGNORECASE)
 UNMATCHED_DATA_OPENER_RE = re.compile(
-    r"(?P<fence>(?:```[a-zA-Z0-9_-]*\s*)?)(?P<tag><DATA>(?!.*</DATA>))",
+    r"(?P<fence>(?:```[a-zA-Z0-9_-]*\s*)?)"
+    r"(?P<tag><DATA(?:\s[^>]*)?>(?!.*</DATA>)|\[DATA(?:\s[^\]]*)?\](?!.*\[/DATA\]))",
     re.DOTALL | re.IGNORECASE,
 )
+
+MAX_METADATA_DEPTH = 5
+MAX_METADATA_KEYS = 50
+MAX_METADATA_VALUE_CHARS = 1000
+MAX_STEP_NAME_CHARS = 64
+MAX_EVENTS_PER_BLOCK = 10
+_SAFE_EVENT_NAME_RE = re.compile(r"^[a-zA-Z0-9_:\-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -108,7 +120,12 @@ def extract_service_data(text: Optional[str]) -> Tuple[str, List[Dict[str, Any]]
     invalid_count = 0
 
     for match in DATA_BLOCK_RE.finditer(raw_text):
-        content = match.group("xml_content") or match.group("square_content") or ""
+        content = (
+            match.group("xml_content")
+            or match.group("square_content")
+            or match.group("fenced_content")
+            or ""
+        )
         content = content.strip()
         try:
             payload = json.loads(content)
@@ -128,21 +145,50 @@ def extract_service_data(text: Optional[str]) -> Tuple[str, List[Dict[str, Any]]
         visible = visible[:unmatched.start()]
         invalid_count += 1
 
-    visible = re.sub(r"</?DATA(?:\s[^>]*)?>|\[/?DATA\]", "", visible, flags=re.IGNORECASE)
+    visible = re.sub(r"</?DATA(?:\s[^>]*)?>|\[/?DATA(?:\s[^\]]*)?\]", "", visible, flags=re.IGNORECASE)
     visible = re.sub(r"[ \t]+\n", "\n", visible)
     visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
 
     return visible, blocks, invalid_count
 
 
-def merge_metadata(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
-    """Recursively merges dictionary metadata."""
+def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
+    if depth >= MAX_METADATA_DEPTH:
+        return str(value)[:MAX_METADATA_VALUE_CHARS] if value is not None else None
+    if isinstance(value, dict):
+        sanitized: Dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= MAX_METADATA_KEYS:
+                break
+            key_str = str(k).strip()[:64]
+            if not key_str:
+                continue
+            sanitized[key_str] = _sanitize_metadata_value(v, depth=depth + 1)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_metadata_value(item, depth=depth + 1) for item in value[:25]]
+    if isinstance(value, str):
+        return value[:MAX_METADATA_VALUE_CHARS]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:MAX_METADATA_VALUE_CHARS]
+
+
+def merge_metadata(existing: Dict[str, Any], incoming: Dict[str, Any], *, _depth: int = 0) -> Dict[str, Any]:
+    """Recursively merges dictionary metadata with strict depth and key bounds."""
+    if _depth >= MAX_METADATA_DEPTH:
+        return dict(existing)
     result = dict(existing)
     for key, value in incoming.items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = merge_metadata(result[key], value)
+        key_str = str(key).strip()[:64]
+        if not key_str:
+            continue
+        if len(result) >= MAX_METADATA_KEYS and key_str not in result:
+            break
+        if isinstance(value, dict) and isinstance(result.get(key_str), dict):
+            result[key_str] = merge_metadata(result[key_str], value, _depth=_depth + 1)
         else:
-            result[key] = value
+            result[key_str] = _sanitize_metadata_value(value, depth=_depth + 1)
     return result
 
 
@@ -185,15 +231,15 @@ async def apply_automation_data(
 
     previous_step = state.current_step
 
-    # Extract new step from payload
+    # Extract new step from payload (bounded length, no control chars)
     incoming_step: Optional[str] = None
     current_state_dict = payload.get("current_state")
     if isinstance(current_state_dict, dict):
         step_val = current_state_dict.get("current_step") or current_state_dict.get("step")
         if step_val:
-            incoming_step = str(step_val).strip()
-    elif "current_step" in payload:
-        incoming_step = str(payload["current_step"]).strip()
+            incoming_step = re.sub(r"[\r\n\t]+", " ", str(step_val)).strip()[:MAX_STEP_NAME_CHARS]
+    elif "current_step" in payload and payload["current_step"] is not None:
+        incoming_step = re.sub(r"[\r\n\t]+", " ", str(payload["current_step"])).strip()[:MAX_STEP_NAME_CHARS]
 
     state_changed = False
     if incoming_step and incoming_step != previous_step:
@@ -226,15 +272,27 @@ async def apply_automation_data(
 
     state.updated_at = datetime.utcnow()
 
-    # Extract events
+    # Extract events (validated identifier format and bounded count)
     raw_events = payload.get("events") or []
     events_list: List[str] = []
     if isinstance(raw_events, list):
         for e in raw_events:
+            if len(events_list) >= MAX_EVENTS_PER_BLOCK:
+                break
+            candidate = None
             if isinstance(e, str) and e.strip():
-                events_list.append(e.strip())
+                candidate = e.strip()
             elif isinstance(e, dict) and e.get("name"):
-                events_list.append(str(e["name"]).strip())
+                candidate = str(e["name"]).strip()
+            if candidate:
+                if _SAFE_EVENT_NAME_RE.match(candidate):
+                    events_list.append(candidate)
+                else:
+                    logger.warning(
+                        "Rejected malformed automation event name user_id=%s event=%r",
+                        user_id,
+                        candidate[:80],
+                    )
 
     return AutomationApplyResult(
         state_changed=state_changed,
