@@ -2618,10 +2618,6 @@ async def profile_gender_handler(callback: CallbackQuery, state: FSMContext):
 
 _QUICK_NAV_ALLOWED_STATES = StateFilter(
     None,
-    FunnelStates.intro,
-    FunnelStates.choice,
-    FunnelStates.meditation_card,
-    FunnelStates.listening,
     FunnelStates.waiting_reflection,
     FunnelStates.post_analysis,
     FunnelStates.strategy_chat,
