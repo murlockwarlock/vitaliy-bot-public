@@ -242,7 +242,7 @@ def test_ai013_unclosed_fenced_data_stripped_and_malformed_logged(caplog):
     assert clean2 == "Ответ"
     assert payloads2 == []
     assert inv2 == 1
-    assert any("Failed to parse <DATA> JSON payload" in rec.message for rec in caplog.records)
+    assert any("Failed to parse <DATA> JSON block" in rec.message for rec in caplog.records)
     assert all("secret_text" not in rec.message for rec in caplog.records)
 
 
@@ -253,8 +253,15 @@ async def test_ai014_kb_chunk_and_funnel_user_input_sanitized_in_system_prompt()
     await _seed_user(uid)
     async with async_session_maker() as session:
         topic = await session.scalar(select(Topic).where(Topic.slug == "funnel_demo"))
-        topic.system_prompt = 'Практика «{practice_name}», ввод: «{user_input}». Формат {"mode":"normal"}'
-        ai_cfg = await session.get(AIConfig, 1)
+        if topic is None:
+            topic = Topic(
+                slug="funnel_demo",
+                name="Funnel Demo",
+                system_prompt='Практика «{practice_name}», ввод: «{user_input}». Формат {"mode":"normal"}',
+            )
+            session.add(topic)
+        else:
+            topic.system_prompt = 'Практика «{practice_name}», ввод: «{user_input}». Формат {"mode":"normal"}'
         await session.commit()
 
     sanitized_kb = ai_integration.sanitize_kb_chunk_text(
@@ -268,7 +275,8 @@ async def test_ai014_kb_chunk_and_funnel_user_input_sanitized_in_system_prompt()
     captured = {}
 
     async def fake_prepare(session):
-        return ai_cfg, None, object(), "test-model", None
+        fresh_cfg = await session.get(AIConfig, 1)
+        return fresh_cfg, None, object(), "test-model", None
 
     async def fake_gen(cfg, client, model, messages):
         captured["messages"] = messages
@@ -307,10 +315,10 @@ async def test_ai014_kb_chunk_and_funnel_user_input_sanitized_in_system_prompt()
 
 
 def test_ai027_reverse_scoring_formula_safety_isolation_and_validation():
-    q_rev = SimpleNamespace(
+    q_rev_choice = SimpleNamespace(
         variable_name="q1",
         is_reverse=True,
-        question_type="scale",
+        question_type="choice",
         answer_options_json=json.dumps([
             {"text": "1", "value": 1},
             {"text": "2", "value": 2},
@@ -320,10 +328,15 @@ def test_ai027_reverse_scoring_formula_safety_isolation_and_validation():
         ]),
     )
     # Option index 0 (raw=1) inverted on [1..5] -> 5; option index 3 (raw=4) -> 2
-    rec_min = universal_tests.make_option_answer_record(q_rev, 0, "test_opt_0_0")
-    rec_four = universal_tests.make_option_answer_record(q_rev, 0, "test_opt_0_3")
+    rec_min = universal_tests.make_option_answer_record(q_rev_choice, 0, "test_opt_0_0")
+    rec_four = universal_tests.make_option_answer_record(q_rev_choice, 0, "test_opt_0_3")
     assert rec_min["numeric_value"] == 5.0
     assert rec_four["numeric_value"] == 2.0
+
+    # Built-in 1..10 scale question with is_reverse=True: raw=1 -> 10, raw=4 -> 7
+    q_rev_scale = SimpleNamespace(variable_name="q_scale", is_reverse=True, question_type="scale")
+    assert universal_tests.make_option_answer_record(q_rev_scale, 0, "test_opt_0_0")["numeric_value"] == 10.0
+    assert universal_tests.make_option_answer_record(q_rev_scale, 0, "test_opt_0_3")["numeric_value"] == 7.0
 
     # Complex number / huge exponent / division by zero rejected in _safe_eval_formula
     with pytest.raises(ValueError):
@@ -334,7 +347,7 @@ def test_ai027_reverse_scoring_formula_safety_isolation_and_validation():
         universal_tests._safe_eval_formula("1 / 0", {})
 
     # Per-formula isolation: failing formula does not wipe other valid formulas; "expression" key supported
-    answers = [{"variable_name": "q1", "numeric_value": 4.0}, {"variable_name": "q2", "numeric_value": 0.0}]
+    answers = [{"variable": "q1", "numeric_value": 4.0}, {"variable": "q2", "numeric_value": 0.0}]
     results = universal_tests.calculate_formulas(
         answers,
         [
@@ -346,13 +359,14 @@ def test_ai027_reverse_scoring_formula_safety_isolation_and_validation():
     assert results["ok_sum"] == 10.0
 
     # validate_formulas ignores inactive questions
-    q_active = SimpleNamespace(variable_name="q1", is_active=True)
-    q_inactive = SimpleNamespace(variable_name="q2", is_active=False)
+    q_active = SimpleNamespace(variable_name="q1", question_type="scale", is_active=True)
+    q_inactive = SimpleNamespace(variable_name="q2", question_type="scale", is_active=False)
     errors = universal_tests.validate_formulas(
         [q_active, q_inactive],
         [{"name": "scale", "expression": "q1 + q2"}],
     )
     assert any("q2" in err for err in errors)
+    assert all("q1" not in err for err in errors)
 
 
 def test_ai049_parser_numeric_options_and_case_insensitive_formulas():
@@ -364,7 +378,7 @@ def test_ai049_parser_numeric_options_and_case_insensitive_formulas():
 
     # Case-insensitive [formula] header
     parsed = file_parser.parse_questions_txt_blocks(
-        "1. Вопрос один\n"
+        "Вопрос 1: Вопрос один\n"
         "тип: шкала\n"
         "переменная: q1\n\n"
         "[formula]\n"
@@ -482,7 +496,7 @@ async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
     # Seed ONLY diagnostics from a temp file -> ts_other's questions MUST NOT be deleted!
     seed_txt = tmp_path / "diag_seed.txt"
     seed_txt.write_text(
-        "1. Вопрос диагностики\nтип: шкала\nпеременная: d1\n\n[ФОРМУЛЫ]\nscore = d1 * 2\n",
+        "Вопрос 1: Вопрос диагностики\nтип: шкала\nпеременная: d1\n\n[ФОРМУЛЫ]\nscore = d1 * 2\n",
         encoding="utf-8",
     )
     q_cnt, f_cnt = await universal_test_seed.seed(seed_txt, target_slug="diagnostics")
@@ -878,11 +892,15 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
 
     with patch.object(vector_store.chromadb, "PersistentClient", side_effect=_flaky_client):
         assert vector_store.get_collection() is None
-        assert vector_store.get_vector_store_status()["degraded"] is True
+        status_down = vector_store.get_vector_store_status()
+        assert status_down["ready"] is False
+        assert status_down["last_error"] is not None
         # Fast-forward cooldown -> retries cleanly and recovers
         vector_store._last_init_failure_monotonic -= vector_store.CHROMA_RETRY_COOLDOWN_SEC + 1
         assert vector_store.get_collection() is fake_col
-        assert vector_store.get_vector_store_status()["degraded"] is False
+        status_up = vector_store.get_vector_store_status()
+        assert status_up["ready"] is True
+        assert status_up["last_error"] is None
 
     # 2. OpenRouter embeddings enabled when provider=="OpenRouter" and openai_api_key is empty
     async with async_session_maker() as session:
@@ -958,7 +976,7 @@ async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_va
     await _reset_db()
     # 1. cp1251 TXT decoding
     cp_bytes = "Привет, база знаний!".encode("cp1251")
-    assert "Привет, база знаний!" in file_parser.parse_file(io.BytesIO(cp_bytes), "notes.txt")
+    assert "Привет, база знаний!" in await file_parser.parse_file(io.BytesIO(cp_bytes), "notes.txt")
 
     # 2. DOCX table extraction
     doc = Document()
@@ -969,7 +987,7 @@ async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_va
     buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
-    extracted = file_parser.parse_file(buf, "handbook.docx")
+    extracted = await file_parser.parse_file(buf, "handbook.docx")
     assert "Введение" in extracted
     assert "Термин | Значение" in extracted
 
@@ -1232,12 +1250,18 @@ async def test_ai040_ai053_followups_slug_funnel_scope_step_delete_selftest_and_
 
     # Simulate user becoming active WHILE AI follow-up is generating -> must abort before bot.send_message!
     bot_race = _make_bot()
+    async with async_session_maker() as setup_s:
+        ai_step_obj = followups.FollowupStep(campaign_id=c2_id, step_number=2, delay_minutes=5, step_type="ai", ai_instruction="Напиши")
+        setup_s.add(ai_step_obj)
+        u_f_setup = await setup_s.get(User, u_funnel)
+        u_f_setup.last_activity_at = datetime(2026, 12, 10, 12, 0)
+        await setup_s.commit()
+        ai_step_id = ai_step_obj.id
+
     async with async_session_maker() as session:
-        ai_step = followups.FollowupStep(campaign_id=c2_id, step_number=2, delay_minutes=5, step_type="ai", ai_instruction="Напиши")
-        session.add(ai_step)
+        ai_step = await session.get(followups.FollowupStep, ai_step_id)
         u_f = await session.get(User, u_funnel)
-        u_f.last_activity_at = datetime(2026, 12, 10, 12, 0)
-        await session.commit()
+        camp_c2 = await session.get(followups.FollowupCampaign, c2_id)
 
         async def _slow_ai(*args, **kwargs):
             # User responds mid-LLM call
@@ -1255,7 +1279,7 @@ async def test_ai040_ai053_followups_slug_funnel_scope_step_delete_selftest_and_
                 step=ai_step,
                 user=u_f,
                 dialogue_id=1,
-                campaign=await session.get(followups.FollowupCampaign, c2_id),
+                campaign=camp_c2,
             )
     assert ok is False and st == "skipped" and err == "user_active_again"
     bot_race.send_message.assert_not_awaited()

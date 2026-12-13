@@ -248,21 +248,19 @@ def split_html_message(text: str, max_length: int = 4090) -> list[str]:
                     current_chunk = _reopen()
                 current_chunk += part
         else:
-            while len(current_chunk) + len(part) + _close_size() > max_length:
+            while part and len(current_chunk) + len(part) + _close_size() > max_length:
                 remaining_space = max_length - len(current_chunk) - _close_size()
 
                 if remaining_space <= 10:
                     suffix = _suffix()
-                    if current_chunk.strip():
+                    if re.sub(r'<[^>]+>', '', current_chunk).strip():
                         chunks.append(current_chunk + suffix)
                     current_chunk = _reopen()
                     remaining_space = max_length - len(current_chunk) - _close_size()
 
                 if remaining_space <= 0:
-                    # Tag reopen overhead alone exceeds max_length: guarantee strict forward progress
+                    # Tag reopen overhead alone exceeds max_length: keep text readable and guarantee strict progress
                     remaining_space = max(1, max_length - _close_size())
-                    if len(current_chunk) + remaining_space + _close_size() > max_length:
-                        remaining_space = max(1, max_length - len(current_chunk) - _close_size())
 
                 split_at = min(len(part), max(1, remaining_space))
 
