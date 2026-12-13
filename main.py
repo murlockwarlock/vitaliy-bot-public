@@ -10,7 +10,14 @@ from funnel import router as funnel_router, process_funnel_followups
 from landing_webhook import run_landing_webhook_server
 from logging_config import setup_logging, get_logger, get_trace_id
 from crisis_safety import CrisisSafetyMiddleware
-from handlers import payment_events_router, router, TraceContextMiddleware, UserActivityMiddleware
+from handlers import (
+    SafeCallbackAnswerMiddleware,
+    TraceContextMiddleware,
+    UserActivityMiddleware,
+    install_callback_answer_tracker,
+    payment_events_router,
+    router,
+)
 from journal_handlers import router as journal_router
 from journal_admin_handlers import router as journal_admin_router
 from test_system_handlers import router as test_system_router
@@ -107,6 +114,11 @@ async def handle_dispatcher_error(event: ErrorEvent, bot: Bot) -> bool:
         type(exc).__name__,
         tb_frames,
     )
+    if update_obj is not None and getattr(update_obj, "callback_query", None) is not None:
+        try:
+            await update_obj.callback_query.answer("⚠️ Произошла ошибка. Попробуйте ещё раз.", show_alert=False)
+        except Exception:
+            pass
     try:
         await notify_admins_about_error(
             bot=bot,
@@ -138,6 +150,7 @@ async def main():
     await init_db()
 
     bot = create_telegram_bot(BOT_TOKEN)
+    install_callback_answer_tracker(bot)
     from error_reporting import set_active_bot
     set_active_bot(bot)
     from followup_admin import router as followup_admin_router
@@ -152,10 +165,12 @@ async def main():
     trace_middleware = TraceContextMiddleware()
     crisis_middleware = CrisisSafetyMiddleware()
     activity_middleware = UserActivityMiddleware()
+    callback_answer_middleware = SafeCallbackAnswerMiddleware()
     dp.message.outer_middleware(trace_middleware)
     dp.message.outer_middleware(crisis_middleware)
     dp.message.outer_middleware(activity_middleware)
     dp.callback_query.outer_middleware(trace_middleware)
+    dp.callback_query.outer_middleware(callback_answer_middleware)
     dp.callback_query.outer_middleware(activity_middleware)
     # Payment events (pre_checkout_query & successful_payment) MUST be included FIRST
     # so no FSM state handler in any router can ever swallow a real paid update!
@@ -214,10 +229,23 @@ async def main():
         logger.error("Ошибка первичного восстановления очереди платежей Telegram: %s", exc)
     _spawn_supervised_worker(lambda: telegram_payment_inbox_worker(bot), "telegram_payment_inbox_worker")
 
+    try:
+        from test_system_handlers import recover_stale_completing_test_attempts
+        healed_tests = await recover_stale_completing_test_attempts()
+        if healed_tests:
+            logger.info("Восстановлено незавершённых попыток тестирования после перезапуска: %s", healed_tests)
+    except Exception as exc:
+        logger.error("Ошибка восстановления зависших попыток тестирования: %s", type(exc).__name__)
+
     await bot.delete_webhook(drop_pending_updates=False)
     try:
         await dp.start_polling(bot)
     finally:
+        try:
+            from automation_events import wait_for_pending_automation_events
+            await asyncio.wait_for(wait_for_pending_automation_events(), timeout=10.0)
+        except Exception as drain_exc:
+            logger.warning("Pending automation events drain interrupted on shutdown: %s", type(drain_exc).__name__)
         for task in list(background_tasks):
             task.cancel()
         if background_tasks:

@@ -2,6 +2,8 @@ import asyncio
 import html
 import io
 import os
+import re
+import uuid
 from typing import Any, Optional
 import httpx
 from sqlalchemy import delete, select, update
@@ -95,72 +97,147 @@ async def _get_mailing_recipients(session, audience: str, bot=None) -> list[int]
     return result.scalars().all()
 
 
-async def get_openai_client():
+async def get_embedding_client_and_model():
+    """Return (client, embedding_model) for RAG strictly via configured OpenAI key (no implicit provider redirect)."""
     from ai_integration import DEFAULT_AI_OPENAI_TIMEOUT
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-        if config and config.openai_api_key:
-            return AsyncOpenAI(
+        if not config:
+            return None, None
+        if config.openai_api_key:
+            client = AsyncOpenAI(
                 api_key=config.openai_api_key,
                 timeout=DEFAULT_AI_OPENAI_TIMEOUT,
                 max_retries=1,
             )
-    return None
+            return client, "text-embedding-3-small"
+    return None, None
+
+
+async def get_openai_client():
+    client, _ = await get_embedding_client_and_model()
+    return client
 
 
 async def parse_file(file_bytes: io.BytesIO, filename: str) -> str:
-    text = ""
-    ext = filename.split('.')[-1].lower()
-    try:
-        if ext == 'txt':
-            text = file_bytes.read().decode('utf-8')
-        elif ext == 'pdf':
-            reader = PdfReader(file_bytes)
-            for page in reader.pages: text += page.extract_text() or ""
-        elif ext == 'docx':
-            doc = Document(file_bytes)
-            for p in doc.paragraphs: text += p.text + '\n'
-    except Exception as e:
-        logger.error(f"Parse error: {e}")
-    return text
+    """Delegate parsing to canonical file_parser.parse_file (cp1251, DOCX tables, ZIP-bomb guard, to_thread)."""
+    from file_parser import parse_file as canonical_parse_file
+    return await canonical_parse_file(file_bytes, filename)
 
 
-def smart_split(text, chunk_size=1000, overlap=100):
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
-        chunks.append(chunk)
-        start += chunk_size - overlap
+def smart_split(text: str, chunk_size: int = 1000, overlap: int = 100) -> list[str]:
+    """Split text cleanly along paragraph and sentence boundaries with bounded overlap."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if chunk_size <= 0:
+        return [cleaned]
+    overlap = max(0, min(overlap, chunk_size // 2))
+
+    # Split into paragraphs first, then split oversized paragraphs by sentence boundaries
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+    units: list[str] = []
+    for para in paragraphs:
+        if len(para) <= chunk_size:
+            units.append(para)
+            continue
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", para) if s.strip()]
+        for sent in sentences:
+            if len(sent) <= chunk_size:
+                units.append(sent)
+            else:
+                step = max(1, chunk_size - overlap)
+                for idx in range(0, len(sent), step):
+                    piece = sent[idx : idx + chunk_size].strip()
+                    if piece:
+                        units.append(piece)
+
+    chunks: list[str] = []
+    current = ""
+    for unit in units:
+        sep = "\n\n" if current else ""
+        if len(current) + len(sep) + len(unit) <= chunk_size:
+            current = f"{current}{sep}{unit}"
+        else:
+            if current:
+                chunks.append(current)
+            if overlap > 0 and current:
+                tail = current[-overlap:].lstrip()
+                candidate = f"{tail}\n{unit}".strip() if tail else unit
+                current = candidate if len(candidate) <= chunk_size else unit[:chunk_size]
+            else:
+                current = unit[:chunk_size]
+    if current:
+        chunks.append(current)
     return chunks
 
 
-async def update_vector_index(file_id, text, client):
+def _delete_vectors_for_file_sync(file_id: int) -> None:
+    """Best-effort delete of all ChromaDB chunks belonging to file_id."""
     collection = get_collection()
+    if collection is not None:
+        collection.delete(where={"file_id": int(file_id)})
+
+
+async def update_vector_index(
+    file_id: int,
+    text: str,
+    client,
+    *,
+    embedding_model: str = "text-embedding-3-small",
+):
+    from ai_integration import sanitize_kb_chunk_text
+    collection = await asyncio.to_thread(get_collection)
     if collection is None:
-        raise RuntimeError("Векторная база Chroma недоступна. Проверьте папку chroma_db или используйте fallback.")
+        raise RuntimeError("Векторная база Chroma недоступна. Проверьте директорию chroma_db.")
 
-    chunks = smart_split(text)
+    raw_chunks = smart_split(text)
+    chunks = [sanitize_kb_chunk_text(c) for c in raw_chunks if c and c.strip()]
+    if not chunks:
+        raise ValueError("После разбиения файла не получено ни одного текстового фрагмента.")
 
-    ids = [f"{file_id}_{i}" for i in range(len(chunks))]
-    metadatas = [{"file_id": file_id} for _ in range(len(chunks))]
+    # Use collision-proof chunk IDs and purge any stale vectors for this file_id before writing (AI-033)
+    batch_nonce = uuid.uuid4().hex[:8]
+    ids = [f"{file_id}_{batch_nonce}_{i}" for i in range(len(chunks))]
+    metadatas = [{"file_id": int(file_id)} for _ in range(len(chunks))]
 
     embeddings = []
-
-    batch_size = 20
-    for i in range(0, len(chunks), batch_size):
-        batch = chunks[i:i + batch_size]
-        response = await client.embeddings.create(input=batch, model="text-embedding-3-small")
+    embed_batch_size = 20
+    for i in range(0, len(chunks), embed_batch_size):
+        batch = chunks[i:i + embed_batch_size]
+        response = await client.embeddings.create(input=batch, model=embedding_model)
         embeddings.extend([d.embedding for d in response.data])
 
     if embeddings:
-        collection.upsert(
-            ids=ids,
-            embeddings=embeddings,
-            documents=chunks,
-            metadatas=metadatas
-        )
+        upsert_batch_size = 100
+
+        def _replace_vectors_batched():
+            # Purge any orphaned/previous chunks for a reused file_id before inserting new ones
+            collection.delete(where={"file_id": int(file_id)})
+            written = False
+            try:
+                for start in range(0, len(ids), upsert_batch_size):
+                    end = start + upsert_batch_size
+                    collection.upsert(
+                        ids=ids[start:end],
+                        embeddings=embeddings[start:end],
+                        documents=chunks[start:end],
+                        metadatas=metadatas[start:end],
+                    )
+                    written = True
+            except Exception:
+                if written:
+                    try:
+                        collection.delete(where={"file_id": int(file_id)})
+                    except Exception as cleanup_exc:
+                        vector_logger.warning(
+                            "Failed to roll back partial vectors for file_id=%s: error_type=%s",
+                            file_id,
+                            type(cleanup_exc).__name__,
+                        )
+                raise
+
+        await asyncio.to_thread(_replace_vectors_batched)
 
 
 async def process_queue(bot):
@@ -176,62 +253,106 @@ async def process_queue(bot):
                     consecutive_errors = 0
                     continue
 
+                # Capture scalar identifiers upfront before any commit/rollback expires ORM state (AI-033)
+                job_id = job.id
+                job_file_id = job.file_id
+                job_filename = job.filename
+                job_uploader_id = job.uploader_id
+
                 job.status = 'processing'
                 await session.commit()
 
-                client = await get_openai_client()
+                client, embedding_model = await get_embedding_client_and_model()
                 if not client:
-                    job.status = 'failed'
+                    failed_no_key = await session.get(IndexingQueue, job_id)
+                    if failed_no_key is not None:
+                        failed_no_key.status = 'failed'
+                        await session.commit()
                     try:
-                        await bot.send_message(job.uploader_id, "❌ Ошибка: API ключ OpenAI не установлен в настройках.")
+                        await bot.send_message(
+                            job_uploader_id,
+                            "❌ Ошибка: не настроен OpenAI API ключ для индексации БЗ (укажите ключ OpenAI в настройках ИИ).",
+                        )
                     except Exception:
                         pass
-                    await session.commit()
                     worker_heartbeat("process_queue")
                     continue
 
+                kb_id: int | None = None
+                indexed_committed = False
+                active_path = "./chroma_db"
                 try:
-                    file_info = await bot.get_file(job.file_id)
+                    file_info = await bot.get_file(job_file_id)
                     file_bytes = await bot.download_file(file_info.file_path)
-                    text = await parse_file(file_bytes, job.filename)
+                    text = await parse_file(file_bytes, job_filename)
 
                     if not text:
                         raise ValueError("Не удалось извлечь текст из файла (пустой файл или неподдерживаемый формат).")
 
-                    kb = KnowledgeBase(filename=job.filename, indexed_content=text[:100] + "...")
-                    session.add(kb)
+                    kb_record = KnowledgeBase(filename=job_filename, indexed_content=text[:100] + "...")
+                    session.add(kb_record)
                     await session.flush()
+                    kb_id = kb_record.id
 
-                    await update_vector_index(kb.id, text, client)
+                    await update_vector_index(
+                        kb_id,
+                        text,
+                        client,
+                        embedding_model=embedding_model or "text-embedding-3-small",
+                    )
 
-                    job.status = 'completed'
+                    done_job = await session.get(IndexingQueue, job_id)
+                    if done_job is not None:
+                        done_job.status = 'completed'
+                    await session.commit()
+                    indexed_committed = True
                     active_path = get_active_path() or "./chroma_db"
-                    vector_logger.info(f"Indexed KB file {job.filename} into {active_path}")
-                    await bot.send_message(job.uploader_id,
-                                           f"✅ Файл {job.filename} успешно обработан и добавлен в базу знаний.\nХранилище: {active_path}")
+                    vector_logger.info(
+                        "Indexed KB file=%s kb_id=%s path=%s model=%s",
+                        job_filename,
+                        kb_id,
+                        active_path,
+                        embedding_model,
+                    )
                 except Exception as e:
-                    vector_logger.error("Indexing failed: error_type=%s", type(e).__name__)
-                    job.status = 'failed'
+                    # Roll back uncommitted KnowledgeBase row and clean up any partially written vectors (AI-033)
+                    await session.rollback()
+                    if kb_id is not None and not indexed_committed:
+                        try:
+                            await asyncio.to_thread(_delete_vectors_for_file_sync, kb_id)
+                        except Exception as vec_cleanup_exc:
+                            vector_logger.warning(
+                                "Failed to clean up partial vectors kb_id=%s: error_type=%s",
+                                kb_id,
+                                type(vec_cleanup_exc).__name__,
+                            )
+                    failed_job = await session.get(IndexingQueue, job_id)
+                    if failed_job is not None:
+                        failed_job.status = 'failed'
+                        await session.commit()
+                    vector_logger.error("Indexing failed: file=%s error_type=%s", job_filename, type(e).__name__)
 
                     error_str = str(e)
-                    user_text = f"❌ Ошибка обработки {job.filename}:\n"
+                    user_text = f"❌ Ошибка обработки {job_filename}:\n"
 
                     admin_alert = ""
 
                     if "insufficient_quota" in error_str:
-                        user_text += "💰 На балансе OpenAI закончились средства (insufficient_quota). Пополните счет API."
-                        admin_alert = f"🚨 ВНИМАНИЕ! Закончились средства на балансе OpenAI API.\nОшибка: {type(e).__name__}"
+                        user_text += "💰 На балансе провайдера закончились средства (insufficient_quota). Пополните счёт API."
+                        admin_alert = f"🚨 ВНИМАНИЕ! Закончились средства на балансе API индексации БЗ.\nОшибка: {type(e).__name__}"
                     elif "Rate limit" in error_str or "429" in error_str:
-                        user_text += "🚦 Превышен лимит запросов к OpenAI (Rate limit). Попробуйте позже."
+                        user_text += "🚦 Превышен лимит запросов к API (Rate limit). Попробуйте позже."
                     elif "context_length_exceeded" in error_str:
                         user_text += "📄 Файл слишком большой для обработки этой моделью."
                     elif "invalid_api_key" in error_str:
-                        user_text += "🔑 Неверный API ключ OpenAI."
+                        user_text += "🔑 Неверный API ключ для индексации БЗ."
+                    elif isinstance(e, ValueError):
+                        user_text += str(e)[:300]
                     else:
                         user_text += f"Техническая ошибка ({type(e).__name__})."
 
                     try:
-                        await bot.send_message(job.uploader_id, user_text)
+                        await bot.send_message(job_uploader_id, user_text)
                     except Exception:
                         pass
 
@@ -239,15 +360,27 @@ async def process_queue(bot):
                         for owner_id in OWNER_IDS:
                             try:
                                 await bot.send_message(owner_id, admin_alert)
-                            except Exception:
-                                pass
+                            except Exception as alert_exc:
+                                vector_logger.warning("Failed to send KB quota alert owner=%s err=%s", owner_id, type(alert_exc).__name__)
                 finally:
                     try:
                         await client.close()
                     except Exception:
                         pass
 
-                await session.commit()
+                # Notification is strictly post-commit and isolated so delivery failure NEVER marks a completed job failed (AI-033)
+                if indexed_committed:
+                    try:
+                        await bot.send_message(
+                            job_uploader_id,
+                            f"✅ Файл {job_filename} успешно обработан и добавлен в базу знаний.\nХранилище: {active_path}",
+                        )
+                    except Exception as notify_exc:
+                        vector_logger.warning(
+                            "KB indexing completed (kb_id=%s) but admin notification failed: error_type=%s",
+                            kb_id,
+                            type(notify_exc).__name__,
+                        )
             worker_heartbeat("process_queue")
             consecutive_errors = 0
         except asyncio.CancelledError:
@@ -309,6 +442,9 @@ async def process_mailings(bot):
                     if ok:
                         success += 1
                         delivered_uids.add(uid)
+                    elif status_code == "skipped":
+                        # Intentional skip (e.g. active crisis protection) must not inflate failure_count (AI-060)
+                        pass
                     else:
                         failed += 1
 
@@ -689,15 +825,23 @@ async def process_main_reminders(bot, now=None):
             try:
                 try:
                     await bot.send_message(user.id, text, parse_mode="HTML", **kwargs)
-                except TelegramBadRequest:
+                except TelegramBadRequest as exc:
+                    low_err = str(exc).lower()
+                    if any(tok in low_err for tok in ("chat not found", "user is deactivated", "bot was blocked", "forbidden")):
+                        raise
                     await bot.send_message(user.id, text, parse_mode=None, **kwargs)
             except TelegramRetryAfter as exc:
                 values = {"next_main_reminder_at": current + timedelta(seconds=max(60, exc.retry_after))}
             except TelegramForbiddenError:
                 values = {"is_blocked": True, "next_main_reminder_at": None}
-            except Exception:
-                logger.warning("Main reminder delivery failed user_id=%s", user.id)
-                values = {"next_main_reminder_at": current + timedelta(minutes=1)}
+            except Exception as exc:
+                low_err = str(exc).lower()
+                if any(tok in low_err for tok in ("chat not found", "user is deactivated", "bot was blocked", "forbidden")):
+                    logger.info("Stopping main reminders for unreachable user_id=%s err=%s", user.id, type(exc).__name__)
+                    values = {"is_blocked": True, "next_main_reminder_at": None}
+                else:
+                    logger.warning("Main reminder delivery failed user_id=%s err=%s", user.id, type(exc).__name__)
+                    values = {"next_main_reminder_at": current + timedelta(minutes=1)}
             else:
                 values = {
                     "main_reminder_count": User.main_reminder_count + 1,
@@ -745,6 +889,13 @@ async def dispatch_journal_reminder_message(
                 await session.execute(pending.values(snooze_until=None, snooze_claimed_at=None))
                 await session.commit()
             return False
+        # Skip journal reminders when user has no paid access in paid modes (AI-051)
+        from handlers import has_paid_access_silent
+        if not await has_paid_access_silent(session, uid, topic_slug="journal"):
+            if is_snooze:
+                await session.execute(pending.values(snooze_until=None, snooze_claimed_at=None))
+                await session.commit()
+            return False
         if claim_time is not None:
             if await session.scalar(select(JournalSettings.snooze_claimed_at).where(JournalSettings.user_id == uid)) != claim_time:
                 return False
@@ -775,6 +926,12 @@ async def dispatch_journal_reminder_message(
             if is_snooze:
                 await session.execute(pending.values(snooze_until=None, snooze_claimed_at=None))
         except Exception as exc:
+            logger.warning(
+                "Journal reminder delivery failed user_id=%s is_snooze=%s err=%s",
+                uid,
+                is_snooze,
+                type(exc).__name__,
+            )
             if any(reason in str(exc).lower() for reason in ("blocked", "forbidden", "deactivated", "chat not found")):
                 user.is_blocked = True
                 if is_snooze:
@@ -819,10 +976,12 @@ async def process_journal_reminders(bot, now=None):
             else DEFAULT_JOURNAL_REMINDER_TEXT
         )
     for uid, zone in candidates:
+        from time_utils import user_local_date
+        user_today = user_local_date(zone, current)
         async with async_session_maker() as session:
             pending = update(settings).where(settings.user_id == uid)
             completed = select(JournalEntry.id).where(
-                JournalEntry.user_id == uid, JournalEntry.reflection_date == today,
+                JournalEntry.user_id == uid, JournalEntry.reflection_date == user_today,
                 JournalEntry.status == "completed",
             ).exists()
             # Keep a user-selected snooze when the regular reminder is due too.

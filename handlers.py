@@ -77,7 +77,7 @@ from database import async_session_maker, User, Topic, Content, Message as DBMes
     UserSubscription, PromoCode, ProdamusPayment, SubscriptionGrant, TelegramPaymentInbox, TrialUsageHistory, get_all_admin_ids, \
     PaymentIntent, PaymentReconciliationEvent, ReferralPaymentLog, AiDisclaimerClaim, TopicDialogueConfig, PendingAiFlow, SessionSummary, SummaryClaim, \
     UserTopicSession, PreTestClaim, TopicPrerecordedDelivery, TestSession, TestAttempt, MenuSection, MenuButton, \
-    AdminNavigationContext, JournalEntry, JournalSettings, QuickNote, sync_book_menu_buttons, user_promo_association, \
+    AdminNavigationContext, JournalEntry, JournalAnswer, JournalReward, JournalAiOperation, JournalSettings, QuickNote, sync_book_menu_buttons, user_promo_association, \
     DEFAULT_HABIT_BROKEN_STREAK_MESSAGE, DEFAULT_HABIT_REMINDER_TEXT, DEFAULT_JOURNAL_REMINDER_TEXT, \
     DEFAULT_NOTIF_TRIAL_EXPIRING, DEFAULT_NOTIF_TRIAL_DISCOUNT, DEFAULT_NOTIF_TRIAL_FINISHED, \
     DEFAULT_NOTIF_SUB_RENEWAL, DEFAULT_NOTIF_SUB_EXPIRING, DEFAULT_NOTIF_SUB_EXPIRED, DEFAULT_NOTIF_LOW_BALANCE, \
@@ -2756,22 +2756,30 @@ async def show_referral(callback: CallbackQuery, bot: Bot):
 async def show_vitaly(callback: CallbackQuery, bot: Bot):
     if not await is_menu_section_enabled("vitaly"):
         await send_smart_content(callback, "Этот раздел сейчас недоступен.", None, await kb.extended_menu_keyboard(), bot)
+        await callback.answer()
         return
     content = await get_content("vitaly_intro")
     await send_smart_content(callback, content.text_content, content.media, await kb.vitaly_keyboard(), bot)
+    await callback.answer()
 
 
 async def _send_access_denied(event, text: str, reply_markup=None):
     if reply_markup is None:
         reply_markup = kb.payment_alert_keyboard()
-    if hasattr(event, 'answer') and callable(event.answer):
+    is_callback = isinstance(event, CallbackQuery) or (hasattr(event, "data") and hasattr(event, "message"))
+    if is_callback:
         try:
-            await event.answer(text, reply_markup=reply_markup)
-            return
+            await event.answer((text or "")[:200])
         except Exception:
             pass
-    if hasattr(event, 'message') and event.message:
+        if getattr(event, "message", None):
+            await event.message.answer(text, reply_markup=reply_markup)
+        return
+    if getattr(event, "message", None) and hasattr(event.message, "answer") and callable(event.message.answer):
         await event.message.answer(text, reply_markup=reply_markup)
+        return
+    if hasattr(event, "answer") and callable(event.answer):
+        await event.answer(text, reply_markup=reply_markup)
 
 
 async def has_paid_access_silent(
@@ -2884,6 +2892,11 @@ async def touch_user_activity(user_id: int):
             user.next_main_reminder_at = msk_now() + timedelta(hours=bot_conf.main_first_reminder_hours)
         else:
             user.next_main_reminder_at = None
+        try:
+            from followups import reset_user_followups
+            await reset_user_followups(session, user_id)
+        except Exception as fu_exc:
+            logger.debug("reset_user_followups failed for user_id=%s: %s", user_id, type(fu_exc).__name__)
         await session.commit()
 
 
@@ -2902,6 +2915,62 @@ class TraceContextMiddleware(BaseMiddleware):
             return await handler(event, data)
         finally:
             reset_log_context(tokens)
+
+
+_ANSWERED_CALLBACK_IDS: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "_answered_callback_ids",
+    default=None,
+)
+
+
+def mark_callback_answered(callback_query_id: str | None) -> None:
+    if not callback_query_id:
+        return
+    answered = _ANSWERED_CALLBACK_IDS.get()
+    if answered is not None:
+        answered.add(str(callback_query_id))
+
+
+def install_callback_answer_tracker(bot: Bot) -> None:
+    """Attach a lightweight session middleware so SafeCallbackAnswerMiddleware knows when AnswerCallbackQuery ran."""
+    session = getattr(bot, "session", None)
+    middleware_mgr = getattr(session, "middleware", None)
+    if middleware_mgr is None:
+        return
+    if getattr(session, "_vitaliy_cb_tracker_installed", False):
+        return
+    from aiogram.methods import AnswerCallbackQuery
+
+    async def _track_answer_cb(make_request, bot_arg, method):
+        if isinstance(method, AnswerCallbackQuery):
+            mark_callback_answered(getattr(method, "callback_query_id", None))
+        return await make_request(bot_arg, method)
+
+    middleware_mgr(_track_answer_cb)
+    try:
+        setattr(session, "_vitaliy_cb_tracker_installed", True)
+    except Exception:
+        pass
+
+
+class SafeCallbackAnswerMiddleware(BaseMiddleware):
+    """Guarantees every CallbackQuery receives an answer without double-answering handlers that already answered."""
+
+    async def __call__(self, handler, event, data):
+        if not isinstance(event, CallbackQuery):
+            return await handler(event, data)
+        cb_id = str(getattr(event, "id", "") or "")
+        token = _ANSWERED_CALLBACK_IDS.set(set())
+        try:
+            return await handler(event, data)
+        finally:
+            answered = _ANSWERED_CALLBACK_IDS.get() or set()
+            _ANSWERED_CALLBACK_IDS.reset(token)
+            if cb_id not in answered:
+                try:
+                    await event.answer()
+                except Exception:
+                    pass
 
 
 class UserActivityMiddleware(BaseMiddleware):
@@ -3119,30 +3188,38 @@ async def _activate_ai_mode_inner(
             and (not from_start_button or dialogue_id is None or current_tsess.invocation_dialogue_id == dialogue_id)
         ):
             active_attempt = await session.get(TestAttempt, current_tsess.attempt_id)
+            if active_attempt and active_attempt.purpose == "pre_dialogue" and active_attempt.status == "completing":
+                from test_system_handlers import _heal_orphan_completing_attempt
+                if await _heal_orphan_completing_attempt(session, active_attempt):
+                    await session.commit()
             if active_attempt and active_attempt.purpose == "pre_dialogue" and active_attempt.status == "in_progress":
                 claim = await get_pre_test_claim(
                     session, user_id, slug, current_tsess.invocation_dialogue_id, test_set_id=current_tsess.test_set_id
                 )
                 if claim and claim.status == "in_progress" and (claim.lease_until is None or claim.lease_until > msk_now()):
-                    active_test_set, active_count, active_ready = await get_test_set_readiness(
-                        session,
-                        current_tsess.test_set_id or 1,
-                        slug,
-                    )
-                    if not (
-                        active_test_set
-                        and active_test_set.is_enabled
-                        and not active_test_set.is_archived
-                        and active_ready
-                    ):
-                        await send_test_setup_unavailable(
-                            bot,
-                            user_id,
-                            state,
-                            active_count=active_count,
-                            expected_count=expected_test_set_question_count(active_test_set, slug) if active_test_set else None,
+                    from universal_tests import load_test_attempt_snapshot, snapshot_questions
+                    attempt_snapshot = load_test_attempt_snapshot(active_attempt.configuration_snapshot_json)
+                    has_valid_snapshot = bool(attempt_snapshot and snapshot_questions(attempt_snapshot))
+                    if not has_valid_snapshot:
+                        active_test_set, active_count, active_ready = await get_test_set_readiness(
+                            session,
+                            current_tsess.test_set_id or 1,
+                            slug,
                         )
-                        return None
+                        if not (
+                            active_test_set
+                            and active_test_set.is_enabled
+                            and not active_test_set.is_archived
+                            and active_ready
+                        ):
+                            await send_test_setup_unavailable(
+                                bot,
+                                user_id,
+                                state,
+                                active_count=active_count,
+                                expected_count=expected_test_set_question_count(active_test_set, slug) if active_test_set else None,
+                            )
+                            return None
                     if from_start_button:
                         await _clear_event_message_reply_markup(event)
                     # User has a live progressing pre-test session. Restore FSM, resend question and return.
@@ -3910,7 +3987,7 @@ async def thematic_session_choice(callback: CallbackQuery, state: FSMContext, bo
         else:
             topic_slug = button.topic_slug or stable_callback.removeprefix("thematic_")
             topic = await session.scalar(select(Topic).where(Topic.slug == topic_slug))
-    if not button or not topic_slug:
+    if not button or not bool(getattr(button, "enabled", True)) or not topic_slug:
         await callback.answer(
             "Эта тематическая кнопка недоступна. Обратись к администратору.",
             show_alert=True,
@@ -3922,26 +3999,30 @@ async def thematic_session_choice(callback: CallbackQuery, state: FSMContext, bo
             show_alert=True,
         )
         return
-    await activate_ai_mode(callback, topic_slug, state, bot)
-    await callback.answer()
+    res = await activate_ai_mode(callback, topic_slug, state, bot)
+    if res != "callback_answered":
+        await callback.answer()
 
 
 @router.callback_query(F.data == "mode_free_session")
 async def mode_free_session(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await activate_ai_mode(callback, "free_session", state, bot)
-    await callback.answer()
+    res = await activate_ai_mode(callback, "free_session", state, bot)
+    if res != "callback_answered":
+        await callback.answer()
 
 
 @router.callback_query(F.data == "mode_diagnostics")
 async def mode_diagnostics(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await activate_ai_mode(callback, "diagnostics", state, bot)
-    await callback.answer()
+    res = await activate_ai_mode(callback, "diagnostics", state, bot)
+    if res != "callback_answered":
+        await callback.answer()
 
 
 @router.callback_query(F.data == "mode_express")
 async def mode_express(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await activate_ai_mode(callback, "express", state, bot)
-    await callback.answer()
+    res = await activate_ai_mode(callback, "express", state, bot)
+    if res != "callback_answered":
+        await callback.answer()
 
 
 @router.callback_query(F.data == "mode_habits")
@@ -4143,6 +4224,7 @@ async def habit_open_catalog(callback: CallbackQuery):
     builder.adjust(1)
 
     await send_smart_content(callback, text, None, builder.as_markup())
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("habit_add_tpl_"))
@@ -5865,6 +5947,7 @@ async def _process_chat_messages(
                     state,
                     topic_slug=snapshot.topic_slug,
                     dialogue_id=snapshot.dialogue_id,
+                    clear_state_on_unavailable=False,
                 )
     except Exception:
         if debited_tokens > 0:
@@ -8219,19 +8302,43 @@ async def set_prompt_start(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.edit_topic_prompt, ~F.text.startswith('/'))
 async def save_topic_prompt(message: Message, state: FSMContext, bot: Bot):
-    await clean_chat_after_input(message, state)
     data = await state.get_data()
-    slug = data['slug']
+    slug = data.get('slug')
+    if not slug:
+        await state.clear()
+        await message.answer("⚠️ Сессия редактирования промпта устарела. Откройте тему заново.")
+        return
 
     prompt = ""
     if message.document:
         file = await bot.download(message.document)
-        prompt = file.read().decode('utf-8')
-    else:
+        raw_bytes = file.read() if file is not None else b""
+        try:
+            prompt = raw_bytes.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            try:
+                prompt = raw_bytes.decode('cp1251')
+            except UnicodeDecodeError:
+                await message.answer("❌ Не удалось прочитать файл промпта (поддерживаются UTF-8 и Windows-1251).")
+                return
+    elif message.text:
         prompt = message.text
+    else:
+        await message.answer("❌ Пришлите новый системный промпт текстом или .txt файлом.")
+        return
 
+    prompt = (prompt or "").strip()
+    if not prompt:
+        await message.answer("❌ Системный промпт не может быть пустым.")
+        return
+
+    await clean_chat_after_input(message, state)
     async with async_session_maker() as session:
         topic = await session.scalar(select(Topic).where(Topic.slug == slug))
+        if not topic:
+            await state.clear()
+            await message.answer("⚠️ Тема не найдена.")
+            return
         topic.system_prompt = prompt
         await session.commit()
 
@@ -8258,13 +8365,21 @@ async def attach_kb_list(callback: CallbackQuery):
     payload = callback.data.removeprefix("attach_kb_")
     if "_page_" in payload:
         slug, page_raw = payload.rsplit("_page_", 1)
-        page = int(page_raw)
+        try:
+            page = int(page_raw)
+        except (TypeError, ValueError):
+            page = 0
     else:
         slug = payload
         page = 0
     page_size = 10
 
     async with async_session_maker() as session:
+        topic = await session.scalar(
+            select(Topic).where(Topic.slug == slug).options(selectinload(Topic.knowledge_base_files)))
+        if not topic:
+            await callback.answer("Тема не найдена или удалена.", show_alert=True)
+            return
         total = await session.scalar(select(func.count(KnowledgeBase.id))) or 0
         total_pages = max(1, math.ceil(total / page_size)) if total else 1
         page = max(0, min(page, total_pages - 1))
@@ -8272,10 +8387,8 @@ async def attach_kb_list(callback: CallbackQuery):
             select(KnowledgeBase).order_by(KnowledgeBase.id.desc()).limit(page_size).offset(page * page_size)
         )
         files = files.scalars().all()
-        topic = await session.scalar(
-            select(Topic).where(Topic.slug == slug).options(selectinload(Topic.knowledge_base_files)))
         attached_ids = [f.id for f in topic.knowledge_base_files]
-        topic_name = topic.name if topic else slug
+        topic_name = topic.name or slug
 
     builder = InlineKeyboardBuilder()
     for f in files:
@@ -8298,19 +8411,26 @@ async def attach_kb_list(callback: CallbackQuery):
     )
 
     await send_smart_content(callback, text, None, builder.as_markup())
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("toggle_kb_"))
 async def toggle_kb(callback: CallbackQuery):
     parts = callback.data.split("_")
-
-    fid = int(parts[-1])
+    try:
+        fid = int(parts[-1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный файл.", show_alert=True)
+        return
     slug = "_".join(parts[2:-1])
 
     async with async_session_maker() as session:
         topic = await session.scalar(
             select(Topic).where(Topic.slug == slug).options(selectinload(Topic.knowledge_base_files)))
         kb_file = await session.get(KnowledgeBase, fid)
+        if not topic or not kb_file:
+            await callback.answer("Тема или файл базы знаний уже удалены.", show_alert=True)
+            return
 
         if kb_file in topic.knowledge_base_files:
             topic.knowledge_base_files.remove(kb_file)
@@ -9021,35 +9141,50 @@ async def set_mem_first_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(AdminStates.set_limit_first, ~F.text.startswith('/'))
+async def _refresh_admin_ai_keys(chat, bot: Bot, msg_id: int | None):
+    """Render admin_ai_keys cleanly either by editing the tracked message or sending a new one."""
+    async def _edit_or_send(*args, **kwargs):
+        if msg_id:
+            try:
+                return await bot.edit_message_text(chat_id=chat.id, message_id=msg_id, *args, **kwargs)
+            except Exception:
+                pass
+        return await bot.send_message(chat_id=chat.id, *args, **kwargs)
+
+    proxy_event = SimpleNamespace(
+        message=SimpleNamespace(
+            chat=chat,
+            bot=bot,
+            message_id=msg_id,
+            edit_text=_edit_or_send,
+        ),
+        bot=bot,
+    )
+    await admin_ai_keys(proxy_event)
+
+
+@router.message(AdminStates.set_limit_first, F.text, ~F.text.startswith('/'))
 async def save_mem_first(message: Message, state: FSMContext, bot: Bot):
     try:
-        val = int(message.text)
+        val = int((message.text or "").strip())
         if val < 0:
             raise ValueError
         async with async_session_maker() as session:
             conf = await session.get(AIConfig, 1)
             conf.context_limit_first = val
             await session.commit()
-    except ValueError:
-        await message.answer("❌ Введите целое положительное число.")
+    except (TypeError, ValueError):
+        await message.answer("❌ Введите целое неотрицательное число.")
         return
 
     data = await state.get_data()
     msg_id = data.get("message_id_to_edit")
     await state.clear()
-    await message.delete()
-
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 @router.callback_query(F.data == "set_mem_recent")
@@ -9064,35 +9199,28 @@ async def set_mem_recent_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(AdminStates.set_limit_recent, ~F.text.startswith('/'))
+@router.message(AdminStates.set_limit_recent, F.text, ~F.text.startswith('/'))
 async def save_mem_recent(message: Message, state: FSMContext, bot: Bot):
     try:
-        val = int(message.text)
+        val = int((message.text or "").strip())
         if val < 0:
             raise ValueError
         async with async_session_maker() as session:
             conf = await session.get(AIConfig, 1)
             conf.context_limit_recent = val
             await session.commit()
-    except ValueError:
-        await message.answer("❌ Введите целое положительное число.")
+    except (TypeError, ValueError):
+        await message.answer("❌ Введите целое неотрицательное число.")
         return
 
     data = await state.get_data()
     msg_id = data.get("message_id_to_edit")
     await state.clear()
-    await message.delete()
-
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 # -- Провайдеры --
@@ -9128,26 +9256,24 @@ async def set_ai_apikey(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(AdminStates.set_ai_key, ~F.text.startswith('/'))
+@router.message(AdminStates.set_ai_key, F.text, ~F.text.startswith('/'))
 async def save_ai_key(message: Message, state: FSMContext, bot: Bot):
+    key_val = (message.text or "").strip()
+    if not key_val:
+        await message.answer("❌ API-ключ не может быть пустым.")
+        return
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
-        conf.openai_api_key = message.text.strip()
+        conf.openai_api_key = key_val
         await session.commit()
     data = await state.get_data()
     msg_id = data.get("message_id_to_edit")
     await state.clear()
-    await message.delete()
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 @router.callback_query(F.data == "set_ds_apikey")
@@ -9169,40 +9295,45 @@ async def set_kie_apikey(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(AdminStates.set_kie_key, ~F.text.startswith('/'))
+@router.message(AdminStates.set_kie_key, F.text, ~F.text.startswith('/'))
 async def save_kie_key(message: Message, state: FSMContext, bot: Bot):
+    key_val = (message.text or "").strip()
+    if not key_val:
+        await message.answer("❌ API-ключ не может быть пустым.")
+        return
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
-        conf.kie_api_key = message.text.strip()
+        conf.kie_api_key = key_val
         conf.kie_credit_alert_sent = False
-        await session.commit()
-    data = await state.get_data()
-    await state.clear()
-    await message.delete()
-    callback_mock = type("obj", (object,), {"message": type("obj", (object,), {"chat": message.chat, "bot": bot, "message_id": data.get("message_id_to_edit"), "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=data.get("message_id_to_edit"), *args, **kwargs)})(), "bot": bot})()
-    await admin_ai_keys(callback_mock)
-
-
-@router.message(AdminStates.set_deepseek_key, ~F.text.startswith('/'))
-async def save_ds_key(message: Message, state: FSMContext, bot: Bot):
-    async with async_session_maker() as session:
-        conf = await session.get(AIConfig, 1)
-        conf.deepseek_api_key = message.text.strip()
         await session.commit()
     data = await state.get_data()
     msg_id = data.get("message_id_to_edit")
     await state.clear()
-    await message.delete()
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
+
+
+@router.message(AdminStates.set_deepseek_key, F.text, ~F.text.startswith('/'))
+async def save_ds_key(message: Message, state: FSMContext, bot: Bot):
+    key_val = (message.text or "").strip()
+    if not key_val:
+        await message.answer("❌ API-ключ не может быть пустым.")
+        return
+    async with async_session_maker() as session:
+        conf = await session.get(AIConfig, 1)
+        conf.deepseek_api_key = key_val
+        await session.commit()
+    data = await state.get_data()
+    msg_id = data.get("message_id_to_edit")
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 @router.callback_query(F.data == "set_openrouter_apikey")
@@ -9217,26 +9348,24 @@ async def set_openrouter_apikey(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(AdminStates.set_openrouter_key, ~F.text.startswith('/'))
+@router.message(AdminStates.set_openrouter_key, F.text, ~F.text.startswith('/'))
 async def save_openrouter_key(message: Message, state: FSMContext, bot: Bot):
+    key_val = (message.text or "").strip()
+    if not key_val:
+        await message.answer("❌ API-ключ не может быть пустым.")
+        return
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
-        conf.openrouter_api_key = message.text.strip()
+        conf.openrouter_api_key = key_val
         await session.commit()
     data = await state.get_data()
     msg_id = data.get("message_id_to_edit")
     await state.clear()
-    await message.delete()
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 @router.callback_query(F.data == "set_model_openrouter")
@@ -9283,21 +9412,24 @@ async def save_openrouter_model_cb(callback: CallbackQuery, bot: Bot):
 @router.callback_query(F.data.startswith("set_model_"))
 async def set_model_start(callback: CallbackQuery, state: FSMContext):
     target = callback.data.split("_")[2]
+    if target not in ("openai", "deepseek", "kie"):
+        await callback.answer("Неизвестный провайдер.", show_alert=True)
+        return
     await state.set_state(AdminStates.set_model_name)
     await state.update_data(target_provider=target, message_id_to_edit=callback.message.message_id)
 
     builder = InlineKeyboardBuilder()
 
-    # Предлагаем популярные модели кнопками
+    # Предлагаем популярные модели кнопками (провайдер закодирован в callback_data — устойчиво к перезапуску)
     if target == 'openai':
-        builder.button(text="gpt-4o", callback_data="quick_model_gpt-4o")
-        builder.button(text="gpt-4o-mini", callback_data="quick_model_gpt-4o-mini")
+        builder.button(text="gpt-4o", callback_data="quick_model_openai:gpt-4o")
+        builder.button(text="gpt-4o-mini", callback_data="quick_model_openai:gpt-4o-mini")
     elif target == 'deepseek':
-        builder.button(text="deepseek-chat", callback_data="quick_model_deepseek-chat")
-        builder.button(text="deepseek-reasoner", callback_data="quick_model_deepseek-reasoner")
+        builder.button(text="deepseek-chat", callback_data="quick_model_deepseek:deepseek-chat")
+        builder.button(text="deepseek-reasoner", callback_data="quick_model_deepseek:deepseek-reasoner")
     else:
         for model in KIE_CHAT_MODELS:
-            builder.button(text=model, callback_data=f"quick_model_{model}")
+            builder.button(text=model, callback_data=f"quick_model_kie:{model}")
 
     builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
     builder.adjust(2, 1)
@@ -9313,10 +9445,18 @@ async def set_model_start(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("quick_model_"))
 async def quick_set_model(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    model = callback.data.split("quick_model_")[1]
+    raw_payload = callback.data.removeprefix("quick_model_")
     data = await state.get_data()
-    target = data.get('target_provider', 'openai')
-    msg_id = data.get("message_id_to_edit")
+    if ":" in raw_payload:
+        target, model = raw_payload.split(":", 1)
+    else:
+        target = data.get("target_provider")
+        model = raw_payload
+    if target not in ("openai", "deepseek", "kie") or not (model or "").strip():
+        await callback.answer("⚠️ Сессия выбора модели устарела. Откройте провайдера заново.", show_alert=True)
+        return
+    model = model.strip()
+    msg_id = data.get("message_id_to_edit") or getattr(callback.message, "message_id", None)
 
     async with async_session_maker() as session:
         conf = await session.get(AIConfig, 1)
@@ -9324,23 +9464,22 @@ async def quick_set_model(callback: CallbackQuery, state: FSMContext, bot: Bot):
         await session.commit()
 
     await state.clear()
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": callback.message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=callback.message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    await callback.answer(f"Выбрана модель: {model}")
+    await _refresh_admin_ai_keys(callback.message.chat, bot, msg_id)
 
 
-@router.message(AdminStates.set_model_name, ~F.text.startswith('/'))
+@router.message(AdminStates.set_model_name, F.text, ~F.text.startswith('/'))
 async def save_model_name(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    target = data.get('target_provider', 'openai')
-    model = message.text.strip()
+    target = data.get("target_provider")
+    if target not in ("openai", "deepseek", "kie"):
+        await state.clear()
+        await message.answer("⚠️ Сессия выбора модели устарела. Откройте провайдера заново.")
+        return
+    model = (message.text or "").strip()
+    if not model:
+        await message.answer("❌ Название модели не может быть пустым.")
+        return
     msg_id = data.get("message_id_to_edit")
 
     async with async_session_maker() as session:
@@ -9349,17 +9488,11 @@ async def save_model_name(message: Message, state: FSMContext, bot: Bot):
         await session.commit()
 
     await state.clear()
-    await message.delete()
-    callback_mock = type("obj", (object,), {
-        "message": type("obj", (object,), {
-            "chat": message.chat,
-            "bot": bot,
-            "message_id": msg_id,
-            "edit_text": lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, *args, **kwargs),
-        }),
-        "bot": bot,
-    })()
-    await admin_ai_keys(callback_mock)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _refresh_admin_ai_keys(message.chat, bot, msg_id)
 
 
 async def _show_kie_model_picker(callback: CallbackQuery, title: str, field: str, models: tuple[str, ...]):
@@ -9428,17 +9561,25 @@ async def check_kie_credits(callback: CallbackQuery):
 
 # --- ADMIN: Knowledge Base ---
 
+_KB_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".xlsx"}
+_KB_MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+
 @router.callback_query(F.data.startswith("admin_kb_page_"))
 async def admin_kb_list(event, state: FSMContext | None = None):
     await _clear_admin_navigation_state(state)
     if isinstance(event, CallbackQuery):
-        page = int(event.data.split("_")[-1])
+        try:
+            page = int(event.data.split("_")[-1])
+        except (TypeError, ValueError):
+            page = 0
     else:
         page = 0
 
     page_size = 10
     async with async_session_maker() as session:
         total = await session.scalar(select(func.count(KnowledgeBase.id))) or 0
+        ai_conf = await session.get(AIConfig, 1)
     total_pages = max(1, math.ceil(total / page_size)) if total else 1
     page = max(0, min(page, total_pages - 1))
 
@@ -9448,6 +9589,21 @@ async def admin_kb_list(event, state: FSMContext | None = None):
         )
         files = files.scalars().all()
 
+    import vector_store as _vector_store
+    _vs_status_fn = getattr(_vector_store, "get_vector_store_status", None)
+    vs_status = _vs_status_fn() if callable(_vs_status_fn) else {"ready": False, "last_error": None}
+    has_openai_key = bool(ai_conf and (ai_conf.openai_api_key or "").strip())
+    if has_openai_key:
+        emb_status = "OpenAI embeddings ✅"
+    else:
+        emb_status = "⚠️ отключён (не задан OpenAI API ключ для embeddings)"
+    if vs_status.get("last_error"):
+        chroma_status = "⚠️ недоступна"
+    elif vs_status.get("ready"):
+        chroma_status = "OK ✅"
+    else:
+        chroma_status = "инициализируется"
+
     builder = kb.InlineKeyboardBuilder()
     for f in files:
         builder.row(kb.InlineKeyboardButton(text=f"🗑 {f.filename}", callback_data=f"confirm_del_kb_{f.id}_{page}"))
@@ -9456,7 +9612,13 @@ async def admin_kb_list(event, state: FSMContext | None = None):
     builder.row(kb.InlineKeyboardButton(text="➕ Загрузить файл", callback_data="upload_kb_start"))
     builder.row(kb.InlineKeyboardButton(text="⬅️ В раздел ИИ и знаний", callback_data="admin_section_ai"))
 
-    await send_smart_content(event, f"📚 База знаний ({total} файлов):", None, builder.as_markup())
+    await send_smart_content(
+        event,
+        f"📚 <b>База знаний ({total} файлов)</b>\n"
+        f"🔎 RAG: {emb_status} | Векторная БД: {chroma_status}",
+        None,
+        builder.as_markup(),
+    )
 
 
 @router.callback_query(F.data == "upload_kb_start")
@@ -9468,24 +9630,44 @@ async def upload_kb_start(callback: CallbackQuery, state: FSMContext):
     builder = InlineKeyboardBuilder()
     builder.button(text="⬅️ Назад", callback_data="admin_kb_page_0")
 
-    msg = await callback.message.answer("Пришлите файл (PDF, DOCX, TXT) для добавления в базу знаний:",
-                                        reply_markup=builder.as_markup())
+    msg = await callback.message.answer(
+        "Пришлите файл (PDF, DOCX, TXT, MD, XLSX, до 15 МБ) для добавления в базу знаний:",
+        reply_markup=builder.as_markup(),
+    )
     await state.update_data(last_msg_id=msg.message_id)
     try:
         await callback.message.delete()
-    except:
+    except Exception:
         pass
+    await callback.answer()
 
 
 @router.message(AdminStates.upload_kb, F.document)
 async def process_kb_upload(message: Message, state: FSMContext, bot: Bot):
-    await clean_chat_after_input(message, state)
     doc = message.document
+    raw_name = (getattr(doc, "file_name", None) or "").strip()
+    if not raw_name:
+        await message.answer("❌ Не удалось определить имя файла. Отправьте документ с расширением PDF, DOCX, TXT, MD или XLSX.")
+        return
+    ext = Path(raw_name).suffix.lower()
+    if ext not in _KB_ALLOWED_EXTENSIONS:
+        await message.answer(
+            f"❌ Неподдерживаемый формат файла (<code>{html.escape(ext or 'без расширения')}</code>). "
+            "Поддерживаются: PDF, DOCX, TXT, MD, XLSX.",
+            parse_mode="HTML",
+        )
+        return
+    file_size = getattr(doc, "file_size", None)
+    if isinstance(file_size, int) and file_size > _KB_MAX_UPLOAD_BYTES:
+        await message.answer("❌ Файл слишком большой (максимум 15 МБ).")
+        return
+
+    await clean_chat_after_input(message, state)
     async with async_session_maker() as session:
-        session.add(IndexingQueue(file_id=doc.file_id, filename=doc.file_name, uploader_id=message.from_user.id))
+        session.add(IndexingQueue(file_id=doc.file_id, filename=raw_name, uploader_id=message.from_user.id))
         await session.commit()
 
-    asyncio.create_task(send_temp_notification(bot, message.chat.id, f"✅ Файл {doc.file_name} добавлен в очередь."))
+    asyncio.create_task(send_temp_notification(bot, message.chat.id, f"✅ Файл {raw_name} добавлен в очередь."))
     await state.clear()
 
     await admin_kb_list(message)
@@ -9494,19 +9676,33 @@ async def process_kb_upload(message: Message, state: FSMContext, bot: Bot):
 async def _execute_kb_file_delete(callback: CallbackQuery, state: FSMContext | None, fid: int, page: int):
     await _clear_admin_navigation_state(state)
 
-    # Удаление из SQL
-    async with async_session_maker() as session:
-        await session.execute(text("DELETE FROM knowledge_base WHERE id = :fid"), {"fid": fid})
-        await session.execute(text("DELETE FROM topic_kb_association WHERE knowledge_base_id = :fid"), {"fid": fid})
-        await session.commit()
-
-    # Удаление из векторной базы
+    # 1. Сначала удаляем векторы из ChromaDB через единый singleton vector_store (в отдельном потоке).
+    # При недоступности или ошибке ChromaDB НЕ удаляем запись из SQL и НЕ сообщаем об успехе,
+    # чтобы исключить осиротевшие векторы и попадание старых чанков при повторном использовании ID (AI-033).
     try:
-        client = chromadb.PersistentClient(path="./chroma_db")
-        col = client.get_or_create_collection(name="knowledge_base")
-        col.delete(where={"file_id": fid})
+        import vector_store as _vector_store
+
+        def _delete_vectors(file_id: int) -> None:
+            col = _vector_store.get_collection()
+            if col is None:
+                raise RuntimeError("ChromaDB collection is unavailable")
+            col.delete(where={"file_id": int(file_id)})
+
+        await asyncio.to_thread(_delete_vectors, fid)
     except Exception as e:
-        vector_logger.error(f"Vector delete error: {e}")
+        vector_logger.error("Vector delete error for file_id=%s: error_type=%s", fid, type(e).__name__)
+        await callback.answer(
+            "❌ Не удалось удалить векторы из ChromaDB. Файл не удалён, повторите попытку позже.",
+            show_alert=True,
+        )
+        await admin_kb_list(callback)
+        return
+
+    # 2. Удаление из SQL: сначала дочерние связи topic_kb_association (критично для PostgreSQL FK!), затем knowledge_base
+    async with async_session_maker() as session:
+        await session.execute(text("DELETE FROM topic_kb_association WHERE knowledge_base_id = :fid"), {"fid": fid})
+        await session.execute(text("DELETE FROM knowledge_base WHERE id = :fid"), {"fid": fid})
+        await session.commit()
 
     await callback.answer("Файл удален.")
     await admin_kb_list(callback)
@@ -10149,15 +10345,11 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                     get_trace_id(),
                 )
         except TelegramBadRequest:
-            # HTML сломан — отправляем без разметки
+            # HTML сломан в текущем чанке — снимаем теги именно с него без рассинхрона индексов
             try:
-                clean = remove_markdown(text)
-                plain_chunks = split_html_message(clean, 4090)
-                idx = min(i, len(plain_chunks) - 1)
-                last_message = await _send_chunk(
-                    plain_chunks[idx] if plain_chunks else chunk,
-                    mode=None,
-                )
+                from md_utils import strip_telegram_html
+                plain_chunk = strip_telegram_html(chunk) or remove_markdown(chunk)
+                last_message = await _send_chunk(plain_chunk[:4090], mode=None)
                 delivered_count += 1
             except TelegramForbiddenError:
                 logger.info("Delivery skipped (plain fallback): user blocked bot chat_id=%s", chat_id)
@@ -17186,6 +17378,16 @@ async def ureset_dialog(callback: CallbackQuery, state: FSMContext | None = None
                 completed_at=msk_now(),
             )
         )
+        # Clear quick-note dialogue/handoff pointers referencing deleted DBMessage rows
+        await session.execute(
+            delete(JournalAiOperation).where(
+                JournalAiOperation.user_id == user_id,
+                or_(
+                    JournalAiOperation.operation_key.like("quick_note_msg:%"),
+                    JournalAiOperation.operation_key.like("quick_note_handoff:%"),
+                ),
+            )
+        )
         # Clear persisted FSM state rows for target user so stale chatting/test states do not survive reset
         await session.execute(
             delete(FSMStateRecord).where(FSMStateRecord.key.like(f"%:{user_id}:{user_id}"))
@@ -17352,6 +17554,21 @@ async def ureset_full(callback: CallbackQuery, state: FSMContext | None = None):
         # Диалог
         await session.execute(delete(DBMessage).where(DBMessage.user_id == user_id))
 
+        # Дневник и оперативные заметки (JournalAnswer удаляется первым по FK -> JournalEntry)
+        user_entry_ids = (
+            await session.scalars(select(JournalEntry.id).where(JournalEntry.user_id == user_id))
+        ).all()
+        if user_entry_ids:
+            await session.execute(delete(JournalAnswer).where(JournalAnswer.entry_id.in_(user_entry_ids)))
+        await session.execute(delete(JournalEntry).where(JournalEntry.user_id == user_id))
+        await session.execute(delete(JournalReward).where(JournalReward.user_id == user_id))
+        await session.execute(delete(JournalAiOperation).where(JournalAiOperation.user_id == user_id))
+        await session.execute(delete(JournalSettings).where(JournalSettings.user_id == user_id))
+        await session.execute(delete(QuickNote).where(QuickNote.user_id == user_id))
+        await session.execute(
+            delete(FSMStateRecord).where(FSMStateRecord.key.like(f"%:{user_id}:{user_id}"))
+        )
+
         # Привычки
         await session.execute(delete(Habit).where(Habit.user_id == user_id))
 
@@ -17368,6 +17585,7 @@ async def ureset_full(callback: CallbackQuery, state: FSMContext | None = None):
             user.ai_disclaimer_shown = False
             user.ai_disclaimer_accepted_at = None
             user.ai_disclaimer_version = 0
+            user.journal_points = 0
             await session.execute(delete(AiDisclaimerClaim).where(AiDisclaimerClaim.user_id == user_id))
             if user.subscription and user.subscription.payment_provider in {"Trial Welcome", "Trial Promo"}:
                 _expire_client_subscription(user)
@@ -17432,7 +17650,7 @@ async def admin_history_view(callback: CallbackQuery, state: FSMContext | None =
             .offset(page * limit)
         )
         messages = messages_res.scalars().all()
-    text_header = f"📜 <b>История клиента:</b> {user.first_name} ({user.id})\n\n"
+    text_header = f"📜 <b>История клиента:</b> {html.escape(str(user.first_name or ''))} ({user.id})\n\n"
     content_text = text_header
 
     current_dialogue = None
@@ -17539,8 +17757,11 @@ async def admin_history_download(callback: CallbackQuery, state: FSMContext | No
     file_data = file_content.encode('utf-8')
     input_file = BufferedInputFile(file_data, filename=f"history_{user.id}.txt")
 
-    await callback.message.answer_document(input_file, caption=f"📄 Полная история: <b>{user.first_name}</b>",
-                                           parse_mode='HTML')
+    await callback.message.answer_document(
+        input_file,
+        caption=f"📄 Полная история: <b>{html.escape(str(user.first_name or ''))}</b>",
+        parse_mode='HTML',
+    )
     await callback.answer()
 
 

@@ -24,6 +24,14 @@ def msk_now() -> datetime:
     return datetime.now(MSK_TZ).replace(tzinfo=None)
 
 
+def user_local_date(timezone_name: str | None = None, now_msk: datetime | None = None):
+    """Return the user's current local calendar date based on their habit_timezone (defaults to MSK)."""
+    base_msk = normalize_msk_naive(now_msk) if now_msk is not None else msk_now()
+    moscow = ZoneInfo(DEFAULT_HABIT_TIMEZONE)
+    local_dt = base_msk.replace(tzinfo=moscow).astimezone(resolve_habit_timezone(timezone_name))
+    return local_dt.date()
+
+
 def normalize_msk_naive(dt: datetime | None) -> datetime:
     """Normalize datetimes to naive Moscow time without double-shifting naive MSK values."""
     if dt is None:

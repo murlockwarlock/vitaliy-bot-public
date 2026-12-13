@@ -45,9 +45,7 @@ async def export_user_dialogue_history(
     """Exports all dialogues for a given user into human-readable text."""
     query = select(Message).where(Message.user_id == user_id)
     if topic_slug:
-        topic = await session.scalar(select(Topic).where(Topic.slug == topic_slug))
-        if topic:
-            query = query.where(Message.topic_id == topic.id)
+        query = query.where(Message.topic_slug == topic_slug)
 
     query = query.order_by(Message.dialogue_id.asc(), Message.id.asc())
     result = await session.execute(query)
@@ -103,7 +101,7 @@ def metadata_export_entry(
     funnel_info = None
     if funnel_state:
         funnel_info = {
-            "stage": funnel_state.current_stage,
+            "stage": getattr(funnel_state, "stage", None),
             "is_active": funnel_state.is_active,
             "updated_at": funnel_state.updated_at.isoformat() if getattr(funnel_state, 'updated_at', None) else None,
         }

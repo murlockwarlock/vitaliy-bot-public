@@ -3,10 +3,14 @@ from __future__ import annotations
 import ast
 import html
 import json
+import logging
+import math
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 TRUTHY_VALUES = {"1", "true", "+", "yes", "y", "да", "д", "истина"}
@@ -363,8 +367,10 @@ def progress_bar(current: int, total: int, length: int = 10) -> str:
 
 
 def build_question_text(question: Any, index: int, total: int, show_progress: bool = True) -> str:
-    lines = [f"<b>Вопрос {index + 1} из {total}</b>"]
-    lines.append("")
+    lines: list[str] = []
+    if show_progress:
+        lines.append(f"<b>Вопрос {index + 1} из {total}</b>")
+        lines.append("")
     question_text = html.escape(str(getattr(question, "text", "") or ""))
     lines.append(f"<b>{question_text}</b>")
     comment = (getattr(question, "comment", None) or "").strip()
@@ -435,7 +441,12 @@ def make_option_answer_record(question: Any, question_index: int, callback_paylo
     if option_index < 0 or option_index >= len(options):
         raise ValueError("Такого варианта ответа нет.")
     option = options[option_index]
-    return make_answer_record(question, question_index, option.text, option.value)
+    numeric_value = option.value
+    if numeric_value is not None and bool(getattr(question, "is_reverse", False)):
+        numeric_options = [opt.value for opt in options if opt.value is not None]
+        if numeric_options:
+            numeric_value = float(min(numeric_options) + max(numeric_options) - numeric_value)
+    return make_answer_record(question, question_index, option.text, numeric_value)
 
 
 def make_text_answer_record(question: Any, question_index: int, answer_text: str) -> dict[str, Any]:
@@ -463,7 +474,8 @@ def build_answers_report(questions: list[Any], answers: list[dict[str, Any]]) ->
 def validate_formulas(questions: list[Any], formulas: list[dict[str, str]]) -> list[str]:
     numeric_vars = set()
     errors = []
-    for index, question in enumerate(questions):
+    active_questions = [q for q in questions if bool(getattr(q, "is_active", True))]
+    for index, question in enumerate(active_questions):
         variable = get_question_variable(question, index)
         options = get_answer_options(question)
         if question_accepts_text(question):
@@ -473,7 +485,7 @@ def validate_formulas(questions: list[Any], formulas: list[dict[str, str]]) -> l
 
     for formula in formulas:
         name = formula.get("name") or "formula"
-        expression = formula.get("formula") or ""
+        expression = formula.get("formula") or formula.get("expression") or ""
         try:
             names = _formula_names(expression)
         except ValueError as exc:
@@ -529,13 +541,27 @@ def calculate_formulas(answers: list[dict[str, Any]], formulas: list[dict[str, s
     values = {
         str(item.get("variable")): float(item["numeric_value"])
         for item in answers
-        if item.get("variable") and isinstance(item.get("numeric_value"), (int, float))
+        if item.get("variable")
+        and isinstance(item.get("numeric_value"), (int, float))
+        and math.isfinite(float(item["numeric_value"]))
     }
-    return {
-        str(formula["name"]): _safe_eval_formula(str(formula["formula"]), values)
-        for formula in formulas
-        if formula.get("name") and formula.get("formula")
-    }
+    results: dict[str, float] = {}
+    for formula in formulas:
+        if not isinstance(formula, dict):
+            continue
+        name = str(formula.get("name") or "").strip()
+        expr = str(formula.get("formula") or formula.get("expression") or "").strip()
+        if not name or not expr:
+            continue
+        try:
+            computed = _safe_eval_formula(expr, values)
+            if isinstance(computed, complex) or not math.isfinite(computed):
+                raise ValueError("Результат формулы не является конечным числом")
+            results[name] = float(computed)
+        except (ValueError, ZeroDivisionError, OverflowError, ArithmeticError) as exc:
+            logger.warning("Skipping failed test formula name=%s error=%s", name, type(exc).__name__)
+            continue
+    return results
 
 
 def build_prompt_payload(
@@ -633,6 +659,18 @@ def _formula_names(expression: str) -> set[str]:
     return names
 
 
+_MAX_FORMULA_EXPONENT = 100.0
+
+
+def _ensure_finite_real(value: Any) -> float:
+    if isinstance(value, complex):
+        raise ValueError("Формула дала комплексное число")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Формула дала неконечный результат (NaN/Inf)")
+    return result
+
+
 def _safe_eval_formula(expression: str, values: dict[str, float]) -> float:
     tree = ast.parse(expression, mode="eval")
     _formula_names(expression)
@@ -641,32 +679,36 @@ def _safe_eval_formula(expression: str, values: dict[str, float]) -> float:
         if isinstance(node, ast.Expression):
             return eval_node(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return float(node.value)
+            return _ensure_finite_real(node.value)
         if isinstance(node, ast.Name):
             if node.id not in values:
                 raise ValueError(f"Нет значения для переменной {node.id}")
-            return values[node.id]
+            return _ensure_finite_real(values[node.id])
         if isinstance(node, ast.UnaryOp):
             value = eval_node(node.operand)
             if isinstance(node.op, ast.USub):
-                return -value
+                return _ensure_finite_real(-value)
             if isinstance(node.op, ast.UAdd):
-                return value
+                return _ensure_finite_real(value)
         if isinstance(node, ast.BinOp):
             left = eval_node(node.left)
             right = eval_node(node.right)
             if isinstance(node.op, ast.Add):
-                return left + right
+                return _ensure_finite_real(left + right)
             if isinstance(node.op, ast.Sub):
-                return left - right
+                return _ensure_finite_real(left - right)
             if isinstance(node.op, ast.Mult):
-                return left * right
+                return _ensure_finite_real(left * right)
             if isinstance(node.op, ast.Div):
-                return left / right
+                return _ensure_finite_real(left / right)
             if isinstance(node.op, ast.Pow):
-                return left ** right
+                if abs(right) > _MAX_FORMULA_EXPONENT:
+                    raise ValueError(f"Показатель степени превышает лимит {_MAX_FORMULA_EXPONENT:g}")
+                if left < 0 and not float(right).is_integer():
+                    raise ValueError("Возведение отрицательного числа в дробную степень не поддерживается")
+                return _ensure_finite_real(left ** right)
             if isinstance(node.op, ast.Mod):
-                return left % right
+                return _ensure_finite_real(left % right)
         raise ValueError(f"Нельзя вычислить элемент формулы {type(node).__name__}")
 
-    return eval_node(tree)
+    return _ensure_finite_real(eval_node(tree))

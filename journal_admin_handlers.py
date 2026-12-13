@@ -306,14 +306,14 @@ async def admin_journal_q_add_handler(callback: CallbackQuery, state: FSMContext
     await callback.answer()
 
 
-@router.message(JournalAdminStates.new_question_text)
+@router.message(JournalAdminStates.new_question_text, F.text, ~F.text.startswith("/"))
 async def admin_journal_q_add_submit(message: Message, state: FSMContext):
     if not await _ensure_admin(message):
         return
     try:
         payload = _journal_question_payload(message.text or "")
     except (ValueError, json.JSONDecodeError) as exc:
-        await message.answer(f"⚠️ Не удалось разобрать вопрос: {html.escape(str(exc))}")
+        await message.answer(f"⚠️ Не удалось разобрать вопрос: {html.escape(str(exc))}", parse_mode="HTML")
         return
 
     data = await state.get_data()
@@ -363,9 +363,13 @@ async def admin_journal_q_type_handler(callback: CallbackQuery, state: FSMContex
     if len(parts) < 3:
         await callback.answer("Ошибка параметров.", show_alert=True)
         return
-    qid, page = int(parts[1]), int(parts[2])
+    try:
+        qid, page = int(parts[1]), int(parts[2])
+    except (TypeError, ValueError):
+        await callback.answer("Ошибка параметров.", show_alert=True)
+        return
     current_state = await state.get_state()
-    if current_state is not None:
+    if current_state is not None and current_state != JournalAdminStates.guided_question_type.state:
         context = await _journal_guided_context(state, qid, page, stage="type")
         if context is None:
             await _reject_stale_journal_callback(callback)
@@ -532,7 +536,7 @@ async def admin_journal_q_edit_handler(callback: CallbackQuery, state: FSMContex
     await callback.answer()
 
 
-@router.message(JournalAdminStates.edit_question_text)
+@router.message(JournalAdminStates.edit_question_text, F.text, ~F.text.startswith("/"))
 async def admin_journal_q_edit_submit(message: Message, state: FSMContext):
     if not await _ensure_admin(message):
         return
@@ -546,7 +550,7 @@ async def admin_journal_q_edit_submit(message: Message, state: FSMContext):
             try:
                 payload = _journal_question_payload(message.text or "", q)
             except (ValueError, json.JSONDecodeError) as exc:
-                await message.answer(f"⚠️ Не удалось сохранить вопрос: {html.escape(str(exc))}")
+                await message.answer(f"⚠️ Не удалось сохранить вопрос: {html.escape(str(exc))}", parse_mode="HTML")
                 return
             q.text = payload["text"]
             q.question_type = payload["question_type"]
@@ -793,7 +797,7 @@ async def admin_journal_pts_edit_handler(callback: CallbackQuery, state: FSMCont
     await callback.answer()
 
 
-@router.message(JournalAdminStates.edit_points)
+@router.message(JournalAdminStates.edit_points, F.text, ~F.text.startswith("/"))
 async def admin_journal_pts_edit_submit(message: Message, state: FSMContext):
     if not await _ensure_admin(message):
         return

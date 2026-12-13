@@ -2618,3 +2618,128 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     if top:
                         top.is_paid = orig_topic_paid
                 await session.commit()
+
+    async def test_17_kb_delete_fk_order_and_concurrent_test_cas_postgresql(self):
+        """PostgreSQL 18 MVCC + FK enforcement test for AI-033 (KB delete FK order) and AI-029 (TestSession CAS)."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import handlers
+        import test_system_handlers
+        from database import KnowledgeBase, TestAttempt, TestQuestion, TestSession, TestSet, Topic
+
+        uid = self._unique_id(5100000)
+        await self._create_test_user(uid)
+        fid = None
+        ts_id = None
+        topic_slug = f"pg_kb_topic_{uuid.uuid4().hex[:8]}"
+
+        try:
+            # 1. AI-033: Real PostgreSQL FK constraint between topic_kb_association and knowledge_base
+            async with self.session_maker() as session:
+                topic = Topic(slug=topic_slug, name="PG KB Test", system_prompt="prompt")
+                kb_file = KnowledgeBase(filename="pg_kb.txt", indexed_content="pg sample content")
+                session.add_all([topic, kb_file])
+                await session.flush()
+                await session.execute(
+                    text("INSERT INTO topic_kb_association (topic_id, knowledge_base_id) VALUES (:tid, :fid)"),
+                    {"tid": topic.id, "fid": kb_file.id},
+                )
+                await session.commit()
+                fid = kb_file.id
+
+            del_col = MagicMock()
+            cb = MagicMock()
+            cb.answer = AsyncMock()
+            with patch("handlers.async_session_maker", self.session_maker), \
+                 patch("vector_store.get_collection", return_value=del_col), \
+                 patch("handlers.admin_kb_list", new=AsyncMock()):
+                await handlers._execute_kb_file_delete(cb, None, fid, 0)
+
+            del_col.delete.assert_called_once_with(where={"file_id": fid})
+            async with self.session_maker() as session:
+                self.assertIsNone(await session.get(KnowledgeBase, fid))
+                assoc_count = (
+                    await session.execute(
+                        text("SELECT COUNT(*) FROM topic_kb_association WHERE knowledge_base_id = :fid"),
+                        {"fid": fid},
+                    )
+                ).scalar()
+                self.assertEqual(assoc_count, 0)
+
+            # 2. AI-029: Truly concurrent TestSession._save_answer CAS across 6 independent PG18 sessions
+            async with self.session_maker() as session:
+                ts = TestSet(title="PG Race Test", slug=f"pg_race_{uuid.uuid4().hex[:8]}", is_enabled=True)
+                session.add(ts)
+                await session.flush()
+                q1 = TestQuestion(test_set_id=ts.id, text="Q1", order_num=1, question_type="scale", variable_name="q1", is_active=True)
+                q2 = TestQuestion(test_set_id=ts.id, text="Q2", order_num=2, question_type="scale", variable_name="q2", is_active=True)
+                session.add_all([q1, q2])
+                await session.flush()
+                attempt = TestAttempt(
+                    user_id=uid,
+                    test_set_id=ts.id,
+                    status="in_progress",
+                    dialogue_id=1,
+                    answers="[]",
+                )
+                session.add(attempt)
+                await session.flush()
+                tsess = TestSession(
+                    user_id=uid,
+                    test_set_id=ts.id,
+                    attempt_id=attempt.id,
+                    invocation_dialogue_id=1,
+                    current_question_index=0,
+                    answers="[]",
+                    is_finished=False,
+                )
+                session.add(tsess)
+                await session.commit()
+                ts_id = ts.id
+                attempt_id = attempt.id
+
+            barrier = asyncio.Barrier(6)
+
+            async def _cas_worker(opt_idx: int):
+                await barrier.wait()
+                with patch("test_system_handlers.async_session_maker", self.session_maker):
+                    try:
+                        await test_system_handlers._save_answer(uid, f"test_opt_0_{opt_idx}", is_text=False)
+                        return "won"
+                    except ValueError:
+                        return "rejected"
+
+            outcomes = await asyncio.gather(*(_cas_worker(i % 5) for i in range(6)))
+            self.assertEqual(outcomes.count("won"), 1, "Strictly 1 concurrent PG18 session may win _save_answer CAS")
+            self.assertEqual(outcomes.count("rejected"), 5)
+
+            async with self.session_maker() as session:
+                sess_after = await session.scalar(select(TestSession).where(TestSession.user_id == uid))
+                self.assertEqual(sess_after.current_question_index, 1)
+                self.assertEqual(len(json.loads(sess_after.answers)), 1)
+
+            # 3. AI-029: Concurrent atomic TestAttempt completion claim ('in_progress' -> 'completing')
+            barrier_fin = asyncio.Barrier(6)
+
+            async def _finish_claim_worker():
+                await barrier_fin.wait()
+                async with self.session_maker() as s:
+                    res = await s.execute(
+                        update(TestAttempt)
+                        .where(TestAttempt.id == attempt_id, TestAttempt.status == "in_progress")
+                        .values(status="completing")
+                    )
+                    await s.commit()
+                    return res.rowcount
+
+            claim_counts = await asyncio.gather(*(_finish_claim_worker() for _ in range(6)))
+            self.assertEqual(sum(claim_counts), 1, "Strictly 1 concurrent PG18 session may claim TestAttempt completion")
+        finally:
+            async with self.session_maker() as session:
+                await session.execute(delete(TestSession).where(TestSession.user_id == uid))
+                await session.execute(delete(TestAttempt).where(TestAttempt.user_id == uid))
+                if ts_id is not None:
+                    await session.execute(delete(TestQuestion).where(TestQuestion.test_set_id == ts_id))
+                    await session.execute(delete(TestSet).where(TestSet.id == ts_id))
+                await session.execute(delete(Topic).where(Topic.slug == topic_slug))
+                await session.execute(delete(User).where(User.id == uid))
+                await session.commit()

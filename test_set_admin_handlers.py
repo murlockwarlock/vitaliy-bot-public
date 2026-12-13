@@ -317,6 +317,12 @@ async def handle_new_title(message: Message, state: FSMContext):
         return
     title = message.text.strip()
     slug_candidate = _slugify(title)
+    if not title or not slug_candidate:
+        await message.answer(
+            "⚠️ Название должно содержать буквы или цифры, чтобы можно было сформировать системный идентификатор (slug). Попробуйте ещё раз:",
+            reply_markup=_cancel_kb("admin_test_sets_list"),
+        )
+        return
     await state.update_data(new_title=title, new_slug=slug_candidate)
     await state.set_state(TestSetAdminStates.waiting_new_slug)
     builder = InlineKeyboardBuilder()
@@ -574,6 +580,9 @@ async def toggle_ts_calc(callback: CallbackQuery, state: FSMContext | None = Non
                 await callback.answer("Сначала загрузите формулы для этого набора.", show_alert=True)
                 return
             ts.calculation_enabled = not ts.calculation_enabled
+            ts.formulas_enabled = bool(ts.calculation_enabled)
+            if not ts.calculation_enabled and ts.interpretation_input_mode == "formulas":
+                ts.interpretation_input_mode = "all"
             await session.commit()
     await render_test_set_details(callback, ts_id)
     await callback.answer()
@@ -778,7 +787,7 @@ async def _save_guided_question(
         await session.flush()
         questions = list((await session.scalars(
             select(TestQuestion)
-            .where(TestQuestion.test_set_id == ts_id)
+            .where(TestQuestion.test_set_id == ts_id, TestQuestion.is_active == True)
             .order_by(TestQuestion.order_num.asc(), TestQuestion.id.asc())
         )).all())
         formulas = []
@@ -1005,22 +1014,43 @@ async def view_test_set_questions(callback: CallbackQuery, state: FSMContext | N
         return
     if state is not None:
         await state.clear()
-    ts_id = int(callback.data.split("ts_view_q_")[1])
+    raw_tail = callback.data.split("ts_view_q_", 1)[1]
+    page = 0
+    if "_p_" in raw_tail:
+        ts_part, page_part = raw_tail.split("_p_", 1)
+        try:
+            ts_id = int(ts_part)
+            page = max(0, int(page_part))
+        except ValueError:
+            await callback.answer("Ошибка параметров.", show_alert=True)
+            return
+    else:
+        try:
+            ts_id = int(raw_tail)
+        except ValueError:
+            await callback.answer("Ошибка параметров.", show_alert=True)
+            return
+
     async with async_session_maker() as session:
         questions = (await session.execute(
-            select(TestQuestion).where(TestQuestion.test_set_id == ts_id).order_by(TestQuestion.order_num.asc())
+            select(TestQuestion).where(TestQuestion.test_set_id == ts_id).order_by(TestQuestion.order_num.asc(), TestQuestion.id.asc())
         )).scalars().all()
 
     if not questions:
         await callback.answer("В этом наборе еще нет вопросов.", show_alert=True)
         return
 
+    page_size = 15
+    total_pages = max(1, math.ceil(len(questions) / page_size))
+    page = max(0, min(page, total_pages - 1))
+    page_questions = questions[page * page_size : (page + 1) * page_size]
+
     lines = [
-        f"📋 <b>Вопросы набора ({len(questions)} шт.):</b>",
+        f"📋 <b>Вопросы набора ({len(questions)} шт., стр. {page + 1}/{total_pages}):</b>",
         "Нажми на вопрос, чтобы изменить текст, тип, варианты или порядок.",
     ]
     builder = InlineKeyboardBuilder()
-    for q in questions[:30]:
+    for q in page_questions:
         opts = get_answer_options(q)
         type_label = _question_type_label(get_question_type(q))
         status = "" if q.is_active else " ⏸"
@@ -1034,8 +1064,12 @@ async def view_test_set_questions(callback: CallbackQuery, state: FSMContext | N
             InlineKeyboardButton(text="⬇️", callback_data=f"ts_q_down_{ts_id}_{q.id}"),
         )
 
-    if len(questions) > 30:
-        lines.append(f"\n<i>... и еще {len(questions) - 30} вопросов</i>")
+    if total_pages > 1:
+        builder.row(*standard_pagination_row(
+            page,
+            total_pages,
+            lambda target: f"ts_view_q_{ts_id}_p_{target}",
+        ))
 
     builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"edit_testset_{ts_id}"))
     await callback.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
@@ -1118,18 +1152,31 @@ async def save_question_edit(message: Message, state: FSMContext):
             question.answer_options_json = payload["answer_options_json"]
             question.order_num = order_num
 
+            ts = await session.get(TestSet, ts_id)
             all_questions = list((await session.scalars(
                 select(TestQuestion)
                 .where(TestQuestion.test_set_id == ts_id)
                 .order_by(TestQuestion.order_num.asc(), TestQuestion.id.asc())
             )).all())
             ordered_questions = reorder_questions(all_questions, question.id, order_num)
-            errors = validate_test_definition(ordered_questions)
+            existing_formulas = []
+            if ts and ts.formulas_json:
+                try:
+                    loaded_f = json.loads(ts.formulas_json)
+                    existing_formulas = _normalize_formulas_for_validation(loaded_f)
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    raise ValueError("Действующие правила расчёта повреждены; изменение отменено.") from exc
+            active_ordered = [q for q in ordered_questions if bool(getattr(q, "is_active", True))]
+            errors = validate_test_definition(active_ordered, existing_formulas)
             if errors:
                 raise ValueError("\n".join(errors[:8]))
             await session.commit()
     except (ValueError, json.JSONDecodeError) as exc:
-        await message.answer(f"Не удалось сохранить вопрос:\n{html.escape(str(exc))}", reply_markup=_cancel_kb(f"edit_testset_{ts_id}"))
+        await message.answer(
+            f"Не удалось сохранить вопрос:\n{html.escape(str(exc))}",
+            reply_markup=_cancel_kb(f"edit_testset_{ts_id}"),
+            parse_mode="HTML",
+        )
         return
 
     await state.clear()
@@ -1151,6 +1198,7 @@ async def _move_question(callback: CallbackQuery, direction: int, state: FSMCont
         return
 
     async with async_session_maker() as session:
+        ts = await session.get(TestSet, ts_id)
         questions = list((await session.scalars(
             select(TestQuestion)
             .where(TestQuestion.test_set_id == ts_id)
@@ -1159,7 +1207,19 @@ async def _move_question(callback: CallbackQuery, direction: int, state: FSMCont
         index = next((idx for idx, item in enumerate(questions) if item.id == question_id), -1)
         target = index + direction
         if 0 <= index < len(questions) and 0 <= target < len(questions):
-            reorder_questions(questions, question_id, target + 1)
+            ordered = reorder_questions(questions, question_id, target + 1)
+            existing_formulas = []
+            if ts and ts.formulas_json:
+                try:
+                    existing_formulas = _normalize_formulas_for_validation(json.loads(ts.formulas_json))
+                except Exception:
+                    existing_formulas = []
+            active_ordered = [q for q in ordered if bool(getattr(q, "is_active", True))]
+            errors = validate_test_definition(active_ordered, existing_formulas)
+            if errors:
+                await session.rollback()
+                await callback.answer(errors[0][:180], show_alert=True)
+                return
             await session.commit()
 
     await render_test_set_details(callback, ts_id)
@@ -1194,7 +1254,7 @@ async def start_upload_questions(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(TestSetAdminStates.waiting_questions_file, F.document | F.text)
+@router.message(TestSetAdminStates.waiting_questions_file, F.document | (F.text & ~F.text.startswith("/")))
 async def handle_questions_upload(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(_extract_user_id(message)):
         return
@@ -1315,7 +1375,8 @@ async def handle_questions_upload(message: Message, state: FSMContext, bot: Bot)
                 session.add(TestQuestion(test_set_id=ts_id, **filtered))
 
             if parsed_formulas:
-                ts.formulas_json = json.dumps(parsed_formulas, ensure_ascii=False)
+                normalized_pf = _normalize_formulas_for_validation(parsed_formulas)
+                ts.formulas_json = json.dumps(normalized_pf, ensure_ascii=False)
                 ts.formulas_enabled = True
                 ts.calculation_enabled = True
 
@@ -1324,6 +1385,7 @@ async def handle_questions_upload(message: Message, state: FSMContext, bot: Bot)
         await message.answer(
             f"❌ Вопросы не сохранены: {html.escape(str(exc))}",
             reply_markup=_cancel_kb(f"edit_testset_{ts_id}"),
+            parse_mode="HTML",
         )
         return
 
@@ -1349,7 +1411,7 @@ async def start_upload_formulas(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(TestSetAdminStates.waiting_formulas_file, F.document | F.text)
+@router.message(TestSetAdminStates.waiting_formulas_file, F.document | (F.text & ~F.text.startswith("/")))
 async def handle_formulas_upload(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(_extract_user_id(message)):
         return
@@ -1361,12 +1423,14 @@ async def handle_formulas_upload(message: Message, state: FSMContext, bot: Bot):
 
     file_io = io.BytesIO()
     filename = ""
+    is_chat_text = False
 
     if message.document:
         filename = (message.document.file_name or "").lower()
         await bot.download(message.document, destination=file_io)
         file_io.seek(0)
     elif message.text and not message.text.startswith("/"):
+        is_chat_text = True
         filename = "formulas.json"
         file_io.write(message.text.encode("utf-8"))
         file_io.seek(0)
@@ -1376,15 +1440,29 @@ async def handle_formulas_upload(message: Message, state: FSMContext, bot: Bot):
 
     parsed_formulas = None
     try:
-        if filename.endswith(".json") or filename == "formulas.json":
+        if filename.endswith(".json"):
             raw_str = file_io.getvalue().decode("utf-8", errors="replace").strip()
-            data = json.loads(raw_str)
-            if isinstance(data, list):
-                parsed_formulas = data
-            elif isinstance(data, dict):
-                parsed_formulas = data.get("formulas", [data])
-            else:
-                raise ValueError("JSON must be a list of formulas or an object with 'formulas' key.")
+            try:
+                loaded_data = json.loads(raw_str)
+                if isinstance(loaded_data, list):
+                    parsed_formulas = loaded_data
+                elif isinstance(loaded_data, dict):
+                    parsed_formulas = loaded_data.get("formulas", [loaded_data])
+                else:
+                    raise ValueError("JSON must be a list of formulas or an object with 'formulas' key.")
+            except (json.JSONDecodeError, ValueError):
+                if is_chat_text:
+                    # Also accept pasted CSV / TXT formulas directly in chat (AI-049)
+                    csv_io = io.BytesIO(raw_str.encode("utf-8"))
+                    parsed_formulas = await parse_formulas_file(csv_io, "formulas.csv")
+                    if not parsed_formulas:
+                        parsed_formulas = []
+                        for f_line in raw_str.splitlines():
+                            m = re.match(r"^\s*([^=:]+)[=:](.+)$", f_line.strip())
+                            if m:
+                                parsed_formulas.append({"name": m.group(1).strip(), "formula": m.group(2).strip()})
+                else:
+                    raise
         else:
             file_io.seek(0)
             parsed_formulas = await parse_formulas_file(file_io, filename)
@@ -1397,19 +1475,20 @@ async def handle_formulas_upload(message: Message, state: FSMContext, bot: Bot):
         return
 
     try:
+        normalized_formulas = _normalize_formulas_for_validation(parsed_formulas)
         async with async_session_maker() as session:
             ts = await session.get(TestSet, ts_id)
             if not ts:
                 raise ValueError("Набор тестов не найден.")
             questions = list((await session.scalars(
                 select(TestQuestion)
-                .where(TestQuestion.test_set_id == ts_id)
+                .where(TestQuestion.test_set_id == ts_id, TestQuestion.is_active == True)
                 .order_by(TestQuestion.order_num.asc(), TestQuestion.id.asc())
             )).all())
-            validation_errors = _validate_import_definition(questions, parsed_formulas)
+            validation_errors = _validate_import_definition(questions, normalized_formulas)
             if validation_errors:
                 raise ValueError("\n".join(validation_errors[:12]))
-            ts.formulas_json = json.dumps(parsed_formulas, ensure_ascii=False)
+            ts.formulas_json = json.dumps(normalized_formulas, ensure_ascii=False)
             ts.calculation_enabled = True
             ts.formulas_enabled = True
             await session.commit()
@@ -1417,6 +1496,7 @@ async def handle_formulas_upload(message: Message, state: FSMContext, bot: Bot):
         await message.answer(
             f"❌ Правила расчёта не сохранены:\n{html.escape(str(exc))}",
             reply_markup=_cancel_kb(f"edit_testset_{ts_id}"),
+            parse_mode="HTML",
         )
         return
 

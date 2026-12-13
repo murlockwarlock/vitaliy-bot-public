@@ -71,18 +71,19 @@ def _fix_unclosed_html_tags(text: str) -> str:
     return ''.join(result)
 
 
-def markdown_to_html(text: str) -> str:
+def markdown_to_html(text: str, *, preserve_existing_html: bool = True) -> str:
     """Конвертирует markdown (от AI) в Telegram HTML."""
     if not text:
         return ""
 
-    # Сначала нормализуем уже существующие HTML-теги обратно в markdown
-    text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)
-    text = re.sub(r'<strong>(.*?)</strong>', r'**\1**', text, flags=re.DOTALL)
-    text = re.sub(r'<i>(.*?)</i>', r'*\1*', text, flags=re.DOTALL)
-    text = re.sub(r'<em>(.*?)</em>', r'*\1*', text, flags=re.DOTALL)
-    text = re.sub(r'<pre><code>(.*?)</code></pre>', r'```\1```', text, flags=re.DOTALL)
-    text = re.sub(r'<code>(.*?)</code>', r'`\1`', text, flags=re.DOTALL)
+    if preserve_existing_html:
+        # Сначала нормализуем уже существующие HTML-теги обратно в markdown
+        text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)
+        text = re.sub(r'<strong>(.*?)</strong>', r'**\1**', text, flags=re.DOTALL)
+        text = re.sub(r'<i>(.*?)</i>', r'*\1*', text, flags=re.DOTALL)
+        text = re.sub(r'<em>(.*?)</em>', r'*\1*', text, flags=re.DOTALL)
+        text = re.sub(r'<pre><code>(.*?)</code></pre>', r'```\1```', text, flags=re.DOTALL)
+        text = re.sub(r'<code>(.*?)</code>', r'`\1`', text, flags=re.DOTALL)
 
     # Экранируем HTML-спецсимволы
     text = html.escape(text, quote=False)
@@ -133,8 +134,17 @@ def markdown_to_html(text: str) -> str:
     # Strikethrough (~~text~~)
     text = re.sub(r'~~(?=[^<>\n]+~~)([^<>\n]+?)~~', r'<s>\1</s>', text)
 
-    # Ссылки [text](url)
-    text = re.sub(r'\[(.*?)\]\((.*?)\)', r'<a href="\2">\1</a>', text)
+    # Ссылки [text](url) с безопасным экранированием кавычек/атрибутов в href
+    def _replace_md_link(match: re.Match) -> str:
+        label = match.group(1)
+        raw_url = html.unescape(match.group(2)).strip()
+        lower_url = raw_url.lower()
+        if not raw_url or lower_url.startswith(("javascript:", "data:", "vbscript:")):
+            return label
+        safe_url = html.escape(raw_url, quote=True)
+        return f'<a href="{safe_url}">{label}</a>'
+
+    text = re.sub(r'\[(.*?)\]\((.*?)\)', _replace_md_link, text)
 
     # Красивые переносы перед заголовками и списками
     text = re.sub(r'([^\n])\n(<b>)', r'\1\n\n\2', text)
@@ -164,9 +174,13 @@ def markdown_to_html(text: str) -> str:
 
 def remove_markdown(text: str) -> str:
     """Полностью убирает markdown-разметку, оставляя чистый текст."""
+    if not text:
+        return ""
     text = re.sub(r'#+\s+', '', text)
-    text = re.sub(r'\*\*(.*?)\*\*|__(.*?)__', r'\1', text)
-    text = re.sub(r'\*(.*?)\*|_(.*?)_', r'\1', text)
+    text = re.sub(r'\*\*(.*?)\*\*', r'\1', text)
+    text = re.sub(r'__(.*?)__', r'\1', text)
+    text = re.sub(r'(?<!\w)\*(?!\s)(.*?)(?<!\s)\*(?!\w)', r'\1', text)
+    text = re.sub(r'(?<!\w)_(?!\s)(.*?)(?<!\s)_(?!\w)', r'\1', text)
     text = re.sub(r'~~(.*?)~~', r'\1', text)
     text = re.sub(r'`(.*?)`', r'\1', text)
     text = re.sub(r'\[(.*?)\]\((.*?)\)', r'\1', text)
@@ -177,6 +191,7 @@ def split_html_message(text: str, max_length: int = 4090) -> list[str]:
     """Разбивает HTML-текст на части с корректным закрытием/открытием тегов."""
     if not text:
         return []
+    max_length = max(16, int(max_length))
     if len(text) <= max_length:
         return [text]
 
@@ -207,30 +222,47 @@ def split_html_message(text: str, max_length: int = 4090) -> list[str]:
                 tag_name = tag_match.group(2).lower()
 
                 if is_closing:
+                    # Closing tag matches an already-budgeted closing tag in open_tags;
+                    # append before popping or pop cleanly without splitting before </tag>.
+                    current_chunk += part
                     if open_tags and open_tags[-1][0] == tag_name:
                         open_tags.pop()
-                elif tag_name not in ['br', 'hr', 'img']:
+                    continue
+
+                is_void = tag_name in ('br', 'hr', 'img')
+                extra_close = 0 if is_void else (len(tag_name) + 3)
+                # Check overflow BEFORE pushing onto open_tags so previous chunk never gets
+                # a spurious closing tag and the new chunk never gets duplicated opening tags.
+                if len(current_chunk) + len(part) + _close_size() + extra_close > max_length:
+                    if current_chunk.strip():
+                        chunks.append(current_chunk + _suffix())
+                    current_chunk = _reopen()
+
+                if not is_void:
                     open_tags.append((tag_name, part))
-
-            suffix = _suffix()
-            if len(current_chunk) + len(part) + len(suffix) > max_length:
-                if current_chunk.strip():
-                    chunks.append(current_chunk + suffix)
-                current_chunk = _reopen()
-
-            current_chunk += part
+                current_chunk += part
+            else:
+                if len(current_chunk) + len(part) + _close_size() > max_length:
+                    if current_chunk.strip():
+                        chunks.append(current_chunk + _suffix())
+                    current_chunk = _reopen()
+                current_chunk += part
         else:
-            while len(current_chunk) + len(part) + _close_size() > max_length:
+            while part and len(current_chunk) + len(part) + _close_size() > max_length:
                 remaining_space = max_length - len(current_chunk) - _close_size()
 
                 if remaining_space <= 10:
                     suffix = _suffix()
-                    if current_chunk.strip():
+                    if re.sub(r'<[^>]+>', '', current_chunk).strip():
                         chunks.append(current_chunk + suffix)
                     current_chunk = _reopen()
                     remaining_space = max_length - len(current_chunk) - _close_size()
 
-                split_at = remaining_space
+                if remaining_space <= 0:
+                    # Tag reopen overhead alone exceeds max_length: keep text readable and guarantee strict progress
+                    remaining_space = max(1, max_length - _close_size())
+
+                split_at = min(len(part), max(1, remaining_space))
 
                 for separator in ('\n\n', '. ', '! ', '? ', '\n'):
                     found_at = part.rfind(separator, 0, remaining_space)
@@ -238,10 +270,18 @@ def split_html_message(text: str, max_length: int = 4090) -> list[str]:
                         split_at = found_at + len(separator.rstrip())
                         break
                 else:
-                    split_at = part.rfind(' ', 0, remaining_space)
-                    if split_at == -1:
-                        split_at = remaining_space
+                    found_space = part.rfind(' ', 0, remaining_space)
+                    if found_space > 0:
+                        split_at = found_space
 
+                # Avoid splitting inside an HTML entity like &amp; or &lt;
+                amp_pos = part.rfind('&', max(0, split_at - 10), split_at)
+                if amp_pos != -1 and ';' not in part[amp_pos:split_at]:
+                    semi_pos = part.find(';', split_at, min(len(part), amp_pos + 12))
+                    if semi_pos != -1 and amp_pos > 0:
+                        split_at = amp_pos
+
+                split_at = max(1, min(split_at, len(part)))
                 content = part[:split_at]
                 suffix = _suffix()
 
@@ -249,7 +289,8 @@ def split_html_message(text: str, max_length: int = 4090) -> list[str]:
                     chunks.append(current_chunk + content + suffix)
 
                 current_chunk = _reopen()
-                part = part[split_at:].lstrip()
+                rest = part[split_at:]
+                part = rest.lstrip() if rest.lstrip() != part else rest
 
             current_chunk += part
 

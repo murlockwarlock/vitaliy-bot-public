@@ -173,7 +173,28 @@ def _followup_scope_matches_user(campaign: FollowupCampaign, user: User) -> bool
         return user.current_topic_slug is None
     if campaign.scope == "topic":
         return bool(campaign.topic_slug) and user.current_topic_slug == campaign.topic_slug
+    if campaign.scope == "funnel":
+        return user.current_topic_slug == "funnel_demo"
     return True
+
+
+async def _followup_scope_matches_user_async(
+    session: AsyncSession,
+    campaign: FollowupCampaign,
+    user: User,
+) -> bool:
+    if campaign.scope == "funnel":
+        if user.current_topic_slug == "funnel_demo":
+            return True
+        from database import FunnelState
+        active_funnel = await session.scalar(
+            select(FunnelState.user_id).where(
+                FunnelState.user_id == user.id,
+                FunnelState.is_active.is_(True),
+            )
+        )
+        return active_funnel is not None
+    return _followup_scope_matches_user(campaign, user)
 
 
 async def _refresh_followup_user(session: AsyncSession, user_id: int) -> Optional[User]:
@@ -191,6 +212,7 @@ async def _validate_followup_send(
     campaign: Optional[FollowupCampaign] = None,
     *,
     run_created_at: Optional[datetime] = None,
+    initial_activity_at: Optional[datetime] = None,
 ) -> Tuple[Optional[User], Optional[str]]:
     current_user = user
     if campaign is not None:
@@ -201,7 +223,9 @@ async def _validate_followup_send(
             return None, "user_blocked"
         if run_created_at is not None and current_user.last_activity_at and run_created_at < current_user.last_activity_at:
             return None, "user_active_again"
-        if not _followup_scope_matches_user(campaign, current_user):
+        if initial_activity_at is not None and current_user.last_activity_at and current_user.last_activity_at > initial_activity_at:
+            return None, "user_active_again"
+        if not await _followup_scope_matches_user_async(session, campaign, current_user):
             return None, "scope_mismatch_before_send"
         if _followup_quiet_now(campaign, current_user, msk_now()):
             return None, "quiet_hours"
@@ -462,16 +486,19 @@ async def send_followup_step_to_user(
     run_created_at: Optional[datetime] = None,
 ) -> Tuple[bool, str, Optional[str]]:
     """Sends a follow-up step to user and returns (success, status, error)."""
+    initial_activity_at = getattr(user, "last_activity_at", None)
     current_user, pre_blocked_reason = await _validate_followup_send(
         session,
         user,
         campaign,
         run_created_at=run_created_at,
+        initial_activity_at=initial_activity_at,
     )
     if pre_blocked_reason:
         return False, ("failed" if pre_blocked_reason == "quiet_hours" else "skipped"), pre_blocked_reason
     if current_user is not None:
         user = current_user
+        initial_activity_at = getattr(current_user, "last_activity_at", initial_activity_at)
 
     reply_markup = None
     if step.button_text and step.button_action:
@@ -548,6 +575,7 @@ async def send_followup_step_to_user(
             user,
             campaign,
             run_created_at=run_created_at,
+            initial_activity_at=initial_activity_at,
         )
         if blocked_reason:
             return blocked_reason
@@ -579,6 +607,7 @@ async def send_followup_step_to_user(
                     user,
                     campaign,
                     run_created_at=run_created_at,
+                    initial_activity_at=initial_activity_at,
                 )
                 if blocked_reason:
                     return blocked_reason
@@ -677,12 +706,22 @@ async def process_generic_followups(
                 if not campaign.topic_slug:
                     continue
                 query = query.where(User.current_topic_slug == campaign.topic_slug)
+            elif campaign.scope == "funnel":
+                from database import FunnelState
+                from sqlalchemy import or_ as sa_or
+                active_funnel_ids = select(FunnelState.user_id).where(FunnelState.is_active.is_(True))
+                query = query.where(
+                    sa_or(
+                        User.current_topic_slug == "funnel_demo",
+                        User.id.in_(active_funnel_ids),
+                    )
+                )
 
             users = (await session.execute(query)).scalars().all()
 
             for user in users:
                 fresh_user = await _refresh_followup_user(session, user.id)
-                if fresh_user is None or not _followup_scope_matches_user(campaign, fresh_user):
+                if fresh_user is None or not await _followup_scope_matches_user_async(session, campaign, fresh_user):
                     continue
                 user = fresh_user
                 if _followup_quiet_now(campaign, user, msk_now()):

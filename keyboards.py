@@ -1477,7 +1477,7 @@ def admin_ai_logs_keyboard(
     status: str = "all",
     back_callback: str = "ai",
 ):
-    request_type = request_type if request_type in {"all", "chat", "followup", "standalone"} else "all"
+    request_type = request_type if request_type in {"all", "chat", "followup", "standalone", "journal"} else "all"
     status = status if status in {"all", "success", "error"} else "all"
     back_callback = back_callback if back_callback in {"ai", "logs"} else "ai"
     source_suffix = f"_{back_callback}"
@@ -1516,19 +1516,23 @@ def admin_ai_logs_keyboard(
         )
         for label, value in period_labels
     ])
-    type_labels = (("Все типы", "all"), ("Обычные", "chat"), ("Догоняющие", "followup"))
-    builder.row(*[
-        InlineKeyboardButton(
-            text=("✅ " if value == request_type else "") + label,
-            callback_data=(
-                f"admin_user_ai_logs_{filter_user_id}_0_{period}_{value}_{status}"
-                f"{source_suffix}"
-                if filter_user_id
-                else f"admin_ai_logs_0_{period}_{value}_{status}{source_suffix}"
-            ),
-        )
-        for label, value in type_labels
-    ])
+    type_rows = (
+        (("Все типы", "all"), ("Обычные", "chat"), ("Догоняющие", "followup")),
+        (("Автономные", "standalone"), ("Дневник", "journal")),
+    )
+    for row_types in type_rows:
+        builder.row(*[
+            InlineKeyboardButton(
+                text=("✅ " if value == request_type else "") + label,
+                callback_data=(
+                    f"admin_user_ai_logs_{filter_user_id}_0_{period}_{value}_{status}"
+                    f"{source_suffix}"
+                    if filter_user_id
+                    else f"admin_ai_logs_0_{period}_{value}_{status}{source_suffix}"
+                ),
+            )
+            for label, value in row_types
+        ])
     status_labels = (("Все статусы", "all"), ("✅ Успех", "success"), ("❌ Ошибки", "error"))
     builder.row(*[
         InlineKeyboardButton(
