@@ -9,9 +9,10 @@ from typing import Any, Optional
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -59,7 +60,8 @@ from journal_service import (
     get_journal_stats,
     get_or_create_journal_settings,
 )
-from time_utils import msk_now
+from md_utils import markdown_to_html, split_html_message, strip_telegram_html
+from time_utils import msk_now, user_local_date
 from universal_tests import QUESTION_TYPE_SCALE, QUESTION_TYPE_TEXT, normalize_question_type
 from worker_supervisor import spawn_background_task
 
@@ -118,6 +120,120 @@ def _journal_question_text(question: dict[str, Any], position: int, total: int) 
     return "\n".join(lines)
 
 
+def _is_media_message(msg: Any) -> bool:
+    if msg is None:
+        return False
+    ct = getattr(msg, "content_type", None)
+    if isinstance(ct, str) and ct.lower() != "text":
+        return True
+    if "text" in getattr(msg, "__dict__", {}) and msg.text is None:
+        return True
+    return False
+
+
+def _parse_int_part(parts: list[str], index: int, *, default: int | None = None) -> int | None:
+    if index >= len(parts):
+        return default
+    try:
+        return int(parts[index])
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_journal_summary_html(
+    entry: JournalEntry,
+    *,
+    header: str | None = None,
+) -> str:
+    """Format daily summary with safe Markdown->HTML conversion (escaping raw HTML tags) and deduplicated sections."""
+    summary_raw = (entry.summary_text or "").strip()
+    enc_raw = (entry.encouraging_message or "").strip()
+    focus_raw = (entry.tomorrow_focus or "").strip()
+
+    title = header or f"📔 <b>Итог дня ({entry.reflection_date})</b>"
+    parts = [f"{title}\n\n{markdown_to_html(summary_raw, preserve_existing_html=False)}"]
+    if enc_raw and enc_raw not in summary_raw:
+        parts.append(f"💌 <b>Поддержка:</b>\n{markdown_to_html(enc_raw, preserve_existing_html=False)}")
+    if focus_raw and focus_raw not in summary_raw:
+        parts.append(f"🎯 <b>Фокус на завтра:</b>\n{markdown_to_html(focus_raw, preserve_existing_html=False)}")
+    return "\n\n".join(parts)
+
+
+async def _safe_send_chunk(
+    bot: Bot,
+    chat_id: int,
+    chunk: str,
+    *,
+    reply_markup: Any = None,
+    parse_mode: str | None = "HTML",
+    edit_message: Any = None,
+) -> Any:
+    """Edit text message when possible; gracefully fall back to bot.send_message on media/edit errors or HTML parse errors."""
+    can_edit = edit_message is not None and not _is_media_message(edit_message) and hasattr(edit_message, "edit_text")
+    if can_edit:
+        try:
+            return await edit_message.edit_text(chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+        except TelegramBadRequest as exc:
+            low = str(exc).lower()
+            if "message is not modified" in low:
+                return edit_message
+            if parse_mode == "HTML" and "can't parse entities" in low:
+                plain_chunk = strip_telegram_html(chunk)
+                try:
+                    return await edit_message.edit_text(plain_chunk, reply_markup=reply_markup, parse_mode=None)
+                except TelegramBadRequest as plain_exc:
+                    if "message is not modified" in str(plain_exc).lower():
+                        return edit_message
+                    return await bot.send_message(chat_id=chat_id, text=plain_chunk, reply_markup=reply_markup)
+            try:
+                return await bot.send_message(chat_id=chat_id, text=chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+            except TelegramBadRequest as send_exc:
+                if parse_mode == "HTML" and "can't parse entities" in str(send_exc).lower():
+                    return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), reply_markup=reply_markup)
+                raise
+
+    try:
+        return await bot.send_message(chat_id=chat_id, text=chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+    except TelegramBadRequest as exc:
+        if parse_mode == "HTML" and "can't parse entities" in str(exc).lower():
+            return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), reply_markup=reply_markup)
+        raise
+
+
+async def _safe_edit_or_send_journal(
+    event: Any,
+    bot: Bot,
+    text: str,
+    *,
+    reply_markup: Any = None,
+    parse_mode: str | None = "HTML",
+    send_new_message: bool = False,
+) -> None:
+    """Safely render journal text of any length (splitting >4000 chars) on both text and media callback messages."""
+    is_cb = isinstance(event, CallbackQuery) or (hasattr(event, "data") and hasattr(event, "message"))
+    chat_id = event.message.chat.id if is_cb else event.chat.id
+    edit_msg = event.message if (is_cb and not send_new_message) else None
+
+    if len(text) > 4000:
+        if parse_mode == "HTML":
+            chunks = split_html_message(text, 4000) or [text[:4000]]
+        else:
+            chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [text]
+    else:
+        chunks = [text]
+
+    for idx, chunk in enumerate(chunks):
+        chunk_markup = reply_markup if idx == len(chunks) - 1 else None
+        await _safe_send_chunk(
+            bot,
+            chat_id,
+            chunk,
+            reply_markup=chunk_markup,
+            parse_mode=parse_mode,
+            edit_message=edit_msg if idx == 0 else None,
+        )
+
+
 async def _send_journal_question(
     bot: Bot,
     chat_id: int,
@@ -133,10 +249,14 @@ async def _send_journal_question(
     await state.update_data(entry_id=entry_id, position=position, total=total)
     text_msg = _journal_question_text(question, position, total)
     markup = await configured_journal_question_keyboard(entry_id, position, question)
-    if edit_message is not None:
-        await edit_message.edit_text(text_msg, parse_mode="HTML", reply_markup=markup)
-    else:
-        await bot.send_message(chat_id=chat_id, text=text_msg, parse_mode="HTML", reply_markup=markup)
+    await _safe_send_chunk(
+        bot,
+        chat_id,
+        text_msg,
+        reply_markup=markup,
+        parse_mode="HTML",
+        edit_message=edit_message,
+    )
 
 
 async def _persist_journal_answer(
@@ -280,7 +400,8 @@ async def show_journal_menu(
         has_video = bool(video_media)
 
         stats = await get_journal_stats(session, user_id)
-        today = msk_now().date()
+        user = await session.get(User, user_id)
+        today = user_local_date(getattr(user, "habit_timezone", None) if user else None)
 
         today_entry = await session.scalar(
             select(JournalEntry).where(
@@ -331,6 +452,8 @@ async def show_journal_menu(
 
 @router.callback_query(F.data == "journal_open_stats")
 async def cb_journal_open_stats(callback: CallbackQuery, bot: Bot) -> None:
+    if not await check_paid_access(callback, bot, topic_slug="journal"):
+        return
     await show_journal_menu(callback, bot, show_stats=True)
     await callback.answer()
 
@@ -536,7 +659,7 @@ async def cb_quick_note_cancel(callback: CallbackQuery, state: FSMContext, bot: 
         await _render_quick_notes(callback, bot, page)
 
 
-@router.message(JournalStates.quick_note_input, F.text)
+@router.message(JournalStates.quick_note_input, F.text, ~F.text.startswith("/"))
 async def msg_quick_note_save(message: Message, state: FSMContext, bot: Bot) -> None:
     text = (message.text or "").strip()
     if not text:
@@ -1166,9 +1289,10 @@ async def handle_journal_start(
     """
     user_id = event.from_user.id
     chat_id = event.message.chat.id if isinstance(event, CallbackQuery) else event.chat.id
-    today = msk_now().date()
 
     async with async_session_maker() as session:
+        user_obj = await session.get(User, user_id)
+        today = user_local_date(getattr(user_obj, "habit_timezone", None) if user_obj else None)
         entry = await session.scalar(
             select(JournalEntry).where(
                 JournalEntry.user_id == user_id,
@@ -1180,10 +1304,7 @@ async def handle_journal_start(
             if entry.status == "completed":
                 msg = "✅ Сегодняшняя рефлексия уже пройдена."
                 kb = journal_completed_today_keyboard(entry.id)
-                if isinstance(event, CallbackQuery) and not send_new_message:
-                    await event.message.edit_text(msg, reply_markup=kb)
-                else:
-                    await bot.send_message(chat_id=chat_id, text=msg, reply_markup=kb)
+                await _safe_edit_or_send_journal(event, bot, msg, reply_markup=kb, parse_mode=None, send_new_message=send_new_message)
                 return
 
             # Entry in progress -> resume
@@ -1222,10 +1343,7 @@ async def handle_journal_start(
         snapshot = await build_questions_snapshot(session)
         if not snapshot:
             msg = "Вопросы рефлексии настраиваются. Попробуйте позже."
-            if isinstance(event, CallbackQuery) and not send_new_message:
-                await event.message.edit_text(msg)
-            else:
-                await bot.send_message(chat_id=chat_id, text=msg)
+            await _safe_edit_or_send_journal(event, bot, msg, parse_mode=None, send_new_message=send_new_message)
             return
 
         snapshot_json = json.dumps(snapshot, ensure_ascii=False)
@@ -1258,10 +1376,7 @@ async def handle_journal_start(
             if entry.status == "completed":
                 msg = "✅ Сегодняшняя рефлексия уже пройдена."
                 kb = journal_completed_today_keyboard(entry.id)
-                if isinstance(event, CallbackQuery) and not send_new_message:
-                    await event.message.edit_text(msg, reply_markup=kb)
-                else:
-                    await bot.send_message(chat_id=chat_id, text=msg, reply_markup=kb)
+                await _safe_edit_or_send_journal(event, bot, msg, reply_markup=kb, parse_mode=None, send_new_message=send_new_message)
                 return
 
             # in_progress: reload snapshot and derive first unanswered position from DB answers
@@ -1281,10 +1396,7 @@ async def handle_journal_start(
                 )
                 msg = "✅ Все ответы были сохранены! Рефлексия завершена.\n\n⏳ Формирую итог дня..."
                 kb = journal_completed_today_keyboard(entry.id)
-                if isinstance(event, CallbackQuery) and not send_new_message:
-                    await event.message.edit_text(msg, reply_markup=kb)
-                else:
-                    await bot.send_message(chat_id=chat_id, text=msg, reply_markup=kb)
+                await _safe_edit_or_send_journal(event, bot, msg, reply_markup=kb, parse_mode=None, send_new_message=send_new_message)
                 return
 
             first_unanswered = None
@@ -1326,7 +1438,10 @@ async def cb_journal_resume(callback: CallbackQuery, state: FSMContext, bot: Bot
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
-    entry_id = int(callback.data.split(":")[1])
+    entry_id = _parse_int_part(callback.data.split(":"), 1)
+    if entry_id is None:
+        await callback.answer("⛔️ Некорректная запись.", show_alert=True)
+        return
     user_id = callback.from_user.id
     chat_id = callback.message.chat.id
 
@@ -1337,7 +1452,11 @@ async def cb_journal_resume(callback: CallbackQuery, state: FSMContext, bot: Bot
             return
 
         if entry.status == "completed":
-            await callback.message.edit_text("✅ Эта рефлексия уже завершена.", reply_markup=journal_completed_today_keyboard(entry.id))
+            await _safe_edit_or_send_journal(
+                callback, bot, "✅ Эта рефлексия уже завершена.",
+                reply_markup=journal_completed_today_keyboard(entry.id),
+                parse_mode=None,
+            )
             await callback.answer()
             return
 
@@ -1353,9 +1472,12 @@ async def cb_journal_resume(callback: CallbackQuery, state: FSMContext, bot: Bot
                 name=f"journal_summary:{entry.id}",
                 bot=bot,
             )
-            await callback.message.edit_text(
+            await _safe_edit_or_send_journal(
+                callback,
+                bot,
                 "✅ Все ответы были сохранены! Рефлексия завершена.\n\n⏳ Формирую итог дня...",
                 reply_markup=journal_completed_today_keyboard(entry.id),
+                parse_mode=None,
             )
             await callback.answer()
             return
@@ -1365,8 +1487,11 @@ async def cb_journal_resume(callback: CallbackQuery, state: FSMContext, bot: Bot
             if q["position"] not in answered_positions:
                 next_q = q
                 break
-        if not next_q:
+        if not next_q and snapshot:
             next_q = snapshot[0]
+        if not next_q:
+            await callback.answer("Вопросы рефлексии не найдены.", show_alert=True)
+            return
 
         await _send_journal_question(
             bot,
@@ -1386,7 +1511,10 @@ async def cb_journal_restart(callback: CallbackQuery, state: FSMContext, bot: Bo
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
-    entry_id = int(callback.data.split(":")[1])
+    entry_id = _parse_int_part(callback.data.split(":"), 1)
+    if entry_id is None:
+        await callback.answer("⛔️ Некорректная запись.", show_alert=True)
+        return
     user_id = callback.from_user.id
 
     async with async_session_maker() as session:
@@ -1403,6 +1531,9 @@ async def cb_journal_restart(callback: CallbackQuery, state: FSMContext, bot: Bo
         await session.commit()
 
         snapshot = json.loads(entry.questions_snapshot_json or "[]")
+        if not snapshot:
+            await callback.answer("Вопросы рефлексии не найдены.", show_alert=True)
+            return
         first_q = snapshot[0]
         await _send_journal_question(
             bot,
@@ -1416,7 +1547,7 @@ async def cb_journal_restart(callback: CallbackQuery, state: FSMContext, bot: Bo
         await callback.answer("🔄 Ответы сброшены. Начинаем заново!")
 
 
-@router.message(JournalStates.answering_question, F.text)
+@router.message(JournalStates.answering_question, F.text, ~F.text.startswith("/"))
 async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> None:
     """Handle text answer for question position 1..N."""
     user_id = message.from_user.id
@@ -1454,6 +1585,15 @@ async def msg_answer_question(message: Message, state: FSMContext, bot: Bot) -> 
         return
 
     async with async_session_maker() as session:
+        user_row = await session.get(User, user_id)
+        if user_row and user_row.is_blocked:
+            await state.clear()
+            await message.answer("⛔️ Ты заблокирован(а) администратором.")
+            return
+        if not await has_paid_access_silent(session, user_id, topic_slug="journal"):
+            await state.clear()
+            await check_paid_access(message, bot, topic_slug="journal")
+            return
         entry = await session.get(JournalEntry, entry_id)
         if not entry or entry.user_id != user_id:
             await state.clear()
@@ -1615,6 +1755,15 @@ async def cb_journal_option(callback: CallbackQuery, state: FSMContext, bot: Bot
         return
 
     async with async_session_maker() as session:
+        user_row = await session.get(User, callback.from_user.id)
+        if user_row and user_row.is_blocked:
+            await state.clear()
+            await callback.answer("⛔️ Ты заблокирован(а) администратором.", show_alert=True)
+            return
+        if not await has_paid_access_silent(session, callback.from_user.id, topic_slug="journal"):
+            await state.clear()
+            await check_paid_access(callback, bot, topic_slug="journal")
+            return
         entry = await session.get(JournalEntry, entry_id)
         if not entry or entry.user_id != callback.from_user.id:
             await callback.answer("⛔️ Запись не найдена.", show_alert=True)
@@ -1676,6 +1825,18 @@ async def cb_journal_skip(callback: CallbackQuery, state: FSMContext, bot: Bot) 
     if state_data.get("entry_id") != entry_id or state_data.get("position") != position:
         await callback.answer("Этот вопрос уже закрыт.", show_alert=True)
         return
+
+    async with async_session_maker() as session:
+        user_row = await session.get(User, callback.from_user.id)
+        if user_row and user_row.is_blocked:
+            await state.clear()
+            await callback.answer("⛔️ Ты заблокирован(а) администратором.", show_alert=True)
+            return
+        if not await has_paid_access_silent(session, callback.from_user.id, topic_slug="journal"):
+            await state.clear()
+            await check_paid_access(callback, bot, topic_slug="journal")
+            return
+
     await callback.answer()
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -1742,17 +1903,12 @@ async def run_journal_summary_and_update(
         async with async_session_maker() as final_session:
             completed_entry = await final_session.get(JournalEntry, entry_id)
             if ai_res == JournalAiResult.SUCCEEDED and completed_entry and completed_entry.summary_text:
-                summary_block = (
-                    f"📔 <b>Итог дня ({completed_entry.reflection_date})</b>\n\n"
-                    f"{html.escape(completed_entry.summary_text)}\n\n"
-                )
-                if completed_entry.encouraging_message:
-                    summary_block += f"💌 <b>Поддержка:</b>\n{html.escape(completed_entry.encouraging_message)}\n\n"
-                if completed_entry.tomorrow_focus:
-                    summary_block += f"🎯 <b>Фокус на завтра:</b>\n{html.escape(completed_entry.tomorrow_focus)}\n\n"
-
+                summary_block = _format_journal_summary_html(completed_entry)
                 kb = journal_completed_today_keyboard(entry_id)
-                await bot.send_message(chat_id=chat_id, text=summary_block, reply_markup=kb, parse_mode="HTML")
+                chunks = split_html_message(summary_block, 4000) if len(summary_block) > 4000 else [summary_block]
+                for idx, chunk in enumerate(chunks or [summary_block]):
+                    chunk_kb = kb if idx == len(chunks) - 1 else None
+                    await _safe_send_chunk(bot, chat_id, chunk, reply_markup=chunk_kb, parse_mode="HTML")
             else:
                 token8 = uuid.uuid4().hex[:8]
                 retry_kb = journal_entry_detail_keyboard(entry_id, has_summary=False, token8=token8)
@@ -1786,7 +1942,9 @@ async def cb_journal_history_page(callback: CallbackQuery, bot: Bot) -> None:
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
-    page = int(callback.data.split(":")[1])
+    page = _parse_int_part(callback.data.split(":"), 1, default=0)
+    if page is None:
+        page = 0
     user_id = callback.from_user.id
     page_size = 5
 
@@ -1820,7 +1978,7 @@ async def cb_journal_history_page(callback: CallbackQuery, bot: Bot) -> None:
             text_msg = f"📖 <b>Твои прошлые записи (страница {page + 1} из {total_pages})</b>:"
             kb = journal_history_list_keyboard(page, total_pages, entries)
 
-        await callback.message.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
+        await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=kb, parse_mode="HTML")
         await callback.answer()
 
 
@@ -1830,7 +1988,10 @@ async def cb_journal_history_view(callback: CallbackQuery, bot: Bot) -> None:
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
-    entry_id = int(callback.data.split(":")[1])
+    entry_id = _parse_int_part(callback.data.split(":"), 1)
+    if entry_id is None:
+        await callback.answer("⛔️ Запись не найдена.", show_alert=True)
+        return
     user_id = callback.from_user.id
 
     async with async_session_maker() as session:
@@ -1859,11 +2020,7 @@ async def cb_journal_history_view(callback: CallbackQuery, bot: Bot) -> None:
 
         has_summary = bool(entry.summary_text and entry.summary_text.strip())
         if has_summary:
-            text_lines.append(f"✨ <b>Итог дня:</b>\n{html.escape(entry.summary_text)}\n")
-            if entry.encouraging_message:
-                text_lines.append(f"💌 <b>Поддержка:</b>\n{html.escape(entry.encouraging_message)}\n")
-            if entry.tomorrow_focus:
-                text_lines.append(f"🎯 <b>Фокус:</b>\n{html.escape(entry.tomorrow_focus)}\n")
+            text_lines.append(_format_journal_summary_html(entry, header="✨ <b>Итог дня:</b>"))
         else:
             text_lines.append("<i>Итог дня ещё не сформирован.</i>\n")
 
@@ -1871,7 +2028,7 @@ async def cb_journal_history_view(callback: CallbackQuery, bot: Bot) -> None:
         kb = journal_entry_detail_keyboard(entry_id, has_summary=has_summary, token8=token8)
         content_text = "\n".join(text_lines)
 
-        await callback.message.edit_text(content_text, reply_markup=kb, parse_mode="HTML")
+        await _safe_edit_or_send_journal(callback, bot, content_text, reply_markup=kb, parse_mode="HTML")
         await callback.answer()
 
 
@@ -1882,7 +2039,10 @@ async def cb_journal_retry_summary(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     parts = callback.data.split(":")
-    entry_id = int(parts[1])
+    entry_id = _parse_int_part(parts, 1)
+    if entry_id is None:
+        await callback.answer("⛔️ Запись не найдена.", show_alert=True)
+        return
     token8 = parts[2] if len(parts) > 2 else uuid.uuid4().hex[:8]
     user_id = callback.from_user.id
     chat_id = callback.message.chat.id
@@ -1902,7 +2062,9 @@ async def cb_journal_retry_summary(callback: CallbackQuery, bot: Bot) -> None:
             return
 
     await callback.answer("⏳ Формирую итог дня...")
-    await callback.message.edit_text("⏳ Формирую итог дня, пожалуйста, подождите...")
+    status_msg = await _safe_send_chunk(
+        bot, chat_id, "⏳ Формирую итог дня, пожалуйста, подождите...", parse_mode=None, edit_message=callback.message
+    )
 
     from ai_integration import generate_journal_daily_summary
     op_key = f"summary_retry:{entry_id}:{token8}"
@@ -1915,6 +2077,11 @@ async def cb_journal_retry_summary(callback: CallbackQuery, bot: Bot) -> None:
     )
 
     if crisis_was_detected_in_turn(user_id):
+        try:
+            if status_msg is not None and hasattr(status_msg, "delete"):
+                await status_msg.delete()
+        except Exception:
+            pass
         await send_crisis_contacts_if_active(bot, user_id, chat_id)
         return
 
@@ -1922,31 +2089,33 @@ async def cb_journal_retry_summary(callback: CallbackQuery, bot: Bot) -> None:
         async with async_session_maker() as session:
             refreshed = await session.get(JournalEntry, entry_id)
         if refreshed and refreshed.summary_text:
-            text_msg = (
-                f"✨ <b>Итог дня ({refreshed.reflection_date})</b>:\n\n"
-                f"{html.escape(refreshed.summary_text)}\n\n"
+            text_msg = _format_journal_summary_html(
+                refreshed, header=f"✨ <b>Итог дня ({refreshed.reflection_date})</b>:"
             )
-            if refreshed.encouraging_message:
-                text_msg += f"💌 <b>Поддержка:</b>\n{html.escape(refreshed.encouraging_message)}\n\n"
-            if refreshed.tomorrow_focus:
-                text_msg += f"🎯 <b>Фокус на завтра:</b>\n{html.escape(refreshed.tomorrow_focus)}\n\n"
             kb = journal_entry_detail_keyboard(entry_id, has_summary=True, token8=token8)
-            await callback.message.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
+            await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=kb, parse_mode="HTML")
             return
 
     if res == "already_running":
-        await callback.message.edit_text("⏳ Итог дня уже формируется. Пожалуйста, подождите...")
+        await _safe_edit_or_send_journal(
+            callback, bot, "⏳ Итог дня уже формируется. Пожалуйста, подождите...", parse_mode=None
+        )
         return
 
     if res == "insufficient_tokens":
-        await callback.message.edit_text("⚠️ Недостаточно токенов для формирования итога дня.")
+        await _safe_edit_or_send_journal(
+            callback, bot, "⚠️ Недостаточно токенов для формирования итога дня.", parse_mode=None
+        )
         return
 
     # Failed
     kb = journal_entry_detail_keyboard(entry_id, has_summary=False, token8=uuid.uuid4().hex[:8])
-    await callback.message.edit_text(
+    await _safe_edit_or_send_journal(
+        callback,
+        bot,
         "⚠️ Не удалось сформировать итог дня. Попробуйте повторить позже.",
         reply_markup=kb,
+        parse_mode=None,
     )
 
 
@@ -1965,7 +2134,7 @@ async def cb_journal_dynamics_menu(callback: CallbackQuery, bot: Bot) -> None:
     token8 = uuid.uuid4().hex[:8]
     kb = journal_dynamics_menu_keyboard(token8)
     text_msg = "📈 <b>Выбери период для анализа динамики</b>:\n\nИИ проанализирует изменения, закономерности и ключевые точки роста."
-    await callback.message.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
+    await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -1980,7 +2149,11 @@ async def cb_journal_run_dynamics(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         return
 
-    prefix, token8 = callback.data.split(":")
+    parts = callback.data.split(":", 1)
+    if len(parts) < 2:
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    prefix, token8 = parts
     days = 7 if prefix == "j_d7" else 21
     days_label = format_days_ru(days)
     user_id = callback.from_user.id
@@ -2001,7 +2174,13 @@ async def cb_journal_run_dynamics(callback: CallbackQuery, bot: Bot) -> None:
             return
 
     await callback.answer("⏳ Анализирую динамику...")
-    await callback.message.edit_text(f"⏳ Анализирую записи за {days_label}, пожалуйста, подожди...")
+    status_msg = await _safe_send_chunk(
+        bot,
+        chat_id,
+        f"⏳ Анализирую записи за {days_label}, пожалуйста, подожди...",
+        parse_mode=None,
+        edit_message=callback.message,
+    )
 
     from ai_integration import generate_journal_dynamics_analysis
     success, result_text = await generate_journal_dynamics_analysis(
@@ -2013,38 +2192,28 @@ async def cb_journal_run_dynamics(callback: CallbackQuery, bot: Bot) -> None:
     )
 
     if crisis_was_detected_in_turn(user_id):
+        try:
+            if status_msg is not None and hasattr(status_msg, "delete"):
+                await status_msg.delete()
+        except Exception:
+            pass
         await send_crisis_contacts_if_active(bot, user_id, chat_id)
         return
 
     kb = journal_dynamics_menu_keyboard(uuid.uuid4().hex[:8])
     if success:
-        from md_utils import markdown_to_html, remove_markdown, split_html_message
-
         formatted_html = f"📈 <b>Анализ динамики за {days_label}</b>:\n\n{markdown_to_html(result_text)}"
-        chunks = split_html_message(formatted_html, 4090) or [formatted_html]
-        for idx, chunk in enumerate(chunks):
-            markup = kb if idx == len(chunks) - 1 else None
-            try:
-                if idx == 0:
-                    await callback.message.edit_text(chunk, reply_markup=markup, parse_mode="HTML")
-                else:
-                    await bot.send_message(chat_id, chunk, reply_markup=markup, parse_mode="HTML")
-            except Exception:
-                plain_text = f"📈 Анализ динамики за {days_label}:\n\n{remove_markdown(result_text)}"
-                plain_chunks = split_html_message(plain_text, 4090) or [plain_text]
-                fallback_chunk = plain_chunks[min(idx, len(plain_chunks) - 1)]
-                if idx == 0:
-                    await callback.message.edit_text(fallback_chunk, reply_markup=markup, parse_mode=None)
-                else:
-                    await bot.send_message(chat_id, fallback_chunk, reply_markup=markup, parse_mode=None)
+        await _safe_edit_or_send_journal(callback, bot, formatted_html, reply_markup=kb, parse_mode="HTML")
     else:
-        await callback.message.edit_text(result_text, reply_markup=kb)
+        await _safe_edit_or_send_journal(callback, bot, result_text, reply_markup=kb, parse_mode=None)
 
 
 # Reminder Settings Handlers
 @router.callback_query(F.data == "j_time_menu")
-async def cb_journal_reminder_menu(callback: CallbackQuery, bot: Bot) -> None:
+async def cb_journal_reminder_menu(callback: CallbackQuery, bot: Bot, state: FSMContext | None = None) -> None:
     """Show reminder configuration screen."""
+    if state is not None:
+        await state.clear()
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
@@ -2062,7 +2231,7 @@ async def cb_journal_reminder_menu(callback: CallbackQuery, bot: Bot) -> None:
         "Выберите удобное время или укажите своё:"
     )
     kb = journal_reminder_time_keyboard()
-    await callback.message.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
+    await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -2102,11 +2271,14 @@ async def cb_journal_time_manual(callback: CallbackQuery, state: FSMContext, bot
     text_msg = (
         "✏️ Введите желаемое время напоминания в формате <b>ЧЧ:ММ</b> по московскому времени (например, <code>21:30</code>):"
     )
-    await callback.message.edit_text(text_msg, parse_mode="HTML")
+    cancel_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Отмена", callback_data="j_time_menu")]]
+    )
+    await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=cancel_kb, parse_mode="HTML")
     await callback.answer()
 
 
-@router.message(JournalStates.setting_reminder_time, F.text)
+@router.message(JournalStates.setting_reminder_time, F.text, ~F.text.startswith("/"))
 async def msg_journal_time_manual_input(message: Message, state: FSMContext, bot: Bot) -> None:
     r"""Validate manual time input ^([01]\d|2[0-3]):[0-5]\d$."""
     raw = (message.text or "").strip()
@@ -2120,6 +2292,7 @@ async def msg_journal_time_manual_input(message: Message, state: FSMContext, bot
         return
 
     normalized_time = match.group(0)
+    hour_val = int(normalized_time.split(":")[0])
     user_id = message.from_user.id
 
     async with async_session_maker() as session:
@@ -2129,26 +2302,40 @@ async def msg_journal_time_manual_input(message: Message, state: FSMContext, bot
         await session.commit()
 
     await state.clear()
-    await message.answer(f"✅ Время напоминания установлено на <b>{normalized_time} МСК</b>!", parse_mode="HTML")
+    confirm_msg = f"✅ Время напоминания установлено на <b>{normalized_time} МСК</b>!"
+    if hour_val >= 23 or hour_val < 9:
+        confirm_msg += (
+            "\n\nℹ️ Обрати внимание: с <b>23:00 до 09:00 МСК</b> действуют тихие часы, "
+            "поэтому напоминание будет доставлено после 09:00 МСК."
+        )
+    await message.answer(confirm_msg, parse_mode="HTML")
     await show_journal_menu(message, bot, send_new_message=True)
 
 
 @router.callback_query(F.data == "j_time_off")
 async def cb_journal_time_off(callback: CallbackQuery, bot: Bot) -> None:
-    """Turn off reminders (sets reminders_enabled=False, clears snooze)."""
-    if not await check_paid_access(callback, bot, topic_slug="journal"):
-        return
-
+    """Turn off reminders (sets reminders_enabled=False, clears snooze). Allowed even if subscription expired."""
     user_id = callback.from_user.id
     async with async_session_maker() as session:
+        user_row = await session.get(User, user_id)
+        if user_row and user_row.is_blocked:
+            await callback.answer("⛔️ Ты заблокирован(а) администратором.", show_alert=True)
+            return
         settings = await get_or_create_journal_settings(session, user_id)
         settings.reminders_enabled = False
         settings.snooze_until = None
         settings.snooze_claimed_at = None
         await session.commit()
+        can_open_menu = await has_paid_access_silent(session, user_id, topic_slug="journal")
 
     await callback.answer("🔕 Напоминания отключены.", show_alert=True)
-    await show_journal_menu(callback, bot)
+    if can_open_menu:
+        await show_journal_menu(callback, bot)
+    else:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
 
 @router.callback_query(F.data == "j_snooze_menu")
@@ -2159,7 +2346,7 @@ async def cb_journal_snooze_menu(callback: CallbackQuery, bot: Bot) -> None:
 
     kb = journal_snooze_menu_keyboard()
     text_msg = "⏰ <b>Напомнить о рефлексии позже</b>:\n\nВыберите время отсрочки:"
-    await callback.message.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
+    await _safe_edit_or_send_journal(callback, bot, text_msg, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -2169,7 +2356,10 @@ async def cb_journal_snooze_set(callback: CallbackQuery, bot: Bot) -> None:
     if not await check_paid_access(callback, bot, topic_slug="journal"):
         return
 
-    mins = int(callback.data.split(":")[1])
+    mins = _parse_int_part(callback.data.split(":"), 1)
+    if mins is None or mins <= 0:
+        await callback.answer("Некорректное время отсрочки.", show_alert=True)
+        return
     user_id = callback.from_user.id
 
     async with async_session_maker() as session:

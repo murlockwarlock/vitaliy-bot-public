@@ -26,44 +26,88 @@ from universal_tests import (
 )
 
 
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB guard against ZIP bombs
+MAX_ARCHIVE_ENTRIES = 2000
+
+
+def _validate_zip_archive(raw: bytes) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_ARCHIVE_ENTRIES:
+                raise ValueError("Архив содержит слишком много файлов.")
+            total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
+            if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                raise ValueError("Размер распакованного архива превышает безопасный лимит (50 МБ).")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Повреждённый архив документа (ZIP/OOXML).") from exc
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("cp1251")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace")
+
+
 async def parse_file(file_bytes: io.BytesIO, filename: str) -> str:
     import asyncio
     text = ""
-    file_extension = filename.split('.')[-1].lower()
+    file_extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ""
+    file_bytes.seek(0)
+    raw_bytes = file_bytes.read()
 
-    if file_extension == 'txt' or file_extension == 'md':
-        text = file_bytes.read().decode('utf-8')
+    if file_extension in {'txt', 'md', 'csv'}:
+        text = _decode_text_bytes(raw_bytes)
     elif file_extension == 'pdf':
         if PdfReader is None:
             raise RuntimeError("Для чтения PDF нужен пакет pypdf.")
-        def parse_pdf():
-            nonlocal text
-            reader = PdfReader(file_bytes)
+        def parse_pdf() -> str:
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            parts: list[str] = []
             for page in reader.pages:
-                text += page.extract_text() or ""
-        await asyncio.to_thread(parse_pdf)
+                extracted = page.extract_text() or ""
+                if extracted:
+                    parts.append(extracted)
+            return "\n".join(parts)
+        text = await asyncio.to_thread(parse_pdf)
     elif file_extension == 'docx':
         if Document is None:
             raise RuntimeError("Для чтения DOCX нужен пакет python-docx.")
-        def parse_docx():
-            nonlocal text
-            doc = Document(file_bytes)
+        def parse_docx() -> str:
+            _validate_zip_archive(raw_bytes)
+            doc = Document(io.BytesIO(raw_bytes))
+            parts: list[str] = []
             for para in doc.paragraphs:
-                text += para.text + '\n'
-        await asyncio.to_thread(parse_docx)
+                if para.text and para.text.strip():
+                    parts.append(para.text)
+            for table in doc.tables:
+                for row in table.rows:
+                    row_cells = [cell.text.strip() for cell in row.cells if cell.text and cell.text.strip()]
+                    if row_cells:
+                        parts.append(" | ".join(row_cells))
+            return "\n".join(parts)
+        text = await asyncio.to_thread(parse_docx)
     elif file_extension == 'xlsx':
         if openpyxl is None:
             raise RuntimeError("Для чтения XLSX нужен пакет openpyxl.")
-        def parse_xlsx():
-            nonlocal text
-            workbook = openpyxl.load_workbook(file_bytes)
-            for sheet in workbook.worksheets:
-                for row in sheet.iter_rows():
-                    for cell in row:
-                        if cell.value:
-                            text += str(cell.value) + ' '
-                    text += '\n'
-        await asyncio.to_thread(parse_xlsx)
+        def parse_xlsx() -> str:
+            _validate_zip_archive(raw_bytes)
+            workbook = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+            try:
+                parts: list[str] = []
+                for sheet in workbook.worksheets:
+                    for row in sheet.iter_rows(values_only=True):
+                        row_vals = [str(cell).strip() for cell in row if cell is not None and str(cell).strip()]
+                        if row_vals:
+                            parts.append(" ".join(row_vals))
+                return "\n".join(parts)
+            finally:
+                workbook.close()
+        text = await asyncio.to_thread(parse_xlsx)
 
     return text.strip()
 
@@ -76,11 +120,13 @@ async def parse_questions_file(file_bytes: io.BytesIO, filename: str) -> dict[st
 
     if file_extension == 'xlsx':
         def parse_xlsx_questions():
+            raw_xlsx = file_bytes.read()
+            _validate_zip_archive(raw_xlsx)
             if openpyxl is not None:
-                workbook = openpyxl.load_workbook(file_bytes, data_only=False)
+                workbook = openpyxl.load_workbook(io.BytesIO(raw_xlsx), data_only=False)
                 sheets = [(ws.title, list(ws.iter_rows(min_row=1, values_only=True))) for ws in workbook.worksheets]
             else:
-                sheets = _read_xlsx_sheets(file_bytes.read())
+                sheets = _read_xlsx_sheets(raw_xlsx)
             rows = next((sheet_rows for title, sheet_rows in sheets if title.strip().lower() not in {"formulas", "формулы"}), [])
             question_rows, inline_formula_rows = _partition_question_and_formula_rows(rows)
             questions.extend(_parse_question_rows(question_rows))
@@ -118,15 +164,17 @@ async def parse_formulas_file(file_bytes: io.BytesIO, filename: str) -> list[dic
     extension = filename.rsplit('.', 1)[-1].lower()
     if extension == 'xlsx':
         def parse_xlsx_formulas():
+            raw_xlsx = file_bytes.read()
+            _validate_zip_archive(raw_xlsx)
             if openpyxl is not None:
-                workbook = openpyxl.load_workbook(file_bytes, data_only=False)
+                workbook = openpyxl.load_workbook(io.BytesIO(raw_xlsx), data_only=False)
                 sheet = next(
                     (ws for ws in workbook.worksheets if ws.title.strip().lower() in {"formulas", "формулы"}),
                     workbook.active,
                 )
                 rows = list(sheet.iter_rows(min_row=1, values_only=True))
             else:
-                sheets = _read_xlsx_sheets(file_bytes.read())
+                sheets = _read_xlsx_sheets(raw_xlsx)
                 rows = next((sheet_rows for title, sheet_rows in sheets if title.strip().lower() in {"formulas", "формулы"}), sheets[0][1] if sheets else [])
             _, formula_rows = _split_formula_section(rows)
             return _parse_formula_rows(formula_rows or rows)
@@ -235,7 +283,11 @@ def _parse_answer_options(cells) -> list[dict]:
     for candidate in range(1, len(values)):
         labels = values[:candidate]
         numeric_tail = values[candidate:]
-        if len(numeric_tail) == len(labels) and all(_to_float_or_none(item) is not None for item in numeric_tail):
+        if (
+            len(numeric_tail) == len(labels)
+            and all(_to_float_or_none(item) is not None for item in numeric_tail)
+            and all(_to_float_or_none(item) is None for item in labels)
+        ):
             split_at = candidate
             break
 
@@ -336,6 +388,7 @@ def _read_xlsx_sheets(raw: bytes) -> list[tuple[str, list[tuple]]]:
     rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     package_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
 
+    _validate_zip_archive(raw)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         shared_strings = []
         if "xl/sharedStrings.xml" in archive.namelist():
@@ -438,7 +491,7 @@ def parse_questions_txt_blocks(content: str) -> dict[str, list[dict]]:
                 blocks.append(current_block)
                 current_block = []
             continue
-        if line.startswith("[FORMULA") or line.startswith("[ФОРМУЛ"):
+        if line.upper().startswith("[FORMULA") or line.upper().startswith("[ФОРМУЛ"):
             in_formulas_section = True
             if current_block:
                 blocks.append(current_block)

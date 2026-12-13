@@ -33,6 +33,7 @@ from config import should_capture_ai_log_content
 from database import User, async_session_maker
 from error_reporting import sanitize_secret_values
 from logging_config import DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, LOG_DIR
+from time_utils import utc_naive
 from worker_supervisor import get_active_background_tasks_count, get_workers_status_snapshot
 
 MAX_EXPORT_AI_LOGS = 500
@@ -118,7 +119,18 @@ AI_LOG_TYPE_LABELS = {
     "all": "все типы",
     "chat": "обычные запросы",
     "followup": "догоняющие",
+    "standalone": "автономные",
+    "journal": "дневник",
+    "journal_summary": "итог дня (дневник)",
+    "journal_dynamics": "динамика (дневник)",
+    "journal_note": "разбор заметки",
+    "vision": "анализ фото",
+    "transcription": "транскрибация",
+    "image": "генерация фото",
+    "image_edit": "редактирование фото",
 }
+
+AI_LOG_JOURNAL_TYPES = ("journal_summary", "journal_dynamics", "journal_note")
 
 AI_LOG_STATUS_LABELS = {
     "all": "все статусы",
@@ -128,7 +140,7 @@ AI_LOG_STATUS_LABELS = {
 
 
 def _ai_log_period_start(period: str) -> Optional[datetime]:
-    now_utc = datetime.utcnow()
+    now_utc = utc_naive()
     if period == "today":
         now_msk = now_utc + timedelta(hours=3)
         return now_msk.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=3)
@@ -152,7 +164,9 @@ def _apply_ai_log_filters(
     period_start = _ai_log_period_start(period)
     if period_start is not None:
         query = query.where(AILog.created_at >= period_start)
-    if request_type in AI_LOG_TYPE_LABELS and request_type != "all":
+    if request_type == "journal":
+        query = query.where(AILog.request_type.in_(AI_LOG_JOURNAL_TYPES))
+    elif request_type in AI_LOG_TYPE_LABELS and request_type != "all":
         query = query.where(AILog.request_type == request_type)
     if status == "success":
         query = query.where(or_(AILog.status == "success", AILog.status == None))
@@ -272,7 +286,7 @@ async def show_ai_log_detail(
     actor_id = getattr(getattr(event, "from_user", None), "id", None)
     can_view_private_content = bool(actor_id and await is_system_admin_actor(actor_id))
 
-    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms else "не измерялось"
+    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms is not None else "не измерялось"
     dt_str = format_msk(log_entry.created_at, "%d-%m-%Y %H:%M:%S МСК")
     log_type = getattr(log_entry, "request_type", "chat") or "chat"
     if can_view_private_content:

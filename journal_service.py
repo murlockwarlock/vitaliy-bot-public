@@ -39,7 +39,7 @@ from database import (
     UserSubscription,
     async_session_maker,
 )
-from time_utils import msk_now, normalize_msk_naive
+from time_utils import msk_now, normalize_msk_naive, user_local_date
 from universal_tests import get_answer_options, get_question_type
 
 logger = logging.getLogger("journal_service")
@@ -100,7 +100,8 @@ async def calculate_journal_streak(session: AsyncSession, user_id: int) -> int:
         return 0
 
     dates_set = set(dates_list)
-    today = msk_now().date()
+    user = await session.get(User, user_id)
+    today = user_local_date(getattr(user, "habit_timezone", None) if user else None)
     yesterday = today - timedelta(days=1)
 
     latest = dates_list[0]
@@ -1060,7 +1061,8 @@ async def build_journal_dynamics_context(
     Requires at least 2 completed entries.
     Returns (user_prompt, system_prompt, entries_count).
     """
-    today = msk_now().date()
+    user = await session.get(User, user_id)
+    today = user_local_date(getattr(user, "habit_timezone", None) if user else None)
     start_date = today - timedelta(days=days - 1)
 
     stmt = (

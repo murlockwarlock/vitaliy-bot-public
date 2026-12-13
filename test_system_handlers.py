@@ -21,6 +21,7 @@ from ai_dialogue_service import (
     acquire_pre_test_claim,
     build_ai_user_profile_context,
     complete_pre_test_claim,
+    get_user_chat_lock,
     renew_pre_test_claim_lease,
 )
 from ai_integration import ai_typing_action, get_ai_response_for_topic, get_standalone_ai_response
@@ -80,44 +81,61 @@ async def _send_topic_welcome(bot, user_id: int, cfg, reply_markup=None):
     if welcome_mid is not None:
         async with async_session_maker() as session:
             media_row = await session.get(ContentMedia, welcome_mid)
-    if media_row and media_row.file_type == "photo":
-        return await bot.send_photo(
+    media_senders = {
+        "photo": bot.send_photo,
+        "video": bot.send_video,
+        "animation": bot.send_animation,
+        "document": bot.send_document,
+    }
+    if media_row and media_row.file_type in media_senders:
+        sender = media_senders[media_row.file_type]
+        if len(welcome_prompt) <= 1024:
+            try:
+                return await sender(
+                    user_id,
+                    media_row.file_id,
+                    caption=welcome_prompt,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            except TelegramBadRequest:
+                pass
+        try:
+            await sender(user_id, media_row.file_id)
+        except Exception as exc:
+            logger.warning("Failed to send welcome media user_id=%s err=%s", user_id, type(exc).__name__)
+        return await _send_long(
+            bot,
             user_id,
-            media_row.file_id,
-            caption=welcome_prompt,
+            welcome_prompt,
             parse_mode="HTML",
-            reply_markup=reply_markup,
+            include_finish_markup=True,
+            reply_markup_override=reply_markup,
         )
-    if media_row and media_row.file_type == "video":
-        return await bot.send_video(
+    if len(welcome_prompt) > 4000:
+        return await _send_long(
+            bot,
             user_id,
-            media_row.file_id,
-            caption=welcome_prompt,
+            welcome_prompt,
             parse_mode="HTML",
-            reply_markup=reply_markup,
+            include_finish_markup=True,
+            reply_markup_override=reply_markup,
         )
-    if media_row and media_row.file_type == "animation":
-        return await bot.send_animation(
+    try:
+        return await bot.send_message(
             user_id,
-            media_row.file_id,
-            caption=welcome_prompt,
-            parse_mode="HTML",
+            welcome_prompt,
             reply_markup=reply_markup,
+            parse_mode="HTML",
         )
-    if media_row and media_row.file_type == "document":
-        return await bot.send_document(
+    except TelegramBadRequest:
+        from md_utils import strip_telegram_html
+        return await bot.send_message(
             user_id,
-            media_row.file_id,
-            caption=welcome_prompt,
-            parse_mode="HTML",
+            strip_telegram_html(welcome_prompt),
             reply_markup=reply_markup,
+            parse_mode=None,
         )
-    return await bot.send_message(
-        user_id,
-        welcome_prompt,
-        reply_markup=reply_markup,
-        parse_mode="HTML",
-    )
 
 
 class UniversalTestStates(StatesGroup):
@@ -192,8 +210,9 @@ async def send_test_setup_unavailable(
     *,
     active_count: int | None = None,
     expected_count: int | None = None,
+    clear_state: bool = True,
 ) -> None:
-    if state is not None:
+    if clear_state and state is not None:
         await state.clear()
     if expected_count:
         details = f"Сейчас подготовлено {active_count or 0} из {expected_count} утверждённых вопросов."
@@ -294,11 +313,20 @@ async def start_universal_test(
     dialogue_id: int | None = None,
     purpose: str = "general",
     admin_preview: bool = False,
+    clear_state_on_unavailable: bool = True,
 ) -> bool:
     async with async_session_maker() as session:
-        test_set = await _get_test_set(session, test_set_id)
+        effective_test_set_id = test_set_id
+        if effective_test_set_id is None and topic_slug:
+            from database import TopicDialogueConfig
+            topic_cfg = (await session.execute(
+                select(TopicDialogueConfig).where(TopicDialogueConfig.topic_slug == topic_slug)
+            )).scalar_one_or_none()
+            if topic_cfg and topic_cfg.test_set_id:
+                effective_test_set_id = topic_cfg.test_set_id
+        test_set = await _get_test_set(session, effective_test_set_id)
         if not test_set:
-            logger.warning("TestSet not found for test_set_id=%s, failing safely", test_set_id)
+            logger.warning("TestSet not found for test_set_id=%s, failing safely", effective_test_set_id)
             await bot.send_message(user_id, "Тестирование временно недоступно: тест не настроен администратором.")
             return False
 
@@ -315,6 +343,7 @@ async def start_universal_test(
                 state,
                 active_count=len(questions),
                 expected_count=expected_test_set_question_count(test_set, topic_slug),
+                clear_state=clear_state_on_unavailable,
             )
             return False
         user = await session.get(User, user_id)
@@ -447,6 +476,7 @@ async def process_ai_test_directive(
         state,
         topic_slug=topic_slug,
         dialogue_id=dialogue_id,
+        clear_state_on_unavailable=False,
     )
     return True, clean_text
 
@@ -457,6 +487,8 @@ async def _save_answer(user_id: int, payload: str, *, is_text: bool) -> tuple[in
         if not test_session or test_session.is_finished:
             raise ValueError("Эта сессия уже завершена. Запустите тест заново.")
         attempt = await session.get(TestAttempt, test_session.attempt_id) if test_session.attempt_id else None
+        if attempt and attempt.status in {"completing", "completed"}:
+            raise ValueError("Эта сессия уже завершена. Запустите тест заново.")
         snapshot = load_test_attempt_snapshot(
             attempt.configuration_snapshot_json if attempt else None
         )
@@ -479,8 +511,23 @@ async def _save_answer(user_id: int, payload: str, *, is_text: bool) -> tuple[in
         )
         answers = parse_answers(test_session.answers)
         answers.append(record)
-        test_session.answers = serialize_answers(answers)
-        test_session.current_question_index += 1
+        serialized = serialize_answers(answers)
+
+        cas_res = await session.execute(
+            update(TestSession)
+            .where(
+                TestSession.user_id == user_id,
+                TestSession.is_finished == False,
+                TestSession.current_question_index == index,
+            )
+            .values(
+                answers=serialized,
+                current_question_index=index + 1,
+            )
+        )
+        if (cas_res.rowcount or 0) == 0:
+            await session.rollback()
+            raise ValueError("Этот вопрос уже закрыт. Ответь на текущий вопрос.")
 
         if test_session.attempt_id:
             if attempt and attempt.purpose == "pre_dialogue" and attempt.status == "in_progress":
@@ -493,7 +540,7 @@ async def _save_answer(user_id: int, payload: str, *, is_text: bool) -> tuple[in
                 )
 
         await session.commit()
-        return test_session.current_question_index, len(questions), answers
+        return index + 1, len(questions), answers
 
 
 async def _send_long(
@@ -553,363 +600,493 @@ async def _send_long(
 
 
 async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[dict]) -> None:
-    loading = await bot.send_message(user_id, "Спасибо! Анализирую ответы…")
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        test_session = await session.get(TestSession, user_id, with_for_update=True)
-        attempt = await session.get(TestAttempt, test_session.attempt_id) if test_session and test_session.attempt_id else None
-        live_test_set = await _get_test_set(session, test_session.test_set_id if test_session else None)
-        snapshot = load_test_attempt_snapshot(
-            attempt.configuration_snapshot_json if attempt else None
-        )
-        if snapshot:
-            test_set = snapshot_test_set(snapshot, live_test_set)
-            questions = snapshot_questions(snapshot)
-        else:
-            test_set = live_test_set
-            questions = await _questions(
-                session,
-                test_session.test_set_id if test_session else None,
-                topic_slug=test_session.invocation_topic_slug if test_session else None,
-            )
-        if not test_set:
-            logger.warning("TestSet not found in _finish_test for user_id=%s, failing safely", user_id)
-            await bot.send_message(user_id, "Ошибка: конфигурация теста не найдена.")
+    # Atomic idempotency claim BEFORE sending loading indicator or invoking LLM (AI-029)
+    async with async_session_maker() as claim_session:
+        claim_tsess = await claim_session.get(TestSession, user_id, with_for_update=True)
+        if claim_tsess and claim_tsess.is_finished:
+            logger.info("Skipping duplicate _finish_test for already-finished TestSession user_id=%s", user_id)
             return
-
-        topic_slug = test_session.invocation_topic_slug if test_session else (user.current_topic_slug if user else None)
-        dialogue_id = test_session.invocation_dialogue_id if test_session else (user.current_dialogue_id if user else None)
-        if not snapshot and topic_slug in {"diagnostics", "express"} and not is_test_set_ready(test_set, len(questions), topic_slug):
-            try:
-                await loading.delete()
-            except TelegramBadRequest:
-                pass
-            await send_test_setup_unavailable(
-                bot,
-                user_id,
-                state,
-                active_count=len(questions),
-                expected_count=expected_test_set_question_count(test_set, topic_slug),
-            )
-            return
-
-        formulas_enabled = test_set.formulas_enabled
-        formulas_json = test_set.formulas_json
-        formulas = json_loads(formulas_json, []) if formulas_enabled else []
-        try:
-            formula_results = calculate_formulas(answers, formulas) if formulas else {}
-        except (ValueError, ZeroDivisionError, OverflowError):
-            logger.exception("Universal test formula calculation failed for user_id=%s", user_id)
-            formula_results = {}
-
-        selected_vars = test_set.interpretation_selected_variables
-        selected = json_loads(selected_vars, [])
-        input_mode = test_set.interpretation_input_mode
-
-        raw_answer_texts = [
-            str(item.get("answer", "")).strip()
-            for item in (answers or [])
-            if isinstance(item, dict) and str(item.get("answer", "")).strip()
-        ]
-        if raw_answer_texts:
-            from ai_integration import _apply_crisis_marker_protection
-            await _apply_crisis_marker_protection(
-                session,
-                user_id=user_id,
-                user_text="\n".join(raw_answer_texts),
-                bot=bot,
-                dialogue_id=dialogue_id or 1,
-                scope="topic" if topic_slug else "main",
-                topic_slug=topic_slug,
-                alert_metadata={"entry": "universal_test_raw_answers", "test_set_id": test_set.id},
-            )
-
-        if user and user.is_blocked:
-            try:
-                await loading.delete()
-            except TelegramBadRequest:
-                pass
-            await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
-            await state.clear()
-            return
-
-        prompt_payload = build_prompt_payload(
-            questions,
-            answers,
-            formula_results,
-            mode=input_mode,
-            selected_variables=selected,
-        )
-        sep_enabled = test_set.separate_result_prompt_enabled
-        res_prompt = test_set.result_system_prompt
-        separate_enabled = bool(sep_enabled and res_prompt)
-        result_prompt = res_prompt
-
-        attempt_id = test_session.attempt_id if test_session else None
-        attempt_purpose = None
-        if attempt_id:
-            if attempt:
-                attempt_purpose = attempt.purpose
-                attempt.answers = serialize_answers(answers)
-                attempt.formula_results = json_dumps(formula_results) if formula_results else None
-                attempt.status = "completed"
-                attempt.completed_at = msk_now()
-                if attempt.purpose == "pre_dialogue" and topic_slug:
-                    await complete_pre_test_claim(
-                        session,
-                        user_id=user_id,
-                        topic_slug=topic_slug,
-                        dialogue_id=dialogue_id,
-                        test_set_id=test_session.test_set_id or 1,
-                        attempt_id=attempt.id,
+        claim_attempt_id = claim_tsess.attempt_id if claim_tsess else None
+        if claim_attempt_id:
+            claim_attempt = await claim_session.get(TestAttempt, claim_attempt_id)
+            if claim_attempt:
+                if claim_attempt.status in {"completing", "completed"}:
+                    logger.info(
+                        "Skipping duplicate _finish_test for attempt_id=%s status=%s user_id=%s",
+                        claim_attempt_id,
+                        claim_attempt.status,
+                        user_id,
                     )
-
-        if test_session:
-            if attempt_purpose == "preview":
-                await session.delete(test_session)
-            else:
-                test_session.formula_results = json_dumps(formula_results) if formula_results else None
-                test_session.is_finished = True
-        await session.commit()
-
-    user_name = ((user.name or user.first_name) if user else "пользователь") or "пользователь"
-    user_name = user_name.strip()
-    profile_str = build_ai_user_profile_context(user)
-
-    # Isolated Admin Preview completion semantics (P1-4)
-    if attempt_purpose == "preview":
-        lines = [f"📋 <b>Предпросмотр теста «{html.escape(test_set.title)}» завершён</b>\n"]
-        if formula_results:
-            lines.append("<b>Результаты расчёта формул:</b>")
-            for var_name, val in formula_results.items():
-                lines.append(f"• <code>{html.escape(str(var_name))}</code> = {html.escape(str(val))}")
-            lines.append("")
-
-        if separate_enabled:
-            try:
-                interp_system = result_prompt
-                if profile_str:
-                    interp_system = f"{result_prompt}\n\nПрофиль пользователя:\n{profile_str}"
-                preview_interp = await get_standalone_ai_response(
-                    interp_system,
-                    "Интерпретируй результаты теста в режиме предпросмотра:\n\n" + prompt_payload,
-                    bot=bot,
-                    chat_id=user_id,
-                    user_id=user_id,
+                    return
+                res = await claim_session.execute(
+                    update(TestAttempt)
+                    .where(TestAttempt.id == claim_attempt_id, TestAttempt.status == "in_progress")
+                    .values(status="completing")
                 )
-                safe_interp = html.escape(preview_interp)
-                lines.append(f"<b>Интерпретация:</b>\n{safe_interp}")
-            except Exception:
-                lines.append("<i>(Интерпретация не сформирована)</i>")
-        else:
-            lines.append("✅ Все вопросы и ответы успешно пройдены в режиме предпросмотра.")
+                if (res.rowcount or 0) == 0:
+                    await claim_session.rollback()
+                    return
+                await claim_session.commit()
+        elif claim_tsess is not None:
+            res = await claim_session.execute(
+                update(TestSession)
+                .where(TestSession.user_id == user_id, TestSession.is_finished == False)
+                .values(is_finished=True)
+            )
+            if (res.rowcount or 0) == 0:
+                await claim_session.rollback()
+                return
+            await claim_session.commit()
 
-        result_text = "\n".join(lines)
+    loading = await bot.send_message(user_id, "Спасибо! Анализирую ответы…")
+    loading_deleted = False
+
+    async def _dismiss_loading() -> None:
+        nonlocal loading_deleted
+        if loading_deleted:
+            return
+        loading_deleted = True
         try:
             await loading.delete()
-        except TelegramBadRequest:
+        except Exception:
             pass
 
-        from crisis_safety import crisis_was_detected_in_turn, send_crisis_contacts_if_active
-        crisis_detected_now = crisis_was_detected_in_turn(user_id)
-        await _send_long(bot, user_id, result_text, parse_mode="HTML", include_finish_markup=not crisis_detected_now)
-        if crisis_detected_now:
-            await send_crisis_contacts_if_active(bot, user_id, user_id)
+    try:
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            test_session = await session.get(TestSession, user_id, with_for_update=True)
+            attempt = await session.get(TestAttempt, test_session.attempt_id) if test_session and test_session.attempt_id else None
+            live_test_set = await _get_test_set(session, test_session.test_set_id if test_session else None)
+            snapshot = load_test_attempt_snapshot(
+                attempt.configuration_snapshot_json if attempt else None
+            )
+            if snapshot:
+                test_set = snapshot_test_set(snapshot, live_test_set)
+                questions = snapshot_questions(snapshot)
+            else:
+                test_set = live_test_set
+                questions = await _questions(
+                    session,
+                    test_session.test_set_id if test_session else None,
+                    topic_slug=test_session.invocation_topic_slug if test_session else None,
+                )
+            if not test_set:
+                logger.warning("TestSet not found in _finish_test for user_id=%s, failing safely", user_id)
+                await _dismiss_loading()
+                await bot.send_message(user_id, "Ошибка: конфигурация теста не найдена.")
+                return
+
+            topic_slug = test_session.invocation_topic_slug if test_session else (user.current_topic_slug if user else None)
+            dialogue_id = test_session.invocation_dialogue_id if test_session else (user.current_dialogue_id if user else None)
+            if not snapshot and topic_slug in {"diagnostics", "express"} and not is_test_set_ready(test_set, len(questions), topic_slug):
+                await _dismiss_loading()
+                await send_test_setup_unavailable(
+                    bot,
+                    user_id,
+                    state,
+                    active_count=len(questions),
+                    expected_count=expected_test_set_question_count(test_set, topic_slug),
+                )
+                return
+
+            formulas_enabled = test_set.formulas_enabled
+            formulas_json = test_set.formulas_json
+            formulas = json_loads(formulas_json, []) if formulas_enabled else []
+            try:
+                formula_results = calculate_formulas(answers, formulas) if formulas else {}
+            except (ValueError, ZeroDivisionError, OverflowError):
+                logger.exception("Universal test formula calculation failed for user_id=%s", user_id)
+                formula_results = {}
+
+            selected_vars = test_set.interpretation_selected_variables
+            selected = json_loads(selected_vars, [])
+            input_mode = test_set.interpretation_input_mode
+            handoff_mode = (getattr(test_set, "handoff_mode", None) or "prompt").strip().lower()
+            prelim_mode = (getattr(test_set, "preliminary_results_mode", None) or "simple").strip().lower()
+            test_system_prompt = (getattr(test_set, "system_prompt", None) or "").strip()
+
+            raw_answer_texts = [
+                str(item.get("answer", "")).strip()
+                for item in (answers or [])
+                if isinstance(item, dict) and str(item.get("answer", "")).strip()
+            ]
+            if raw_answer_texts:
+                from ai_integration import _apply_crisis_marker_protection
+                await _apply_crisis_marker_protection(
+                    session,
+                    user_id=user_id,
+                    user_text="\n".join(raw_answer_texts),
+                    bot=bot,
+                    dialogue_id=dialogue_id or 1,
+                    scope="topic" if topic_slug else "main",
+                    topic_slug=topic_slug,
+                    alert_metadata={"entry": "universal_test_raw_answers", "test_set_id": test_set.id},
+                )
+
+            if user and user.is_blocked:
+                await _dismiss_loading()
+                await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
+                await state.clear()
+                return
+
+            prompt_payload = build_prompt_payload(
+                questions,
+                answers,
+                formula_results,
+                mode=input_mode,
+                selected_variables=selected,
+            )
+            sep_enabled = test_set.separate_result_prompt_enabled
+            res_prompt = test_set.result_system_prompt
+            separate_enabled = bool(sep_enabled and res_prompt)
+            result_prompt = res_prompt
+
+            attempt_id = test_session.attempt_id if test_session else None
+            attempt_purpose = None
+            if attempt_id:
+                if attempt:
+                    attempt_purpose = attempt.purpose
+                    attempt.answers = serialize_answers(answers)
+                    attempt.formula_results = json_dumps(formula_results) if formula_results else None
+                    attempt.status = "completed"
+                    attempt.is_completed = True
+                    attempt.completed_at = msk_now()
+                    if attempt.purpose == "pre_dialogue" and topic_slug:
+                        await complete_pre_test_claim(
+                            session,
+                            user_id=user_id,
+                            topic_slug=topic_slug,
+                            dialogue_id=dialogue_id,
+                            test_set_id=test_session.test_set_id or 1,
+                            attempt_id=attempt.id,
+                        )
+
+            if test_session:
+                if attempt_purpose == "preview":
+                    await session.delete(test_session)
+                else:
+                    test_session.formula_results = json_dumps(formula_results) if formula_results else None
+                    test_session.is_finished = True
+            await session.commit()
+
+        user_name = ((user.name or user.first_name) if user else "пользователь") or "пользователь"
+        user_name = user_name.strip()
+        profile_str = build_ai_user_profile_context(user)
+
+        def _compose_interp_system(base_prompt: str) -> str:
+            parts: list[str] = []
+            if test_system_prompt and test_system_prompt != base_prompt.strip():
+                parts.append(test_system_prompt)
+            if base_prompt.strip():
+                parts.append(base_prompt.strip())
+            if profile_str:
+                parts.append(f"Профиль пользователя:\n{profile_str}")
+            return "\n\n".join(parts)
+
+        # Isolated Admin Preview completion semantics (P1-4)
+        if attempt_purpose == "preview":
+            lines = [f"📋 <b>Предпросмотр теста «{html.escape(test_set.title)}» завершён</b>\n"]
+            if formula_results:
+                lines.append("<b>Результаты расчёта формул:</b>")
+                for var_name, val in formula_results.items():
+                    lines.append(f"• <code>{html.escape(str(var_name))}</code> = {html.escape(str(val))}")
+                lines.append("")
+
+            if separate_enabled:
+                try:
+                    from ai_integration import is_ai_error_response
+                    interp_system = _compose_interp_system(result_prompt)
+                    preview_interp = await get_standalone_ai_response(
+                        interp_system,
+                        "Интерпретируй результаты теста в режиме предпросмотра:\n\n" + prompt_payload,
+                        bot=bot,
+                        chat_id=user_id,
+                        user_id=user_id,
+                        request_type="test_interpretation",
+                    )
+                    if is_ai_error_response(preview_interp):
+                        lines.append("<i>(Интерпретация не сформирована)</i>")
+                    else:
+                        safe_interp = html.escape(preview_interp)
+                        lines.append(f"<b>Интерпретация:</b>\n{safe_interp}")
+                except Exception:
+                    logger.exception("Preview test interpretation failed for user_id=%s", user_id)
+                    lines.append("<i>(Интерпретация не сформирована)</i>")
+            else:
+                lines.append("✅ Все вопросы и ответы успешно пройдены в режиме предпросмотра.")
+
+            result_text = "\n".join(lines)
+            await _dismiss_loading()
+
+            from crisis_safety import crisis_was_detected_in_turn, send_crisis_contacts_if_active
+            crisis_detected_now = crisis_was_detected_in_turn(user_id)
+            await _send_long(bot, user_id, result_text, parse_mode="HTML", include_finish_markup=not crisis_detected_now)
+            if crisis_detected_now:
+                await send_crisis_contacts_if_active(bot, user_id, user_id)
+                await state.clear()
+                return
+            await state.clear()
+            from test_set_admin_handlers import render_test_set_details
+            class _PreviewCardEvent:
+                async def answer(self, text, **kw):
+                    return await bot.send_message(user_id, text, **kw)
+            await render_test_set_details(_PreviewCardEvent(), test_set.id)
+            return
+
+        # Respect handoff_mode == "none" (AI-039): do NOT hand off to topic dialogue / get_ai_response_for_topic
+        if handoff_mode == "none":
+            from ai_integration import is_ai_error_response
+            from crisis_safety import crisis_was_detected_in_turn, is_crisis_active, send_crisis_contacts_if_active
+            from md_utils import markdown_to_html
+
+            standalone_result = None
+            if separate_enabled or test_system_prompt:
+                try:
+                    async with ai_typing_action(bot, user_id):
+                        interp_system = _compose_interp_system(result_prompt if separate_enabled else "")
+                        standalone_result = await get_standalone_ai_response(
+                            interp_system,
+                            "Интерпретируй результаты теста. Не показывай технические имена переменных и формул, "
+                            "не придумывай максимальные баллы, нормы или пороги.\n\n" + prompt_payload,
+                            bot=bot,
+                            chat_id=user_id,
+                            user_id=user_id,
+                            request_type="test_interpretation",
+                        )
+                        if is_ai_error_response(standalone_result):
+                            standalone_result = getattr(standalone_result, "user_message", None) or None
+                except Exception:
+                    logger.exception("Standalone test interpretation (handoff=none) failed for user_id=%s", user_id)
+                    standalone_result = None
+
+            if standalone_result:
+                result_html = markdown_to_html(standalone_result)
+            elif prelim_mode == "formula" and formula_results:
+                formula_lines = ["✅ <b>Тест завершён. Предварительные показатели:</b>"]
+                for var_name, val in formula_results.items():
+                    formula_lines.append(f"• {html.escape(str(var_name))}: <b>{val:g}</b>")
+                result_html = "\n".join(formula_lines)
+            elif prelim_mode == "off":
+                result_html = "✅ <b>Тест завершён!</b> Спасибо за ответы."
+            else:
+                result_html = f"✅ <b>Тест «{html.escape(test_set.title)}» завершён!</b> Спасибо за ответы."
+
+            await _dismiss_loading()
+            crisis_detected_now = crisis_was_detected_in_turn(user_id)
+            async with async_session_maker() as session:
+                crisis_active = await is_crisis_active(session, user_id)
+            await _send_long(
+                bot,
+                user_id,
+                result_html,
+                parse_mode="HTML",
+                include_finish_markup=not crisis_active,
+            )
+            if crisis_detected_now:
+                await send_crisis_contacts_if_active(bot, user_id, user_id)
             await state.clear()
             return
-        await state.clear()
-        from test_set_admin_handlers import render_test_set_details
-        class _PreviewCardEvent:
-            async def answer(self, text, **kw):
-                return await bot.send_message(user_id, text, **kw)
-        await render_test_set_details(_PreviewCardEvent(), test_set.id)
-        return
 
-    preliminary = None
-    ai_failed = False
-    try:
-        from ai_integration import is_ai_error_response
-        async with ai_typing_action(bot, user_id):
-            if separate_enabled:
-                interp_system = result_prompt
-                if profile_str:
-                    interp_system = f"{result_prompt}\n\nПрофиль пользователя:\n{profile_str}"
-                preliminary = await get_standalone_ai_response(
-                    interp_system,
-                    "Интерпретируй результаты теста. Не показывай технические имена переменных и формул, "
-                    "не придумывай максимальные баллы, нормы или пороги.\n\n" + prompt_payload,
+        preliminary = None
+        ai_failed = False
+        try:
+            from ai_integration import is_ai_error_response
+            async with ai_typing_action(bot, user_id):
+                if separate_enabled:
+                    interp_system = _compose_interp_system(result_prompt)
+                    preliminary = await get_standalone_ai_response(
+                        interp_system,
+                        "Интерпретируй результаты теста. Не показывай технические имена переменных и формул, "
+                        "не придумывай максимальные баллы, нормы или пороги.\n\n" + prompt_payload,
+                        bot=bot,
+                        chat_id=user_id,
+                        user_id=user_id,
+                        request_type="test_interpretation",
+                    )
+                    if is_ai_error_response(preliminary):
+                        preliminary = None
+                handoff = build_result_handoff_prompt(
+                    prompt_payload,
+                    preliminary,
+                    user_name,
+                    profile_context=profile_str,
+                )
+                if test_system_prompt and not separate_enabled:
+                    handoff = f"Системные правила набора тестов:\n{test_system_prompt}\n\n{handoff}"
+                result_text = await get_ai_response_for_topic(
+                    user_id,
+                    handoff,
+                    user_name,
+                    topic_slug=topic_slug,
+                    dialogue_id=dialogue_id,
                     bot=bot,
                     chat_id=user_id,
-                    user_id=user_id,
-                    request_type="test_interpretation",
                 )
-                if is_ai_error_response(preliminary):
-                    preliminary = None
-            handoff = build_result_handoff_prompt(prompt_payload, preliminary, user_name, profile_context=profile_str)
-            result_text = await get_ai_response_for_topic(
-                user_id,
-                handoff,
-                user_name,
-                topic_slug=topic_slug,
-                dialogue_id=dialogue_id,
-                bot=bot,
-                chat_id=user_id,
-            )
-        if not result_text or is_ai_error_response(result_text):
+            if not result_text or is_ai_error_response(result_text):
+                ai_failed = True
+                result_text = (
+                    preliminary
+                    or getattr(result_text, "user_message", None)
+                    or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
+                )
+            else:
+                async with async_session_maker() as session:
+                    session.add_all([
+                        DBMessage(
+                            user_id=user_id,
+                            dialogue_id=dialogue_id,
+                            topic_slug=topic_slug,
+                            role="user",
+                            content=handoff,
+                            message_kind="test_handoff",
+                            test_attempt_id=attempt_id,
+                        ),
+                        DBMessage(
+                            user_id=user_id,
+                            dialogue_id=dialogue_id,
+                            topic_slug=topic_slug,
+                            role="assistant",
+                            content=result_text,
+                            message_kind="test_handoff",
+                            test_attempt_id=attempt_id,
+                        ),
+                    ])
+                    await session.commit()
+        except Exception:
+            logger.exception("Universal test interpretation failed for user_id=%s", user_id)
             ai_failed = True
-            result_text = (
-                preliminary
-                or getattr(result_text, "user_message", None)
-                or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
-            )
-        else:
-            async with async_session_maker() as session:
-                session.add_all([
-                    DBMessage(
-                        user_id=user_id,
-                        dialogue_id=dialogue_id,
-                        topic_slug=topic_slug,
-                        role="user",
-                        content=handoff,
-                        message_kind="test_handoff",
-                        test_attempt_id=attempt_id,
-                    ),
-                    DBMessage(
-                        user_id=user_id,
-                        dialogue_id=dialogue_id,
-                        topic_slug=topic_slug,
-                        role="assistant",
-                        content=result_text,
-                        message_kind="test_handoff",
-                        test_attempt_id=attempt_id,
-                    ),
-                ])
-                await session.commit()
-    except Exception:
-        logger.exception("Universal test interpretation failed for user_id=%s", user_id)
-        ai_failed = True
-        result_text = preliminary or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
+            result_text = preliminary or "Не удалось сформировать интерпретацию. Ответы сохранены, попробуйте позже."
 
-    try:
-        await loading.delete()
-    except TelegramBadRequest:
-        pass
-    from crisis_safety import crisis_was_detected_in_turn, is_crisis_active, send_crisis_contacts_if_active
+        await _dismiss_loading()
+        from crisis_safety import crisis_was_detected_in_turn, is_crisis_active, send_crisis_contacts_if_active
 
-    crisis_detected_now = crisis_was_detected_in_turn(user_id)
-    async with async_session_maker() as session:
-        crisis_active = await is_crisis_active(session, user_id)
-
-    from md_utils import markdown_to_html
-
-    if crisis_active:
-        await _send_long(
-            bot,
-            user_id,
-            markdown_to_html(result_text),
-            parse_mode="HTML",
-            include_finish_markup=False,
-        )
-        if crisis_detected_now:
-            await send_crisis_contacts_if_active(bot, user_id, user_id)
-        await state.clear()
-        return
-
-    # Enter working dialogue directly after pre_dialogue test (no repeated welcome/start button)
-    if attempt_purpose == "pre_dialogue" and topic_slug:
-        from database import TopicDialogueConfig
-        from ai_dialogue_service import deliver_prerecorded_first_message
-        effective_did = dialogue_id or 1
+        crisis_detected_now = crisis_was_detected_in_turn(user_id)
         async with async_session_maker() as session:
-            cfg = (await session.execute(
-                select(TopicDialogueConfig).where(TopicDialogueConfig.topic_slug == topic_slug)
-            )).scalar_one_or_none()
-            prerecorded_text = cfg.prerecorded_first_message if (cfg and cfg.prerecorded_first_message) else None
+            crisis_active = await is_crisis_active(session, user_id)
 
-        markup = await kb.ai_response_keyboard_for_topic(topic_slug, effective_did)
-        last_sent_message = None
-        if prerecorded_text:
-            result_msg = await _send_long(
+        from md_utils import markdown_to_html
+
+        if prelim_mode == "formula" and formula_results and not crisis_active and not ai_failed:
+            formula_prefix = "<b>Ключевые показатели теста:</b>\n" + "\n".join(
+                f"• {html.escape(str(var_name))}: <b>{val:g}</b>"
+                for var_name, val in formula_results.items()
+            )
+            rendered_result_html = f"{formula_prefix}\n\n{markdown_to_html(result_text)}"
+        else:
+            rendered_result_html = markdown_to_html(result_text)
+
+        if crisis_active:
+            await _send_long(
                 bot,
                 user_id,
                 markdown_to_html(result_text),
                 parse_mode="HTML",
                 include_finish_markup=False,
             )
-            sent_prerec = []
-            async with async_session_maker() as session:
-                await deliver_prerecorded_first_message(
-                    bot,
-                    session,
-                    user_id,
-                    topic_slug,
-                    effective_did,
-                    prerecorded_text,
-                    reply_markup=markup,
-                    sent_messages=sent_prerec,
-                )
-            if sent_prerec:
-                last_sent_message = sent_prerec[-1]
-            else:
-                last_sent_message = result_msg
-                if isinstance(getattr(result_msg, "message_id", None), int):
-                    try:
-                        await bot.edit_message_reply_markup(
-                            chat_id=user_id,
-                            message_id=result_msg.message_id,
-                            reply_markup=markup,
-                        )
-                    except Exception:
-                        pass
-        else:
-            last_sent_message = await _send_long(
-                bot,
-                user_id,
-                markdown_to_html(result_text),
-                parse_mode="HTML",
-                include_finish_markup=True,
-                reply_markup_override=markup,
-            )
+            if crisis_detected_now:
+                await send_crisis_contacts_if_active(bot, user_id, user_id)
+            await state.clear()
+            return
 
+        # Enter working dialogue directly after pre_dialogue test (no repeated welcome/start button)
+        if attempt_purpose == "pre_dialogue" and topic_slug:
+            from database import TopicDialogueConfig
+            from ai_dialogue_service import deliver_prerecorded_first_message
+            effective_did = dialogue_id or 1
+            async with async_session_maker() as session:
+                cfg = (await session.execute(
+                    select(TopicDialogueConfig).where(TopicDialogueConfig.topic_slug == topic_slug)
+                )).scalar_one_or_none()
+                prerecorded_text = cfg.prerecorded_first_message if (cfg and cfg.prerecorded_first_message) else None
+
+            markup = await kb.ai_response_keyboard_for_topic(topic_slug, effective_did)
+            last_sent_message = None
+            if prerecorded_text:
+                result_msg = await _send_long(
+                    bot,
+                    user_id,
+                    rendered_result_html,
+                    parse_mode="HTML",
+                    include_finish_markup=False,
+                )
+                sent_prerec = []
+                async with async_session_maker() as session:
+                    await deliver_prerecorded_first_message(
+                        bot,
+                        session,
+                        user_id,
+                        topic_slug,
+                        effective_did,
+                        prerecorded_text,
+                        reply_markup=markup,
+                        sent_messages=sent_prerec,
+                    )
+                if sent_prerec:
+                    last_sent_message = sent_prerec[-1]
+                else:
+                    last_sent_message = result_msg
+                    if isinstance(getattr(result_msg, "message_id", None), int):
+                        try:
+                            await bot.edit_message_reply_markup(
+                                chat_id=user_id,
+                                message_id=result_msg.message_id,
+                                reply_markup=markup,
+                            )
+                        except Exception:
+                            pass
+            else:
+                last_sent_message = await _send_long(
+                    bot,
+                    user_id,
+                    rendered_result_html,
+                    parse_mode="HTML",
+                    include_finish_markup=True,
+                    reply_markup_override=markup,
+                )
+
+            if crisis_detected_now:
+                await send_crisis_contacts_if_active(bot, user_id, user_id)
+
+            await state.set_state("UserStates:chatting")
+            update_payload = {"current_topic_slug": topic_slug, "dialogue_id": effective_did}
+            if isinstance(getattr(last_sent_message, "message_id", None), int):
+                update_payload["ai_last_response_message_id"] = last_sent_message.message_id
+            await state.update_data(**update_payload)
+            return
+
+        await _send_long(
+            bot,
+            user_id,
+            rendered_result_html,
+            parse_mode="HTML",
+            include_finish_markup=True,
+        )
         if crisis_detected_now:
             await send_crisis_contacts_if_active(bot, user_id, user_id)
 
         await state.set_state("UserStates:chatting")
-        update_payload = {"current_topic_slug": topic_slug, "dialogue_id": effective_did}
-        if isinstance(getattr(last_sent_message, "message_id", None), int):
-            update_payload["ai_last_response_message_id"] = last_sent_message.message_id
-        await state.update_data(**update_payload)
-        return
-
-    await _send_long(
-        bot,
-        user_id,
-        markdown_to_html(result_text),
-        parse_mode="HTML",
-        include_finish_markup=True,
-    )
-    if crisis_detected_now:
-        await send_crisis_contacts_if_active(bot, user_id, user_id)
-
-    await state.set_state("UserStates:chatting")
+    finally:
+        await _dismiss_loading()
 
 
 @router.callback_query(UniversalTestStates.answering, F.data.startswith("test_opt_"))
 async def answer_test_option(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await callback.answer()
-    try:
-        next_index, total, answers = await _save_answer(callback.from_user.id, callback.data, is_text=False)
-    except ValueError as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except TelegramBadRequest:
-        pass
-    if next_index < total:
-        await _send_question(bot, callback.from_user.id, next_index, state=state)
-    else:
-        await _finish_test(bot, callback.from_user.id, state, answers)
+    user_id = callback.from_user.id
+    async with get_user_chat_lock(user_id):
+        try:
+            next_index, total, answers = await _save_answer(user_id, callback.data, is_text=False)
+        except ValueError as exc:
+            await callback.answer(str(exc), show_alert=True)
+            return
+        await callback.answer()
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        if next_index < total:
+            await _send_question(bot, user_id, next_index, state=state)
+        else:
+            await _finish_test(bot, user_id, state, answers)
 
 
 @router.callback_query(UniversalTestStates.answering, F.data == "test_exit")
@@ -953,13 +1130,14 @@ async def exit_universal_test_recovery(callback: CallbackQuery, state: FSMContex
     await exit_universal_test(callback, state, bot)
 
 
-@router.message(UniversalTestStates.answering, F.text)
+@router.message(UniversalTestStates.answering, F.text, ~F.text.startswith("/"))
 async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
     from crisis_safety import handle_incoming_crisis_message
+    user_id = message.from_user.id
     if await handle_incoming_crisis_message(
         bot,
-        user_id=message.from_user.id,
-        chat_id=message.chat.id if getattr(message, "chat", None) else message.from_user.id,
+        user_id=user_id,
+        chat_id=message.chat.id if getattr(message, "chat", None) else user_id,
         user_text=message.text,
         state=state,
         scope="main",
@@ -968,15 +1146,16 @@ async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
         message_id=getattr(message, "message_id", None),
     ):
         return
-    try:
-        next_index, total, answers = await _save_answer(message.from_user.id, message.text, is_text=True)
-    except ValueError as exc:
-        await message.answer(str(exc))
-        return
-    if next_index < total:
-        await _send_question(bot, message.from_user.id, next_index, state=state)
-    else:
-        await _finish_test(bot, message.from_user.id, state, answers)
+    async with get_user_chat_lock(user_id):
+        try:
+            next_index, total, answers = await _save_answer(user_id, message.text, is_text=True)
+        except ValueError as exc:
+            await message.answer(str(exc))
+            return
+        if next_index < total:
+            await _send_question(bot, user_id, next_index, state=state)
+        else:
+            await _finish_test(bot, user_id, state, answers)
 
 
 @router.message(Command("test"))
@@ -984,7 +1163,7 @@ async def preview_test(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
         await message.answer("⛔️ Доступ запрещён.")
         return
-    await start_universal_test(bot, message.from_user.id, state, admin_preview=True)
+    await start_universal_test(bot, message.from_user.id, state, purpose="preview", admin_preview=True)
 
 
 def _mode_label(mode: str) -> str:
@@ -1119,7 +1298,7 @@ def _question_preview(data: dict):
     return type("QuestionPreview", (), data)()
 
 
-@router.message(TestAdminStates.upload_questions)
+@router.message(TestAdminStates.upload_questions, F.document | (F.text & ~F.text.startswith("/")))
 async def receive_questions(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
         await state.clear()
@@ -1164,10 +1343,14 @@ async def receive_questions(message: Message, state: FSMContext, bot: Bot):
         await message.answer(result)
         await _show_admin_menu(message)
     except Exception as exc:
-        await message.answer(f"Файл не принят:\n{html.escape(str(exc))}", reply_markup=kb.admin_test_cancel_keyboard())
+        await message.answer(
+            f"Файл не принят:\n{html.escape(str(exc))}",
+            reply_markup=kb.admin_test_cancel_keyboard(),
+            parse_mode="HTML",
+        )
 
 
-@router.message(TestAdminStates.upload_formulas)
+@router.message(TestAdminStates.upload_formulas, F.document | (F.text & ~F.text.startswith("/")))
 async def receive_formulas(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
         await state.clear()
@@ -1195,7 +1378,11 @@ async def receive_formulas(message: Message, state: FSMContext, bot: Bot):
         await message.answer(f"Загружено и включено формул: {len(formulas)}.")
         await _show_admin_menu(message)
     except Exception as exc:
-        await message.answer(f"Файл не принят:\n{html.escape(str(exc))}", reply_markup=kb.admin_test_cancel_keyboard())
+        await message.answer(
+            f"Файл не принят:\n{html.escape(str(exc))}",
+            reply_markup=kb.admin_test_cancel_keyboard(),
+            parse_mode="HTML",
+        )
 
 
 @router.callback_query(F.data == "admin_test_set_prompt")
@@ -1211,7 +1398,7 @@ async def ask_result_prompt(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(TestAdminStates.set_result_prompt)
+@router.message(TestAdminStates.set_result_prompt, F.document | (F.text & ~F.text.startswith("/")))
 async def receive_result_prompt(message: Message, state: FSMContext, bot: Bot):
     if not await _is_admin(message.from_user.id):
         await state.clear()
@@ -1260,7 +1447,7 @@ async def ask_selected(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(TestAdminStates.set_selected_variables, F.text)
+@router.message(TestAdminStates.set_selected_variables, F.text, ~F.text.startswith("/"))
 async def receive_selected(message: Message, state: FSMContext):
     if not await _is_admin(message.from_user.id):
         await state.clear()
@@ -1289,7 +1476,7 @@ async def admin_preview(callback: CallbackQuery, state: FSMContext, bot: Bot):
         await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await callback.answer()
-    await start_universal_test(bot, callback.from_user.id, state, admin_preview=True)
+    await start_universal_test(bot, callback.from_user.id, state, purpose="preview", admin_preview=True)
 
 
 @router.callback_query(F.data == "admin_test_cancel")

@@ -177,7 +177,10 @@ async def process_campaign_name_input(message: Message, state: FSMContext):
         cid = campaign.id
 
     await state.clear()
-    await message.answer(f"✅ Цепочка «{html.escape(name)}» успешно создана (выключена). Добавьте шаги ниже:")
+    await message.answer(
+        f"✅ Цепочка «{html.escape(name)}» успешно создана (выключена). Добавьте шаги ниже:",
+        parse_mode="HTML",
+    )
     # Show campaign card
     await _show_campaign_card(message, cid)
 
@@ -214,9 +217,12 @@ async def _show_campaign_card(event: Message | CallbackQuery, campaign_id: int):
         status_text = "✅ Включена" if campaign.is_active else "⏸ На паузе"
         toggle_label = "⏸ Приостановить" if campaign.is_active else "✅ Включить"
 
-        scope_desc = "Все диалоги" if campaign.scope == "global" else (
-            "Основной диалог" if campaign.scope == "main" else "Отдельная тема"
-        )
+        scope_desc = {
+            "global": "Все диалоги",
+            "main": "Основной диалог",
+            "funnel": "Только воронка",
+            "topic": f"Отдельная тема ({campaign.topic_slug or 'не выбрана'})",
+        }.get(campaign.scope, "Отдельная тема")
 
         steps_sorted = sorted(campaign.steps, key=lambda s: s.step_number)
         step_lines = []
@@ -245,7 +251,7 @@ async def _show_campaign_card(event: Message | CallbackQuery, campaign_id: int):
         kb.row(InlineKeyboardButton(text=f"🪜 Шаги ({len(steps_sorted)})", callback_data=f"admin_fu_steps_{campaign.id}"))
         kb.row(InlineKeyboardButton(text="🌙 Тихие часы", callback_data=f"admin_fu_quiet_{campaign.id}"))
         if steps_sorted:
-            kb.row(InlineKeyboardButton(text="🧪 Проверить шаг 1 на себе", callback_data=f"admin_fu_self_test_{campaign.id}"))
+            kb.row(InlineKeyboardButton(text="🧪 Проверить шаг 1 на себе", callback_data=f"admin_fu_self_test_camp_{campaign.id}"))
         kb.row(InlineKeyboardButton(text="🗑 Удалить цепочку", callback_data=f"admin_fu_delete_ask_{campaign.id}"))
         kb.row(InlineKeyboardButton(text="⬅️ К списку цепочек", callback_data="admin_fu_list"))
 
@@ -357,7 +363,7 @@ async def process_rename_campaign_input(message: Message, state: FSMContext):
             campaign.name = name
             await session.commit()
     await state.clear()
-    await message.answer(f"✅ Название обновлено: «{html.escape(name)}»")
+    await message.answer(f"✅ Название обновлено: «{html.escape(name)}»", parse_mode="HTML")
     if campaign_id:
         await _show_campaign_card(message, campaign_id)
 
@@ -399,6 +405,12 @@ async def callback_admin_fu_topics(callback: CallbackQuery, state: FSMContext | 
         InlineKeyboardButton(
             text=f"{'✅ ' if cur_scope == 'main' else ''}💬 Только основной диалог",
             callback_data=f"admin_fu_scope_main_{campaign_id}",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text=f"{'✅ ' if cur_scope == 'funnel' else ''}🎯 Только воронка",
+            callback_data=f"admin_fu_scope_funnel_{campaign_id}",
         )
     )
     for t in topics:
@@ -457,6 +469,27 @@ async def callback_admin_fu_scope_main(callback: CallbackQuery, state: FSMContex
     await callback_admin_fu_topics(callback, state=state)
 
 
+@router.callback_query(F.data.startswith("admin_fu_scope_funnel_"))
+async def callback_admin_fu_scope_funnel(callback: CallbackQuery, state: FSMContext | None = None):
+    if not await _is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
+        return
+    if state is not None:
+        await state.clear()
+    cid = _safe_int(callback.data.split("_")[-1], None)
+    if cid:
+        async with async_session_maker() as session:
+            c = await session.get(FollowupCampaign, cid)
+            if c:
+                c.scope = "funnel"
+                c.topic_slug = None
+                await session.commit()
+    if cid:
+        await callback_admin_fu_topics(callback.model_copy(update={"data": f"admin_fu_topics_{cid}"}), state=state)
+    else:
+        await callback.answer("Неверный ID.", show_alert=True)
+
+
 @router.callback_query(F.data.startswith("admin_fu_scope_top_"))
 async def callback_admin_fu_scope_topic(callback: CallbackQuery, state: FSMContext | None = None):
     if not await _is_admin(callback.from_user.id):
@@ -464,9 +497,13 @@ async def callback_admin_fu_scope_topic(callback: CallbackQuery, state: FSMConte
         return
     if state is not None:
         await state.clear()
-    parts = callback.data.split("_")
-    cid = _safe_int(parts[4] if len(parts) > 4 else None, None)
-    slug = parts[5] if len(parts) > 5 else None
+    raw_tail = callback.data.removeprefix("admin_fu_scope_top_")
+    if "_" not in raw_tail:
+        await callback.answer("Неверные параметры темы.", show_alert=True)
+        return
+    cid_raw, slug = raw_tail.split("_", 1)
+    cid = _safe_int(cid_raw, None)
+    slug = (slug or "").strip()
     if cid and slug:
         async with async_session_maker() as session:
             c = await session.get(FollowupCampaign, cid)
@@ -474,7 +511,9 @@ async def callback_admin_fu_scope_topic(callback: CallbackQuery, state: FSMConte
                 c.scope = "topic"
                 c.topic_slug = slug
                 await session.commit()
-    await callback_admin_fu_topics(callback, state=state)
+        await callback_admin_fu_topics(callback.model_copy(update={"data": f"admin_fu_topics_{cid}"}), state=state)
+        return
+    await callback.answer("Неверные параметры темы.", show_alert=True)
 
 
 # ---------------------------------------------------------------------------
@@ -518,9 +557,9 @@ async def callback_admin_fu_quiet(callback: CallbackQuery, state: FSMContext | N
     kb = InlineKeyboardBuilder()
     cur = f"{campaign.quiet_hours_start}-{campaign.quiet_hours_end}"
     kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '23-9' else ''}🌙 23:00 – 09:00 (стандарт)", callback_data=f"admin_fu_quiet_set_{cid}_23_9"))
-    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '22-8' else ''}🌙 22:00 – 08:00", callback_data=f"admin_fu_quiet_set_{cid}_22_8"))
-    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '0-8' else ''}🌙 00:00 – 08:00", callback_data=f"admin_fu_quiet_set_{cid}_0_8"))
-    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '0-0' else ''}☀️ Без тихих часов (круглосуточно)", callback_data=f"admin_fu_quiet_set_{cid}_0_0"))
+    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '22-9' else ''}🌙 22:00 – 09:00 (ранний вечер)", callback_data=f"admin_fu_quiet_set_{cid}_22_9"))
+    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '22-10' else ''}🌙 22:00 – 10:00 (расширенные)", callback_data=f"admin_fu_quiet_set_{cid}_22_10"))
+    kb.row(InlineKeyboardButton(text=f"{'✅ ' if cur == '21-10' else ''}🌙 21:00 – 10:00 (максимальные)", callback_data=f"admin_fu_quiet_set_{cid}_21_10"))
     kb.row(InlineKeyboardButton(text="⬅️ Назад к цепочке", callback_data=f"admin_fu_campaign_{cid}"))
 
     if callback.message:
@@ -922,10 +961,11 @@ async def callback_admin_fu_step_router(callback: CallbackQuery, state: FSMConte
             async with async_session_maker() as session:
                 step = await session.get(FollowupStep, sid)
                 if step:
+                    cid = step.campaign_id or cid
                     await session.delete(step)
                     await session.commit()
             await callback.answer("Шаг удален.")
-            await callback_admin_fu_steps(callback, state=state)
+            await _show_steps_list(callback, cid)
             return
 
     # admin_fu_step_edit_delay_{cid}_{sid}
@@ -1126,25 +1166,35 @@ async def admin_followup_test(callback: CallbackQuery, state: FSMContext | None 
         return
     if state is not None:
         await state.clear()
-    raw_id = callback.data.split("_")[-1]
+    data_str = callback.data or ""
+    raw_id = data_str.split("_")[-1]
     item_id = _safe_int(raw_id, None)
     if not item_id:
         await callback.answer("Неверный идентификатор.", show_alert=True)
         return
 
     async with async_session_maker() as session:
-        # Check if item_id is step or campaign
-        step = await session.get(FollowupStep, item_id)
-        if not step:
-            # Check if campaign
+        step = None
+        if data_str.startswith("admin_fu_self_test_camp_"):
             campaign = await session.scalar(
                 select(FollowupCampaign).where(FollowupCampaign.id == item_id).options(selectinload(FollowupCampaign.steps))
             )
             if campaign and campaign.steps:
                 step = sorted(campaign.steps, key=lambda s: s.step_number)[0]
-            else:
-                await callback.answer("Шаг для проверки не найден.", show_alert=True)
-                return
+        elif data_str.startswith("admin_fu_self_test_step_"):
+            step = await session.get(FollowupStep, item_id)
+        else:
+            # Backwards-compatible legacy callback resolution
+            step = await session.get(FollowupStep, item_id)
+            if not step:
+                campaign = await session.scalar(
+                    select(FollowupCampaign).where(FollowupCampaign.id == item_id).options(selectinload(FollowupCampaign.steps))
+                )
+                if campaign and campaign.steps:
+                    step = sorted(campaign.steps, key=lambda s: s.step_number)[0]
+        if not step:
+            await callback.answer("Шаг для проверки не найден.", show_alert=True)
+            return
 
         admin_user = await session.get(User, callback.from_user.id)
         if not admin_user:

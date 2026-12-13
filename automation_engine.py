@@ -23,7 +23,7 @@ DATA_BLOCK_RE = re.compile(
 SELF_CLOSING_DATA_RE = re.compile(r"<DATA(?:\s[^>]*)?/>|\[DATA(?:\s[^\]]*)?/\]", re.IGNORECASE)
 UNMATCHED_DATA_OPENER_RE = re.compile(
     r"(?P<fence>(?:```[a-zA-Z0-9_-]*\s*)?)"
-    r"(?P<tag><DATA(?:\s[^>]*)?>(?!.*</DATA>)|\[DATA(?:\s[^\]]*)?\](?!.*\[/DATA\]))",
+    r"(?P<tag><DATA(?:\s[^>]*)?>(?!.*</DATA>)|\[DATA(?:\s[^\]]*)?\](?!.*\[/DATA\])|```\s*DATA\b[^\n]*(?!.*```))",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -133,8 +133,10 @@ def extract_service_data(text: Optional[str]) -> Tuple[str, List[Dict[str, Any]]
                 blocks.append(payload)
             else:
                 invalid_count += 1
-        except Exception:
+                logger.warning("Ignored non-dict <DATA> block type=%s", type(payload).__name__)
+        except Exception as exc:
             invalid_count += 1
+            logger.warning("Failed to parse <DATA> JSON block: %s", type(exc).__name__)
 
     # Strip out data blocks
     visible = DATA_BLOCK_RE.sub("", raw_text)
@@ -261,8 +263,12 @@ async def apply_automation_data(
     existing_meta = {}
     try:
         existing_meta = json.loads(state.metadata_json or '{}')
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Corrupted automation metadata_json reset to empty dict user_id=%s err=%s",
+            user_id,
+            type(exc).__name__,
+        )
 
     incoming_meta = payload.get("metadata")
     if isinstance(incoming_meta, dict):

@@ -129,22 +129,32 @@ def _automation_menu_keyboard():
     return builder.as_markup()
 
 
-async def _show_crisis_marker_settings(event: Message | CallbackQuery) -> None:
+_CRISIS_MARKERS_PAGE_SIZE = 15
+
+
+async def _show_crisis_marker_settings(event: Message | CallbackQuery, page: int = 0) -> None:
     async with async_session_maker() as session:
         _, enabled, markers = await get_crisis_marker_settings(session)
+
+    total = len(markers)
+    total_pages = max(1, math.ceil(total / _CRISIS_MARKERS_PAGE_SIZE)) if total else 1
+    page = max(0, min(int(page or 0), total_pages - 1))
+    start_idx = page * _CRISIS_MARKERS_PAGE_SIZE
+    page_markers = markers[start_idx : start_idx + _CRISIS_MARKERS_PAGE_SIZE]
 
     status = "✅ Включена" if enabled else "⏸ Выключена"
     lines = [
         "🛡 <b>Кризисная защита по маркерам</b>",
         "",
         f"Статус: <b>{status}</b>",
+        f"Маркеров: <b>{total}</b> (страница {page + 1} из {total_pages})",
         "",
         "Защита проверяет пользовательский текст до ответа ИИ. "
         "Маркеры нормализуются и ищутся как целые фразы; одиночные слова требуют контекста, "
         "чтобы не реагировать на очевидные упоминания вне личного запроса.",
         "",
     ]
-    if markers:
+    if page_markers:
         lines.append("<b>Маркеры:</b>")
     else:
         lines.append("<i>Маркеры не добавлены.</i>")
@@ -154,11 +164,18 @@ async def _show_crisis_marker_settings(event: Message | CallbackQuery) -> None:
         text="⏸ Отключить защиту" if enabled else "✅ Включить защиту",
         callback_data="automation_crisis_toggle",
     )
-    for index, marker in enumerate(markers):
+    for offset, marker in enumerate(page_markers):
+        index = start_idx + offset
         builder.row(
-            InlineKeyboardButton(text=f"✏️ {marker}", callback_data=f"automation_crisis_edit_{index}"),
+            InlineKeyboardButton(text=f"✏️ {marker[:48]}", callback_data=f"automation_crisis_edit_{index}"),
             InlineKeyboardButton(text="🗑", callback_data=f"automation_crisis_delete_{index}"),
         )
+    if total_pages > 1:
+        builder.row(*standard_pagination_row(
+            page,
+            total_pages,
+            lambda target: f"automation_crisis_markers_page_{target}",
+        ))
     builder.row(InlineKeyboardButton(text="➕ Добавить маркер", callback_data="automation_crisis_add"))
     builder.row(InlineKeyboardButton(text="⬅️ Меню автоматизаций", callback_data="automation_menu"))
 
@@ -177,12 +194,16 @@ def _crisis_marker_index(callback_data: str) -> int | None:
 
 
 @router.callback_query(F.data == "automation_crisis_markers")
+@router.callback_query(F.data.startswith("automation_crisis_markers_page_"))
 async def automation_crisis_markers(callback: CallbackQuery, state: FSMContext):
     if not await _is_admin(callback.from_user.id):
         await callback.answer("⛔️ Доступ запрещён.", show_alert=True)
         return
     await state.clear()
-    await _show_crisis_marker_settings(callback)
+    page = 0
+    if callback.data and callback.data.startswith("automation_crisis_markers_page_"):
+        page = _safe_int(callback.data.rsplit("_", 1)[-1], 0) or 0
+    await _show_crisis_marker_settings(callback, page=page)
 
 
 @router.callback_query(F.data == "automation_crisis_toggle")
@@ -739,16 +760,22 @@ async def callback_automation_handler_router(callback: CallbackQuery, state: FSM
             await callback.answer()
             return
 
-    # Scope Toggle
+    # Scope Toggle (global -> funnel -> main -> global)
     if len(parts) >= 4 and parts[2] == "scope" and parts[3] == "toggle":
         hid = _safe_int(parts[4] if len(parts) > 4 else None, None)
         if hid:
+            scope_cycle = {"global": "funnel", "funnel": "main", "main": "global"}
+            scope_names = {
+                "global": "все сценарии",
+                "funnel": "только воронка",
+                "main": "основной сценарий",
+            }
             async with async_session_maker() as session:
                 h = await session.get(AutomationHandler, hid)
                 if h:
-                    h.scope = "main" if h.scope == "global" else "global"
+                    h.scope = scope_cycle.get(h.scope, "global")
                     await session.commit()
-                    scope_label = "все диалоги" if h.scope == "global" else "основной диалог"
+                    scope_label = scope_names.get(h.scope, h.scope)
                     await callback.answer(f"Область действия изменена: {scope_label}.")
             await _show_handler_card(callback, hid)
             return
@@ -838,7 +865,7 @@ async def process_edit_name_input(message: Message, state: FSMContext):
                 h.name = name
                 await session.commit()
     await state.clear()
-    await message.answer(f"✅ Название обработчика успешно обновлено: «{html.escape(name)}»")
+    await message.answer(f"✅ Название обработчика успешно обновлено: «{html.escape(name)}»", parse_mode="HTML")
     if hid:
         await _show_handler_card(message, hid)
 
@@ -1007,13 +1034,20 @@ async def process_handler_action_text_input(message: Message, state: FSMContext)
         await message.answer("Текст сообщения не должен быть пустым. Введите его ещё раз.")
         return
     name = data.get("name", "Новый обработчик")
-    event_name = data.get("event_name", "custom_event")
+    raw_trigger = (data.get("event_name") or "custom_event").strip()
+    if raw_trigger.startswith("step:"):
+        trigger_step = raw_trigger.split(":", 1)[1].strip() or None
+        event_name = None
+    else:
+        event_name = raw_trigger
+        trigger_step = None
 
     async with async_session_maker() as session:
         handler = AutomationHandler(
             name=name,
             scope="global",
             event_name=event_name,
+            trigger_step=trigger_step,
             action_type="send_admin_message",
             action_payload_json=json.dumps({"text": text_content}, ensure_ascii=False),
             recipient_ids_json=json.dumps([]),

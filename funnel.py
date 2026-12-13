@@ -3,6 +3,7 @@ import csv
 import html
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -16,8 +17,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
 
 from aiogram import Router, F, Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.filters import CommandStart
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -425,7 +426,7 @@ def get_since_datetime(period_key: str) -> datetime | None:
 
 
 async def send_safe_response(chat_id: int, text: str, bot: Bot, reply_markup=None):
-    from md_utils import markdown_to_html, split_html_message, remove_markdown
+    from md_utils import markdown_to_html, split_html_message, remove_markdown, strip_telegram_html
 
     html_text = markdown_to_html(text)
     chunks = split_html_message(html_text, 4090)
@@ -440,18 +441,38 @@ async def send_safe_response(chat_id: int, text: str, bot: Bot, reply_markup=Non
                 reply_markup=markup,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-        except TelegramBadRequest:
+        except TelegramForbiddenError:
+            logger.info("Funnel response skipped: user blocked bot chat_id=%s", chat_id)
+            break
+        except TelegramRetryAfter as exc:
+            wait_s = min(float(getattr(exc, "retry_after", 1.0) or 1.0) + 0.5, 5.0)
+            await asyncio.sleep(wait_s)
             try:
-                clean = remove_markdown(text)
                 await bot.send_message(
                     chat_id,
-                    clean[:4090],
+                    chunk,
+                    parse_mode="HTML",
                     reply_markup=markup,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
+            except Exception as retry_exc:
+                logger.error("Failed to send funnel response after RetryAfter: %s", type(retry_exc).__name__)
+        except TelegramBadRequest:
+            try:
+                plain_chunk = strip_telegram_html(chunk) or remove_markdown(chunk)
+                await bot.send_message(
+                    chat_id,
+                    plain_chunk[:4090],
+                    reply_markup=markup,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except TelegramForbiddenError:
+                logger.info("Funnel response skipped (plain fallback): user blocked bot chat_id=%s", chat_id)
+                break
             except Exception as e:
-                logger.error(f"Failed to send funnel response: {e}")
-        await asyncio.sleep(0.2)
+                logger.error("Failed to send funnel response: %s", type(e).__name__)
+        if index < len(chunks) - 1:
+            await asyncio.sleep(0.2)
 
 
 async def send_content(target, text, media=None, reply_markup=None, bot=None):
@@ -1884,26 +1905,28 @@ async def deliver_analysis_core(
 
     waiting_msg = await bot.send_message(chat_id, "Анализирую твой опыт...")
     effective_name = user_first_name or (user.first_name if user else "Пользователь") or "Пользователь"
-    response_text = await get_ai_response_for_topic(
-        user_id,
-        prompt,
-        effective_name,
-        topic_slug="funnel_demo",
-        dialogue_id=dialogue_id,
-        current_message_id=current_msg_id,
-        bot=bot,
-        chat_id=chat_id,
-        alert_user_text=reflection_text,
-        alert_metadata={"practice": meditation.title if meditation else ""},
-        prompt_variables={
-            "practice_name": meditation.title if meditation else "Не указана",
-            "user_input": reflection_text,
-        },
-    )
     try:
-        await waiting_msg.delete()
-    except Exception as exc:
-        logger.warning("Failed to delete analysis waiting message for user_id=%s: %s", user_id, exc)
+        response_text = await get_ai_response_for_topic(
+            user_id,
+            prompt,
+            effective_name,
+            topic_slug="funnel_demo",
+            dialogue_id=dialogue_id,
+            current_message_id=current_msg_id,
+            bot=bot,
+            chat_id=chat_id,
+            alert_user_text=reflection_text,
+            alert_metadata={"practice": meditation.title if meditation else ""},
+            prompt_variables={
+                "practice_name": meditation.title if meditation else "Не указана",
+                "user_input": reflection_text,
+            },
+        )
+    finally:
+        try:
+            await waiting_msg.delete()
+        except Exception as exc:
+            logger.warning("Failed to delete analysis waiting message for user_id=%s: %s", user_id, exc)
 
     if not response_text or is_ai_error_response(response_text):
         async with async_session_maker() as session:
@@ -1955,6 +1978,7 @@ async def deliver_analysis_core(
         raw_response=response_text,
         reflection_text=reflection_text,
         meditation_id=med_id,
+        dialogue_id=dialogue_id,
     )
 
 
@@ -1966,6 +1990,7 @@ async def render_funnel_analysis(
     raw_response: str,
     reflection_text: str,
     meditation_id: int | None,
+    dialogue_id: int | None = None,
 ) -> None:
     parsed = None
     parse_error = None
@@ -1977,9 +2002,12 @@ async def render_funnel_analysis(
     crisis_active = False
     alert_event = None
     practice_name = ""
+    effective_dialogue_id = dialogue_id
     async with async_session_maker() as session:
         state = await get_or_create_funnel_state(session, user_id)
         user = await session.get(User, user_id)
+        if effective_dialogue_id is None:
+            effective_dialogue_id = int(getattr(user, "current_dialogue_id", 1) or 1)
         meditation = await session.get(FunnelMeditation, meditation_id) if meditation_id else None
         practice_name = meditation.title if meditation else ""
         crisis_active = bool(user and user.crisis_detected_at)
@@ -2030,7 +2058,7 @@ async def render_funnel_analysis(
         schedule_automation_events(
             bot,
             user_id=user_id,
-            dialogue_id=1,
+            dialogue_id=int(effective_dialogue_id or 1),
             scope="funnel",
             topic_slug="funnel_demo",
             events=(alert_event,),
@@ -2114,13 +2142,14 @@ async def resume_funnel_reflection_after_disclaimer(
     reflection_text: str,
     meditation_id: int | None = None,
 ):
-    await deliver_analysis_core(
-        bot=bot,
-        user_id=user_id,
-        chat_id=chat_id,
-        reflection_text=reflection_text,
-        meditation_id=meditation_id,
-    )
+    async with get_user_chat_lock(user_id):
+        await deliver_analysis_core(
+            bot=bot,
+            user_id=user_id,
+            chat_id=chat_id,
+            reflection_text=reflection_text,
+            meditation_id=meditation_id,
+        )
 
 
 async def deliver_analysis(message: Message, state: FSMContext, reflection_text: str):
@@ -2545,7 +2574,7 @@ async def handle_objection_message(
     )
 
 
-@router.message(ProfileStates.waiting_name, ~F.text.startswith("/"))
+@router.message(ProfileStates.waiting_name, F.text, ~F.text.startswith("/"))
 async def profile_name_handler(message: Message, state: FSMContext):
     raw_name = (message.text or "").strip()
     if await handle_incoming_crisis_message(
@@ -2587,7 +2616,20 @@ async def profile_gender_handler(callback: CallbackQuery, state: FSMContext):
     await continue_after_profile(callback, state)
 
 
-@router.message(F.text.in_(["Главное меню"]))
+_QUICK_NAV_ALLOWED_STATES = StateFilter(
+    None,
+    FunnelStates.intro,
+    FunnelStates.choice,
+    FunnelStates.meditation_card,
+    FunnelStates.listening,
+    FunnelStates.waiting_reflection,
+    FunnelStates.post_analysis,
+    FunnelStates.strategy_chat,
+    FunnelStates.objection_chat,
+)
+
+
+@router.message(_QUICK_NAV_ALLOWED_STATES, F.text.in_(["Главное меню"]))
 async def quick_nav_main(message: Message, state: FSMContext):
     await state.clear()
     async with async_session_maker() as session:
@@ -2597,19 +2639,19 @@ async def quick_nav_main(message: Message, state: FSMContext):
     await show_main_menu(message)
 
 
-@router.message(F.text.in_(["Практики", "Практика - гипносессия"]))
+@router.message(_QUICK_NAV_ALLOWED_STATES, F.text.in_(["Практики", "Практика - гипносессия"]))
 async def quick_nav_practice(message: Message, state: FSMContext):
     await state.clear()
     await show_meditation_choices(message)
 
 
-@router.message(F.text == "Стратегическая сессия")
+@router.message(_QUICK_NAV_ALLOWED_STATES, F.text == "Стратегическая сессия")
 async def quick_nav_strategy(message: Message, state: FSMContext):
     await state.clear()
     await start_strategy_session(message, state, origin="main")
 
 
-@router.message(F.text == "Настройки")
+@router.message(_QUICK_NAV_ALLOWED_STATES, F.text == "Настройки")
 async def quick_nav_settings(message: Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
@@ -2793,11 +2835,13 @@ async def funnel_offer_requested(callback: CallbackQuery, state: FSMContext):
             "offer_requested",
             meditation_id=funnel_state.meditation_id,
         )
+        user_row = await session.get(User, callback.from_user.id)
+        offer_dialogue_id = int(getattr(user_row, "current_dialogue_id", 1) or 1)
         await session.commit()
     schedule_automation_events(
         callback.bot,
         user_id=callback.from_user.id,
-        dialogue_id=1,
+        dialogue_id=offer_dialogue_id,
         scope="funnel",
         topic_slug="funnel_demo",
         events=("offer_requested",),
@@ -2928,11 +2972,13 @@ async def funnel_open_landing(callback: CallbackQuery, state: FSMContext | None 
             "signup_clicked",
             meditation_id=funnel_state.meditation_id,
         )
+        user_row = await session.get(User, callback.from_user.id)
+        signup_dialogue_id = int(getattr(user_row, "current_dialogue_id", 1) or 1)
         await session.commit()
     schedule_automation_events(
         callback.bot,
         user_id=callback.from_user.id,
-        dialogue_id=1,
+        dialogue_id=signup_dialogue_id,
         scope="funnel",
         topic_slug="funnel_demo",
         events=("signup_clicked",),
@@ -3404,19 +3450,24 @@ async def admin_funnel_content_save_media(message: Message, state: FSMContext):
     await show_admin_funnel_content(message)
 
 
-@router.message(FunnelAdminStates.edit_content_url, ~F.text.startswith("/"))
+@router.message(FunnelAdminStates.edit_content_url, F.text, ~F.text.startswith("/"))
 async def admin_funnel_content_url_save(message: Message, state: FSMContext):
-    if message.text.strip().lower() in ("/cancel", "отмена", "назад"):
+    raw_text = (message.text or "").strip()
+    if raw_text.lower() in ("/cancel", "отмена", "назад"):
         await state.clear()
         await message.answer("Редактирование отменено.")
         await show_admin_funnel_content(message)
         return
     data = await state.get_data()
-    key = data["content_key"]
+    key = data.get("content_key")
+    if not key:
+        await state.clear()
+        await message.answer("Сессия редактирования устарела. Откройте раздел заново.")
+        return
     async with async_session_maker() as session:
         content = await session.get(Content, key)
-        if content and message.text.strip() != ".":
-            content.link_url = message.text.strip()
+        if content and raw_text != ".":
+            content.link_url = raw_text
             await session.commit()
             invalidate_content_cache(key)
 
@@ -3611,14 +3662,15 @@ async def admin_fcfg_resume(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(FunnelAdminStates.set_page_size, ~F.text.startswith("/"))
+@router.message(FunnelAdminStates.set_page_size, F.text, ~F.text.startswith("/"))
 async def save_page_size(message: Message, state: FSMContext):
-    if message.text.strip().lower() in ("отмена", "назад"):
+    raw = (message.text or "").strip()
+    if raw.lower() in ("отмена", "назад"):
         await state.clear()
         await show_admin_funnel_config(message)
         return
     try:
-        val = int(message.text.strip())
+        val = int(raw)
         if val <= 0:
             raise ValueError
     except ValueError:
@@ -3632,15 +3684,16 @@ async def save_page_size(message: Message, state: FSMContext):
     await show_admin_funnel_config(message)
 
 
-@router.message(FunnelAdminStates.set_meditation_timeout, ~F.text.startswith("/"))
+@router.message(FunnelAdminStates.set_meditation_timeout, F.text, ~F.text.startswith("/"))
 async def save_meditation_timeout(message: Message, state: FSMContext):
-    if message.text.strip().lower() in ("отмена", "назад"):
+    raw = (message.text or "").strip()
+    if raw.lower() in ("отмена", "назад"):
         await state.clear()
         await show_admin_funnel_config(message)
         return
     try:
-        val = float(message.text.strip().replace(",", "."))
-        if val <= 0:
+        val = float(raw.replace(",", "."))
+        if not math.isfinite(val) or val <= 0:
             raise ValueError
     except ValueError:
         await message.answer("Введи положительное число (например 2 или 1.5) или /cancel:")
@@ -3668,13 +3721,14 @@ def validate_nurture_intervals(text: str) -> list[int] | None:
     return parts
 
 
-@router.message(FunnelAdminStates.set_nurture_intervals, ~F.text.startswith("/"))
+@router.message(FunnelAdminStates.set_nurture_intervals, F.text, ~F.text.startswith("/"))
 async def save_nurture_intervals(message: Message, state: FSMContext):
-    if message.text.strip().lower() in ("отмена", "назад"):
+    raw = (message.text or "").strip()
+    if raw.lower() in ("отмена", "назад"):
         await state.clear()
         await show_admin_funnel_config(message)
         return
-    valid_parts = validate_nurture_intervals(message.text)
+    valid_parts = validate_nurture_intervals(raw)
     if not valid_parts:
         await message.answer(
             "Некорректный ввод! Введи от 1 до 5 строго возрастающих положительных чисел через запятую (например: 1, 2, 3, 7, 14) или /cancel:"
@@ -3689,14 +3743,15 @@ async def save_nurture_intervals(message: Message, state: FSMContext):
     await show_admin_funnel_config(message)
 
 
-@router.message(FunnelAdminStates.set_resume_hours, ~F.text.startswith("/"))
+@router.message(FunnelAdminStates.set_resume_hours, F.text, ~F.text.startswith("/"))
 async def save_resume_hours(message: Message, state: FSMContext):
-    if message.text.strip().lower() in ("отмена", "назад"):
+    raw = (message.text or "").strip()
+    if raw.lower() in ("отмена", "назад"):
         await state.clear()
         await show_admin_funnel_config(message)
         return
     try:
-        val = int(message.text.strip())
+        val = int(raw)
         if val <= 0:
             raise ValueError
     except ValueError:
@@ -5345,7 +5400,11 @@ async def admin_flandings_export(callback: CallbackQuery, state: FSMContext | No
     )
 
 
-async def _deliver_due_funnel_reminder(session, bot, state, *, timeout):
+_FUNNEL_REMINDER_LEASE_MINUTES = 5
+
+
+async def _prepare_funnel_reminder_payload(session, state: FunnelState, *, timeout: bool, now: datetime) -> dict | None:
+    """Phase 1 (short DB transaction): evaluate guards, quiet hours, and load message content before releasing DB."""
     config = await get_funnel_config(session)
     user = await session.get(User, state.user_id)
     remarketing = state.stage == "remarketing_7d"
@@ -5364,31 +5423,74 @@ async def _deliver_due_funnel_reminder(session, bot, state, *, timeout):
             state.is_active = False
             if remarketing:
                 state.stage = "completed_unconverted"
-        return
+        return None
+
+    if not timeout and not remarketing and state.reminder_count >= 5:
+        await cancel_nurture_campaign(session, state)
+        state.stage = "completed_unconverted"
+        state.is_active = False
+        return None
+
+    allowed_at = next_allowed_reminder_at(now, user.habit_timezone if user else None)
+    if allowed_at > now:
+        if timeout:
+            state.stage_timeout_at = allowed_at
+        else:
+            state.next_followup_at = allowed_at
+        return None
 
     if timeout and state.stage == "meditation_card":
         key = "funnel_timeout_unstarted"
         default = "Ты открыл(а) медитацию, но ещё не начал(а) практику. Готов(а) сделать первый шаг к спокойствию?"
         markup = await configured_meditation_card_keyboard(state.meditation_id, 0) if state.meditation_id else None
+        event_type = "stage_timeout_sent"
+        kind = "timeout"
     elif timeout:
         key = "funnel_timeout_uncompleted"
         default = "Ты начал(а) практику, но мы ещё не обсудили твои впечатления. Как всё прошло?"
         markup = await configured_meditation_listen_keyboard()
+        event_type = "stage_timeout_sent"
+        kind = "timeout"
     elif remarketing:
         key = "funnel_reminder_7d_remarketing"
         default = "Привет! Прошла неделя, как мы договаривались. Готов(а) вернуться к обсуждению стратегической сессии?"
         markup = await configured_no_strategy_keyboard(user_id=state.user_id)
+        event_type = "remarketing_7d_sent"
+        kind = "remarketing"
     else:
-        if state.reminder_count >= 5:
-            await cancel_nurture_campaign(session, state)
-            state.stage = "completed_unconverted"
-            state.is_active = False
-            return
-        await _send_funnel_followup_message_locked(session, bot, state, scheduled=True)
-        return
+        step_num = min(5, state.reminder_count + 1)
+        key = f"funnel_reminder_step_{step_num}"
+        nurture_defaults = {
+            1: "Привет! Вчера ты завершил(а) практику осознанности. Готов(а) разобрать результаты глубже на стратегической сессии?",
+            2: "Привет! Виталий Наумов подготовил разбор методик, которые помогают кратно быстрее достигать внутренних изменений. Хочешь узнать больше?",
+            3: "Привет! На стратегической сессии мы пошагово разберем твой запрос и построим персональный план. Записаться?",
+            4: "Привет! Прошла неделя с момента твоей первой практики. Замечаешь ли уже изменения в состоянии?",
+            5: "Привет! Это финальное напоминание о возможности пройти персональную стратегическую сессию с Виталием Наумовым.",
+        }
+        default = nurture_defaults.get(step_num, "Напоминание о стратегической сессии.")
+        markup = await configured_reminder_keyboard()
+        event_type = "followup_sent"
+        kind = "nurture"
 
     content = await session.get(Content, key)
     text = content.text_content if content and content.text_content else default
+    return {
+        "user_id": state.user_id,
+        "stage": state.stage,
+        "meditation_id": state.meditation_id,
+        "text": text,
+        "markup": markup,
+        "event_type": event_type,
+        "kind": kind,
+    }
+
+
+async def _deliver_due_funnel_reminder(session, bot, state, *, timeout):
+    """Legacy single-session compatibility helper delegating to payload prep + direct send."""
+    now = msk_now()
+    payload = await _prepare_funnel_reminder_payload(session, state, timeout=timeout, now=now)
+    if payload is None:
+        return
     if await _before_funnel_followup_send(state.user_id):
         await cancel_nurture_campaign(session, state)
         if timeout:
@@ -5397,34 +5499,35 @@ async def _deliver_due_funnel_reminder(session, bot, state, *, timeout):
         else:
             state.is_active = False
         return
-
-    now = msk_now()
-    allowed_at = next_allowed_reminder_at(now, user.habit_timezone if user else None)
-    if allowed_at > now:
-        if timeout:
-            state.stage_timeout_at = allowed_at
-        else:
-            state.next_followup_at = allowed_at
-        return
-
     await bot.send_message(
-        state.user_id, text, reply_markup=markup, parse_mode="HTML",
+        state.user_id, payload["text"], reply_markup=payload["markup"], parse_mode="HTML",
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
     await register_event(
-        session, state.user_id, state.stage, "stage_timeout_sent" if timeout else "remarketing_7d_sent",
-        meditation_id=state.meditation_id, payload=text[:1000],
+        session, state.user_id, state.stage, payload["event_type"],
+        meditation_id=state.meditation_id, payload=payload["text"][:1000],
     )
-    if timeout:
+    if payload["kind"] == "timeout":
         state.stage_timeout_sent = True
-    else:
+        state.stage_timeout_at = None
+    elif payload["kind"] == "remarketing":
         await cancel_nurture_campaign(session, state)
         state.is_active = False
         state.stage = "completed_unconverted"
+    else:
+        state.reminder_count += 1
+        await schedule_next_nurture_touch(session, state)
 
 
 async def _process_due_funnel_reminders(bot, now, *, timeout):
+    """3-phase due reminder processor:
+    1) Short DB transaction atomically claims a lease and loads content (NO HTTP inside transaction).
+    2) External Telegram send runs with ZERO DB session held open.
+    3) Short DB transaction records delivery, terminal stop (Forbidden/permanent), RetryAfter backoff,
+       or releases lease on transient failure.
+    """
     due = FunnelState.stage_timeout_at if timeout else FunnelState.next_followup_at
+    due_attr = "stage_timeout_at" if timeout else "next_followup_at"
     eligible = [FunnelState.is_active.is_(True), due <= now]
     if timeout:
         eligible.extend([
@@ -5436,21 +5539,141 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
             select(FunnelState.user_id, FunnelState.stage, due, FunnelState.reminder_count).where(*eligible)
         )).all()
 
+    lease_at = now + timedelta(minutes=_FUNNEL_REMINDER_LEASE_MINUTES)
+
     for user_id, stage, due_at, reminder_count in candidates:
+        payload = None
+        try:
+            # Phase 1: Atomic lease claim + payload prep in short DB transaction
+            async with async_session_maker() as session, session.begin():
+                claimed = await session.execute(
+                    update(FunnelState)
+                    .where(
+                        *eligible,
+                        FunnelState.user_id == user_id,
+                        FunnelState.stage == stage,
+                        due == due_at,
+                        FunnelState.reminder_count == reminder_count,
+                    )
+                    .values({due: lease_at})
+                )
+                if claimed.rowcount != 1:
+                    continue
+                state = await session.get(FunnelState, user_id)
+                if state is None:
+                    continue
+                payload = await _prepare_funnel_reminder_payload(session, state, timeout=timeout, now=now)
+        except Exception as exc:
+            logger.warning("Failed to claim funnel reminder for user_id=%s: %s", user_id, type(exc).__name__)
+            continue
+
+        if payload is None:
+            continue
+
+        # Phase 2: External Telegram I/O with NO DB session held open!
+        if await _before_funnel_followup_send(user_id):
+            async with async_session_maker() as session, session.begin():
+                state = await session.get(FunnelState, user_id)
+                if state is not None:
+                    await cancel_nurture_campaign(session, state)
+                    if timeout:
+                        state.stage_timeout_sent = True
+                        state.stage_timeout_at = None
+                    else:
+                        state.is_active = False
+            continue
+
+        outcome = "sent"
+        retry_after_sec: float | None = None
+        error_desc = ""
+        try:
+            try:
+                await bot.send_message(
+                    user_id,
+                    payload["text"],
+                    reply_markup=payload["markup"],
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except TelegramBadRequest as bad_req:
+                low_err = str(bad_req).lower()
+                if any(tok in low_err for tok in ("chat not found", "user is deactivated", "bot was blocked", "forbidden")):
+                    outcome = "forbidden"
+                    error_desc = str(bad_req)
+                else:
+                    from md_utils import strip_telegram_html
+                    await bot.send_message(
+                        user_id,
+                        strip_telegram_html(payload["text"]),
+                        reply_markup=payload["markup"],
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+        except TelegramForbiddenError as exc:
+            outcome = "forbidden"
+            error_desc = str(exc)
+        except TelegramRetryAfter as exc:
+            outcome = "retry_after"
+            retry_after_sec = float(getattr(exc, "retry_after", 30.0) or 30.0)
+            error_desc = f"retry_after={retry_after_sec}"
+        except Exception as exc:
+            outcome = "transient_error"
+            error_desc = type(exc).__name__
+
+        # Phase 3: Commit final state in a short DB transaction (NO asyncio.sleep under lock!)
         try:
             async with async_session_maker() as session, session.begin():
-                # A conditional write holds this occurrence until its send and progress are committed.
-                claimed = await session.execute(update(FunnelState).where(
-                    *eligible, FunnelState.user_id == user_id, FunnelState.stage == stage,
-                    due == due_at, FunnelState.reminder_count == reminder_count,
-                ).values({due: due_at}))
-                if claimed.rowcount == 1:
-                    state = await session.get(FunnelState, user_id)
-                    await _deliver_due_funnel_reminder(session, bot, state, timeout=timeout)
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
+                state = await session.get(FunnelState, user_id)
+                if state is None:
+                    continue
+                if outcome == "sent":
+                    await register_event(
+                        session,
+                        state.user_id,
+                        state.stage,
+                        payload["event_type"],
+                        meditation_id=state.meditation_id,
+                        payload=payload["text"][:1000],
+                    )
+                    if payload["kind"] == "timeout":
+                        state.stage_timeout_sent = True
+                        state.stage_timeout_at = None
+                    elif payload["kind"] == "remarketing":
+                        await cancel_nurture_campaign(session, state)
+                        state.is_active = False
+                        state.stage = "completed_unconverted"
+                    else:
+                        state.reminder_count += 1
+                        await schedule_next_nurture_touch(session, state)
+                elif outcome == "forbidden":
+                    logger.info(
+                        "Funnel reminder permanently stopped for user_id=%s (%s): %s",
+                        user_id,
+                        payload["kind"],
+                        error_desc,
+                    )
+                    await cancel_nurture_campaign(session, state)
+                    state.stage_timeout_sent = True
+                    state.stage_timeout_at = None
+                    state.is_active = False
+                elif outcome == "retry_after":
+                    defer_until = msk_now() + timedelta(seconds=max(5, int(retry_after_sec or 30) + 1))
+                    logger.warning(
+                        "Funnel reminder deferred due to TelegramRetryAfter user_id=%s until=%s",
+                        user_id,
+                        defer_until.isoformat(),
+                    )
+                    if getattr(state, due_attr) == lease_at:
+                        setattr(state, due_attr, defer_until)
+                else:
+                    logger.warning(
+                        "Failed to process funnel reminder for user_id=%s: %s",
+                        user_id,
+                        error_desc,
+                    )
+                    if getattr(state, due_attr) == lease_at:
+                        setattr(state, due_attr, due_at)
         except Exception as exc:
-            logger.warning("Failed to process funnel reminder for user_id=%s: %s", user_id, type(exc).__name__)
+            logger.warning("Failed to finalize funnel reminder for user_id=%s: %s", user_id, type(exc).__name__)
 
 
 async def process_funnel_followups(bot: Bot, single_iteration: bool = False):
