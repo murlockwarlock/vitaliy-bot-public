@@ -358,7 +358,7 @@ class StructuredAIResponse:
 
 
 _KB_INJECTION_TAG_RE = re.compile(
-    r"</?DATA(?:\s[^>]*)?>|\[/?DATA(?:\s[^\]]*)?\]|\[(?:START_TEST|RUN_TEST|ЗАПУСТИТЬ_ТЕСТ)\]",
+    r"</?DATA(?:\s[^>]*)?>|\[/?DATA(?:\s[^\]]*)?\]|\[(?:START_TEST|RUN_TEST|ЗАПУСТИТЬ_ТЕСТ)\]|</?knowledge_context(?:\s[^>]*)?>|</?user_input(?:\s[^>]*)?>",
     re.IGNORECASE,
 )
 MAX_RAG_QUERY_CHARS = 8000

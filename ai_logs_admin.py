@@ -9,7 +9,7 @@ import math
 import os
 import re
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from aiogram import F, Router
@@ -140,7 +140,7 @@ AI_LOG_STATUS_LABELS = {
 
 
 def _ai_log_period_start(period: str) -> Optional[datetime]:
-    now_utc = utc_naive()
+    now_utc = utc_naive(datetime.now(timezone.utc))
     if period == "today":
         now_msk = now_utc + timedelta(hours=3)
         return now_msk.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=3)

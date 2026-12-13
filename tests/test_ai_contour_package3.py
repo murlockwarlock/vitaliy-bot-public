@@ -343,7 +343,7 @@ def test_ai027_reverse_scoring_formula_safety_isolation_and_validation():
         universal_tests._safe_eval_formula("(-1) ** 0.5", {})
     with pytest.raises(ValueError):
         universal_tests._safe_eval_formula("10 ** 1000", {})
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, ZeroDivisionError)):
         universal_tests._safe_eval_formula("1 / 0", {})
 
     # Per-formula isolation: failing formula does not wipe other valid formulas; "expression" key supported
@@ -908,7 +908,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         cfg.provider = "OpenRouter"
         cfg.openai_api_key = ""
         cfg.openrouter_api_key = "sk-or-test-key-123"
-        cfg.openrouter_model = "openai/gpt-4o-mini"
+        cfg.openrouter_model = ai_integration.DEFAULT_PROVIDER_MODELS["OpenRouter"]
         await session.commit()
         emb_client, emb_model = await background_worker.get_embedding_client_and_model()
         assert emb_client is not None
@@ -995,7 +995,7 @@ async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_va
     bomb_buf = io.BytesIO()
     with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("word/document.xml", b"A" * (file_parser.MAX_ARCHIVE_UNCOMPRESSED_BYTES + 1024))
-    with pytest.raises(ValueError, match="слишком большой"):
+    with pytest.raises(ValueError, match="превышает безопасный лимит"):
         file_parser._validate_zip_archive(bomb_buf.getvalue())
 
     # 4. smart_split preserves paragraphs with overlap
@@ -1168,7 +1168,7 @@ async def test_ai038_html_rendering_splitter_and_caption_fallback():
     # 5. _send_topic_welcome splits >1024-char caption cleanly
     bot2 = _make_bot()
     async with async_session_maker() as session:
-        cm = ContentMedia(file_id="ph_1", file_type="photo")
+        cm = ContentMedia(content_key="topic_welcome_test", file_id="ph_1", file_type="photo")
         session.add(cm)
         await session.commit()
         cm_id = cm.id

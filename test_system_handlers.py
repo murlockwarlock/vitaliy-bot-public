@@ -642,13 +642,14 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
 
         pre_topic_slug = claim_tsess.invocation_topic_slug if claim_tsess else (pre_user.current_topic_slug if pre_user else None)
         if not pre_snapshot and pre_topic_slug in {"diagnostics", "express"} and not is_test_set_ready(pre_test_set, len(pre_questions), pre_topic_slug):
+            expected_q_count = expected_test_set_question_count(pre_test_set, pre_topic_slug)
             await claim_session.rollback()
             await send_test_setup_unavailable(
                 bot,
                 user_id,
                 state,
                 active_count=len(pre_questions),
-                expected_count=expected_test_set_question_count(pre_test_set, pre_topic_slug),
+                expected_count=expected_q_count,
             )
             return
 
