@@ -2775,6 +2775,9 @@ async def _send_access_denied(event, text: str, reply_markup=None):
         if getattr(event, "message", None):
             await event.message.answer(text, reply_markup=reply_markup)
         return
+    if getattr(event, "message", None) and hasattr(event.message, "answer") and callable(event.message.answer):
+        await event.message.answer(text, reply_markup=reply_markup)
+        return
     if hasattr(event, "answer") and callable(event.answer):
         await event.answer(text, reply_markup=reply_markup)
 
@@ -9582,21 +9585,20 @@ async def admin_kb_list(event, state: FSMContext | None = None):
         )
         files = files.scalars().all()
 
-    from vector_store import get_vector_store_status
-    vs_status = get_vector_store_status()
+    import vector_store as _vector_store
+    _vs_status_fn = getattr(_vector_store, "get_vector_store_status", None)
+    vs_status = _vs_status_fn() if callable(_vs_status_fn) else {"ready": False, "last_error": None}
     has_openai_key = bool(ai_conf and (ai_conf.openai_api_key or "").strip())
-    is_openrouter_active = bool(
-        ai_conf
-        and str(ai_conf.provider or "").strip().lower() == "openrouter"
-        and (ai_conf.openrouter_api_key or "").strip()
-    )
     if has_openai_key:
         emb_status = "OpenAI embeddings ✅"
-    elif is_openrouter_active:
-        emb_status = "OpenRouter embeddings ✅"
     else:
-        emb_status = "⚠️ нет ключа embeddings (OpenAI / OpenRouter)"
-    chroma_status = "⚠️ недоступна" if vs_status.get("degraded") else "OK ✅"
+        emb_status = "⚠️ отключён (не задан OpenAI API ключ для embeddings)"
+    if vs_status.get("last_error"):
+        chroma_status = "⚠️ недоступна"
+    elif vs_status.get("ready"):
+        chroma_status = "OK ✅"
+    else:
+        chroma_status = "инициализируется"
 
     builder = kb.InlineKeyboardBuilder()
     for f in files:

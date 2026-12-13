@@ -97,8 +97,8 @@ async def _get_mailing_recipients(session, audience: str, bot=None) -> list[int]
 
 
 async def get_embedding_client_and_model():
-    """Return (client, embedding_model) for RAG using OpenAI or configured OpenRouter."""
-    from ai_integration import DEFAULT_AI_OPENAI_TIMEOUT, build_openrouter_client, normalize_provider
+    """Return (client, embedding_model) for RAG strictly via configured OpenAI key (no implicit provider redirect)."""
+    from ai_integration import DEFAULT_AI_OPENAI_TIMEOUT
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if not config:
@@ -110,12 +110,6 @@ async def get_embedding_client_and_model():
                 max_retries=1,
             )
             return client, "text-embedding-3-small"
-        if normalize_provider(config.provider) == "OpenRouter" and config.openrouter_api_key:
-            client = build_openrouter_client(
-                api_key=config.openrouter_api_key,
-                max_retries=1,
-            )
-            return client, "openai/text-embedding-3-small"
     return None, None
 
 

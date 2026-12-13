@@ -518,17 +518,6 @@ async def _prepare_clients(session):
             max_retries=DEFAULT_AI_MAX_RETRIES,
         )
         setattr(embedding_client, "_rag_embedding_model", "text-embedding-3-small")
-    elif canonical_provider == "OpenRouter" and ai_config.openrouter_api_key:
-        try:
-            embedding_client = build_openrouter_client(
-                api_key=ai_config.openrouter_api_key,
-                base_url="https://openrouter.ai/api/v1",
-                max_retries=DEFAULT_AI_MAX_RETRIES,
-            )
-            setattr(embedding_client, "_rag_embedding_model", "openai/text-embedding-3-small")
-        except Exception as emb_exc:
-            logger.warning("OpenRouter embedding client init failed: error_type=%s", type(emb_exc).__name__)
-            embedding_client = None
 
     if canonical_provider == 'KIE':
         if not ai_config.kie_api_key:

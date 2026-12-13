@@ -10,6 +10,7 @@ Covers all 26 Package 3 audit IDs following AGENTS.md section 2 quality standard
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import io
 import json
 import zipfile
@@ -86,16 +87,22 @@ from database import (
 from time_utils import msk_now, user_local_date
 
 
+def _safe_reset_vector_store_cache() -> None:
+    reset_fn = getattr(vector_store, "reset_collection_cache", None)
+    if callable(reset_fn):
+        reset_fn()
+
+
 @pytest.fixture(autouse=True)
 def _reset_vector_cache():
-    vector_store.reset_collection_cache()
+    _safe_reset_vector_store_cache()
     yield
-    vector_store.reset_collection_cache()
+    _safe_reset_vector_store_cache()
 
 
 async def _reset_db() -> None:
     await reset_sqlite_test_db_from_template()
-    vector_store.reset_collection_cache()
+    _safe_reset_vector_store_cache()
 
 
 def _make_state(user_id: int, storage: MemoryStorage | None = None) -> FSMContext:
@@ -867,18 +874,25 @@ async def test_ai051_journal_access_guards_free_time_off_and_timezone_streak():
 
 
 @pytest.mark.asyncio
-async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrouter_embeddings():
+async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_rag_diagnostics():
     await _reset_db()
     admin_id = 931012
     await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
     bot = _make_bot()
 
-    # 1. vector_store does not swallow BaseException and recovers after cooldown without split-brain dir
-    with patch.object(vector_store.chromadb, "PersistentClient", side_effect=KeyboardInterrupt("stop")):
-        with pytest.raises(KeyboardInterrupt):
-            vector_store.get_collection()
+    # Load real vector_store.py directly so test works identically even when another test in the shard stubbed sys.modules["vector_store"]
+    vs_path = Path(__file__).resolve().parent.parent / "vector_store.py"
+    vs_spec = importlib.util.spec_from_file_location("_real_vector_store_pkg3", vs_path)
+    real_vs = importlib.util.module_from_spec(vs_spec)
+    assert vs_spec and vs_spec.loader
+    vs_spec.loader.exec_module(real_vs)
 
-    vector_store.reset_collection_cache()
+    # 1. vector_store does not swallow BaseException and recovers after cooldown without split-brain dir
+    with patch.object(real_vs.chromadb, "PersistentClient", side_effect=KeyboardInterrupt("stop")):
+        with pytest.raises(KeyboardInterrupt):
+            real_vs.get_collection()
+
+    real_vs.reset_collection_cache()
     fake_col = MagicMock()
     calls = {"n": 0}
 
@@ -890,19 +904,19 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         client.get_or_create_collection.return_value = fake_col
         return client
 
-    with patch.object(vector_store.chromadb, "PersistentClient", side_effect=_flaky_client):
-        assert vector_store.get_collection() is None
-        status_down = vector_store.get_vector_store_status()
+    with patch.object(real_vs.chromadb, "PersistentClient", side_effect=_flaky_client):
+        assert real_vs.get_collection() is None
+        status_down = real_vs.get_vector_store_status()
         assert status_down["ready"] is False
         assert status_down["last_error"] is not None
         # Fast-forward cooldown -> retries cleanly and recovers
-        vector_store._last_init_failure_monotonic -= vector_store.CHROMA_RETRY_COOLDOWN_SEC + 1
-        assert vector_store.get_collection() is fake_col
-        status_up = vector_store.get_vector_store_status()
+        real_vs._last_init_failure_monotonic -= real_vs.CHROMA_RETRY_COOLDOWN_SEC + 1
+        assert real_vs.get_collection() is fake_col
+        status_up = real_vs.get_vector_store_status()
         assert status_up["ready"] is True
         assert status_up["last_error"] is None
 
-    # 2. OpenRouter embeddings enabled when provider=="OpenRouter" and openai_api_key is empty
+    # 2. RAG embeddings stay strictly isolated to openai_api_key (Clarification #8) & Admin KB explicitly warns admin
     async with async_session_maker() as session:
         cfg = await session.get(AIConfig, 1)
         cfg.provider = "OpenRouter"
@@ -911,17 +925,19 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         cfg.openrouter_model = ai_integration.DEFAULT_PROVIDER_MODELS["OpenRouter"]
         await session.commit()
         emb_client, emb_model = await background_worker.get_embedding_client_and_model()
-        assert emb_client is not None
-        assert emb_model == "openai/text-embedding-3-small"
-        await ai_integration._close_ai_client(emb_client)
+        assert emb_client is None and emb_model is None
 
         _, prep_emb, prep_chat, _, err = await ai_integration._prepare_clients(session)
         assert err is None
-        assert prep_emb is not None
-        assert getattr(prep_emb, "_rag_embedding_model", None) == "openai/text-embedding-3-small"
+        assert prep_emb is None
         await ai_integration._close_ai_client(prep_chat)
-        if prep_emb is not prep_chat:
-            await ai_integration._close_ai_client(prep_emb)
+
+    cb_kb = _make_callback("admin_kb_page_0", admin_id, bot=bot)
+    with patch("handlers.send_smart_content", new=AsyncMock()) as mock_kb_send:
+        await handlers.admin_kb_list(cb_kb, _make_state(admin_id))
+        kb_text = mock_kb_send.await_args.args[1]
+        assert "отключён" in kb_text.lower()
+        assert "openai api" in kb_text.lower()
 
     # 3. search_relevant_chunks filters out distant chunks (> max_distance) & sanitizes injection
     mock_emb = AsyncMock()
