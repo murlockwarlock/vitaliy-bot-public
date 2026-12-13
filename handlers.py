@@ -2769,7 +2769,7 @@ async def _send_access_denied(event, text: str, reply_markup=None):
     is_callback = isinstance(event, CallbackQuery) or (hasattr(event, "data") and hasattr(event, "message"))
     if is_callback:
         try:
-            await event.answer()
+            await event.answer((text or "")[:200])
         except Exception:
             pass
         if getattr(event, "message", None):
@@ -3980,7 +3980,7 @@ async def thematic_session_choice(callback: CallbackQuery, state: FSMContext, bo
         else:
             topic_slug = button.topic_slug or stable_callback.removeprefix("thematic_")
             topic = await session.scalar(select(Topic).where(Topic.slug == topic_slug))
-    if not button or not getattr(button, "is_active", True) or not topic_slug:
+    if not button or not bool(getattr(button, "enabled", True)) or not topic_slug:
         await callback.answer(
             "Эта тематическая кнопка недоступна. Обратись к администратору.",
             show_alert=True,

@@ -169,10 +169,20 @@ async def _safe_send_chunk(
     edit_message: Any = None,
 ) -> Any:
     """Edit text message when possible; gracefully fall back to bot.send_message on media/edit errors or HTML parse errors."""
+    edit_kwargs: dict[str, Any] = {}
+    if reply_markup is not None:
+        edit_kwargs["reply_markup"] = reply_markup
+    if parse_mode is not None:
+        edit_kwargs["parse_mode"] = parse_mode
+
+    plain_edit_kwargs: dict[str, Any] = {}
+    if reply_markup is not None:
+        plain_edit_kwargs["reply_markup"] = reply_markup
+
     can_edit = edit_message is not None and not _is_media_message(edit_message) and hasattr(edit_message, "edit_text")
     if can_edit:
         try:
-            return await edit_message.edit_text(chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+            return await edit_message.edit_text(chunk, **edit_kwargs)
         except TelegramBadRequest as exc:
             low = str(exc).lower()
             if "message is not modified" in low:
@@ -180,23 +190,23 @@ async def _safe_send_chunk(
             if parse_mode == "HTML" and "can't parse entities" in low:
                 plain_chunk = strip_telegram_html(chunk)
                 try:
-                    return await edit_message.edit_text(plain_chunk, reply_markup=reply_markup, parse_mode=None)
+                    return await edit_message.edit_text(plain_chunk, **plain_edit_kwargs)
                 except TelegramBadRequest as plain_exc:
                     if "message is not modified" in str(plain_exc).lower():
                         return edit_message
-                    return await bot.send_message(chat_id=chat_id, text=plain_chunk, reply_markup=reply_markup)
+                    return await bot.send_message(chat_id=chat_id, text=plain_chunk, **plain_edit_kwargs)
             try:
-                return await bot.send_message(chat_id=chat_id, text=chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+                return await bot.send_message(chat_id=chat_id, text=chunk, **edit_kwargs)
             except TelegramBadRequest as send_exc:
                 if parse_mode == "HTML" and "can't parse entities" in str(send_exc).lower():
-                    return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), reply_markup=reply_markup)
+                    return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), **plain_edit_kwargs)
                 raise
 
     try:
-        return await bot.send_message(chat_id=chat_id, text=chunk, reply_markup=reply_markup, parse_mode=parse_mode)
+        return await bot.send_message(chat_id=chat_id, text=chunk, **edit_kwargs)
     except TelegramBadRequest as exc:
         if parse_mode == "HTML" and "can't parse entities" in str(exc).lower():
-            return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), reply_markup=reply_markup)
+            return await bot.send_message(chat_id=chat_id, text=strip_telegram_html(chunk), **plain_edit_kwargs)
         raise
 
 

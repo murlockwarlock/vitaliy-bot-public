@@ -54,6 +54,7 @@ from database import (
     AIConfig,
     AILog,
     BotConfig,
+    ContentMedia,
     FSMStateRecord,
     FunnelConfig,
     FunnelEvent,
@@ -86,10 +87,14 @@ from time_utils import msk_now, user_local_date
 
 
 @pytest.fixture(autouse=True)
-async def _clean_db():
-    await reset_sqlite_test_db_from_template()
+def _reset_vector_cache():
     vector_store.reset_collection_cache()
     yield
+    vector_store.reset_collection_cache()
+
+
+async def _reset_db() -> None:
+    await reset_sqlite_test_db_from_template()
     vector_store.reset_collection_cache()
 
 
@@ -243,6 +248,7 @@ def test_ai013_unclosed_fenced_data_stripped_and_malformed_logged(caplog):
 
 @pytest.mark.asyncio
 async def test_ai014_kb_chunk_and_funnel_user_input_sanitized_in_system_prompt():
+    await _reset_db()
     uid = 931001
     await _seed_user(uid)
     async with async_session_maker() as session:
@@ -266,7 +272,12 @@ async def test_ai014_kb_chunk_and_funnel_user_input_sanitized_in_system_prompt()
 
     async def fake_gen(cfg, client, model, messages):
         captured["messages"] = messages
-        return ai_integration.StructuredAIResponse(text='{"mode":"normal","reply":"Ок"}', raw_payload={}, finish_reason="stop")
+        return ai_integration.StructuredAIResponse(
+            text='{"mode":"normal","reply":"Ок"}',
+            raw_payload={},
+            http_status=200,
+            finish_reason="stop",
+        )
 
     with patch("ai_integration._prepare_clients", new=AsyncMock(side_effect=fake_prepare)), \
          patch("ai_integration._generate_chat_response", new=AsyncMock(side_effect=fake_gen)):
@@ -371,13 +382,14 @@ def test_ai049_parser_numeric_options_and_case_insensitive_formulas():
 
 @pytest.mark.asyncio
 async def test_ai028_start_test_resolves_topic_testset_and_preserves_state_on_unavailable():
+    await _reset_db()
     uid = 931002
     await _seed_user(uid)
     bot = _make_bot()
     state = _make_state(uid)
 
     async with async_session_maker() as session:
-        ts_custom = TestSet(title="Спецтест стресса", slug="stress_custom_set", is_active=True, show_progress=False)
+        ts_custom = TestSet(title="Спецтест стресса", slug="stress_custom_set", is_enabled=True, show_progress=False)
         session.add(ts_custom)
         await session.flush()
         session.add(
@@ -438,6 +450,7 @@ async def test_ai028_start_test_resolves_topic_testset_and_preserves_state_on_un
 
 @pytest.mark.asyncio
 async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
+    await _reset_db()
     uid = 931003
     await _seed_user(uid)
     bot = _make_bot()
@@ -445,10 +458,10 @@ async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
     state = _make_state(uid, storage)
 
     async with async_session_maker() as session:
-        ts_other = TestSet(title="Чужой набор", slug="other_preserved_set", is_active=True)
+        ts_other = TestSet(title="Чужой набор", slug="other_preserved_set", is_enabled=True)
         ts_diag = await session.scalar(select(TestSet).where(TestSet.slug == "diagnostics"))
         if ts_diag is None:
-            ts_diag = TestSet(title="Диагностика", slug="diagnostics", is_active=True)
+            ts_diag = TestSet(title="Диагностика", slug="diagnostics", is_enabled=True)
             session.add(ts_diag)
         session.add(ts_other)
         await session.flush()
@@ -483,7 +496,7 @@ async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
 
     # Concurrent double click on question 0 with asyncio.Barrier -> advances index ONCE!
     async with async_session_maker() as session:
-        ts_race = TestSet(title="Гонка", slug="race_set", is_active=True, handoff_mode="none")
+        ts_race = TestSet(title="Гонка", slug="race_set", is_enabled=True, handoff_mode="none")
         session.add(ts_race)
         await session.flush()
         q1 = TestQuestion(test_set_id=ts_race.id, text="Q1", order_num=1, question_type="scale", variable_name="r1", is_active=True)
@@ -505,7 +518,7 @@ async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
     async with async_session_maker() as session:
         sess = await session.scalar(select(TestSession).where(TestSession.user_id == uid))
         assert sess.current_question_index == 1
-        answers = universal_tests.parse_answers(sess.answers_json)
+        answers = universal_tests.parse_answers(sess.answers)
         assert len(answers) == 1
     # One click succeeds, the duplicate gets alert on stale index (AI-056: single callback.answer!)
     alert_calls = [
@@ -520,6 +533,7 @@ async def test_ai029_concurrent_double_click_cas_and_scoped_seed(tmp_path):
 
 @pytest.mark.asyncio
 async def test_ai039_ai049_finish_test_handoff_none_preliminary_and_is_completed():
+    await _reset_db()
     uid = 931004
     await _seed_user(uid)
     bot = _make_bot()
@@ -529,13 +543,13 @@ async def test_ai039_ai049_finish_test_handoff_none_preliminary_and_is_completed
         ts = TestSet(
             title="Набор без handoff",
             slug="no_handoff_set",
-            is_active=True,
+            is_enabled=True,
             handoff_mode="none",
             calculation_enabled=True,
             formulas_enabled=True,
             formulas_json=json.dumps([{"name": "Индекс", "formula": "q1 * 10"}]),
-            preliminary_results_mode="formulas_only",
-            interpretation_enabled=True,
+            preliminary_results_mode="formula",
+            separate_interpretation_prompt=True,
             interpretation_prompt="Интерпретируй",
             system_prompt="СТРОГАЯ РОЛЬ ПСИХОМЕТРИСТА",
         )
@@ -593,6 +607,7 @@ async def test_ai039_ai049_finish_test_handoff_none_preliminary_and_is_completed
 
 @pytest.mark.asyncio
 async def test_ai030_slash_filters_and_quick_nav_state_guard():
+    await _reset_db()
     # Verify slash commands are rejected by router filters on text FSM handlers
     slash_msg = _make_message("/start", 931005)
     for router_obj, handler_names in [
@@ -641,6 +656,7 @@ async def test_ai030_slash_filters_and_quick_nav_state_guard():
 
 @pytest.mark.asyncio
 async def test_ai031_ai059_journal_media_callbacks_long_split_and_markdown_render():
+    await _reset_db()
     uid = 931006
     await _seed_user(uid)
     bot = _make_bot()
@@ -698,6 +714,7 @@ async def test_ai031_ai059_journal_media_callbacks_long_split_and_markdown_rende
 
 @pytest.mark.asyncio
 async def test_ai032_ureset_full_and_ureset_dialog_clean_journal_data():
+    await _reset_db()
     admin_id = 931007
     target_id = 931008
     await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
@@ -759,6 +776,7 @@ async def test_ai032_ureset_full_and_ureset_dialog_clean_journal_data():
 
 @pytest.mark.asyncio
 async def test_ai051_journal_access_guards_free_time_off_and_timezone_streak():
+    await _reset_db()
     uid_expired = 931009
     uid_blocked = 931010
     await _seed_user(uid_expired, sub_days=0, balance=0.0, habit_timezone="Asia/Vladivostok")
@@ -804,7 +822,14 @@ async def test_ai051_journal_access_guards_free_time_off_and_timezone_streak():
         st = await session.get(JournalSettings, uid_expired)
         st.reminders_enabled = True
         await session.commit()
-    delivered = await background_worker.dispatch_journal_reminder_message(bot, uid_expired)
+    delivered = await background_worker.dispatch_journal_reminder_message(
+        bot,
+        uid_expired,
+        "Напоминание о дневнике",
+        None,
+        False,
+        date(2026, 12, 10),
+    )
     assert delivered is False
 
     # 5. user_local_date honors user's habit_timezone across midnight boundary (20:00 MSK = 03:00 next day in Vladivostok)
@@ -829,6 +854,7 @@ async def test_ai051_journal_access_guards_free_time_off_and_timezone_streak():
 
 @pytest.mark.asyncio
 async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrouter_embeddings():
+    await _reset_db()
     admin_id = 931012
     await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
     bot = _make_bot()
@@ -854,7 +880,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         assert vector_store.get_collection() is None
         assert vector_store.get_vector_store_status()["degraded"] is True
         # Fast-forward cooldown -> retries cleanly and recovers
-        vector_store._last_init_failed_at -= vector_store.CHROMA_RETRY_COOLDOWN_SEC + 1
+        vector_store._last_init_failure_monotonic -= vector_store.CHROMA_RETRY_COOLDOWN_SEC + 1
         assert vector_store.get_collection() is fake_col
         assert vector_store.get_vector_store_status()["degraded"] is False
 
@@ -866,7 +892,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         cfg.openrouter_api_key = "sk-or-test-key-123"
         cfg.openrouter_model = "openai/gpt-4o-mini"
         await session.commit()
-        emb_client, emb_model = background_worker.get_embedding_client_and_model(cfg)
+        emb_client, emb_model = await background_worker.get_embedding_client_and_model()
         assert emb_client is not None
         assert emb_model == "openai/text-embedding-3-small"
         await ai_integration._close_ai_client(emb_client)
@@ -898,7 +924,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
 
     # 4. _execute_kb_file_delete deletes association BEFORE knowledge_base and uses vector_store singleton
     async with async_session_maker() as session:
-        kb_row = KnowledgeBase(filename="doc.txt", file_id="f1")
+        kb_row = KnowledgeBase(filename="doc.txt", indexed_content="sample kb text")
         session.add(kb_row)
         await session.flush()
         topic = await session.scalar(select(Topic).where(Topic.slug == "free_session"))
@@ -929,6 +955,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
 
 @pytest.mark.asyncio
 async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_validation():
+    await _reset_db()
     # 1. cp1251 TXT decoding
     cp_bytes = "Привет, база знаний!".encode("cp1251")
     assert "Привет, база знаний!" in file_parser.parse_file(io.BytesIO(cp_bytes), "notes.txt")
@@ -949,7 +976,7 @@ async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_va
     # 3. ZIP-bomb guard rejects archives whose uncompressed size exceeds limit
     bomb_buf = io.BytesIO()
     with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("word/document.xml", b"A" * (file_parser._MAX_ZIP_UNCOMPRESSED_BYTES + 1024))
+        zf.writestr("word/document.xml", b"A" * (file_parser.MAX_ARCHIVE_UNCOMPRESSED_BYTES + 1024))
     with pytest.raises(ValueError, match="слишком большой"):
         file_parser._validate_zip_archive(bomb_buf.getvalue())
 
@@ -983,6 +1010,7 @@ async def test_ai035_ai050_file_parser_cp1251_docx_tables_zip_bomb_and_upload_va
 
 @pytest.mark.asyncio
 async def test_ai036_funnel_reminders_forbidden_terminal_and_retry_after_no_sleep():
+    await _reset_db()
     uid_forb = 931014
     uid_rate = 931015
     await _seed_user(uid_forb)
@@ -990,7 +1018,14 @@ async def test_ai036_funnel_reminders_forbidden_terminal_and_retry_after_no_slee
     day_now = datetime(2026, 12, 10, 14, 0)
 
     async with async_session_maker() as session:
-        session.add(FunnelConfig(id=1, nurture_enabled=True, meditation_timeouts_enabled=True, remarketing_enabled=True))
+        fcfg = await session.get(FunnelConfig, 1)
+        if fcfg is None:
+            fcfg = FunnelConfig(id=1, nurture_enabled=True, meditation_timeouts_enabled=True, remarketing_enabled=True)
+            session.add(fcfg)
+        else:
+            fcfg.nurture_enabled = True
+            fcfg.meditation_timeouts_enabled = True
+            fcfg.remarketing_enabled = True
         session.add_all([
             FunnelState(
                 user_id=uid_forb,
@@ -1041,6 +1076,7 @@ async def test_ai036_funnel_reminders_forbidden_terminal_and_retry_after_no_slee
 
 @pytest.mark.asyncio
 async def test_ai037_funnel_events_use_real_dialogue_id():
+    await _reset_db()
     uid = 931016
     await _seed_user(uid)
     async with async_session_maker() as session:
@@ -1074,6 +1110,7 @@ async def test_ai037_funnel_events_use_real_dialogue_id():
 
 @pytest.mark.asyncio
 async def test_ai038_html_rendering_splitter_and_caption_fallback():
+    await _reset_db()
     # 1. remove_markdown preserves __bold__ and _italic_ and snake_case
     assert md_utils.remove_markdown("__важно__ и _курсив_ и snake_case_var") == "важно и курсив и snake_case_var"
 
@@ -1112,8 +1149,13 @@ async def test_ai038_html_rendering_splitter_and_caption_fallback():
 
     # 5. _send_topic_welcome splits >1024-char caption cleanly
     bot2 = _make_bot()
-    media = SimpleNamespace(media_type="photo", file_id="ph_1")
-    await test_system_handlers._send_topic_welcome(bot2, 12345, "Длинный текст " * 120, media=media)
+    async with async_session_maker() as session:
+        cm = ContentMedia(file_id="ph_1", file_type="photo")
+        session.add(cm)
+        await session.commit()
+        cm_id = cm.id
+    cfg_welcome = SimpleNamespace(welcome_text="Длинный текст " * 120, welcome_media_id=cm_id)
+    await test_system_handlers._send_topic_welcome(bot2, 12345, cfg_welcome)
     bot2.send_photo.assert_awaited_once()
     assert bot2.send_photo.await_args.kwargs.get("caption") is None
     assert bot2.send_message.await_count >= 1
@@ -1126,6 +1168,7 @@ async def test_ai038_html_rendering_splitter_and_caption_fallback():
 
 @pytest.mark.asyncio
 async def test_ai040_ai053_followups_slug_funnel_scope_step_delete_selftest_and_activity_abort():
+    await _reset_db()
     admin_id = 931017
     u_funnel = 931018
     u_other = 931019
@@ -1220,6 +1263,7 @@ async def test_ai040_ai053_followups_slug_funnel_scope_step_delete_selftest_and_
 
 @pytest.mark.asyncio
 async def test_ai054_automation_step_trigger_marker_pagination_and_ai_logs_filters():
+    await _reset_db()
     admin_id = 931020
     await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
     bot = _make_bot()
@@ -1302,6 +1346,7 @@ async def test_ai054_automation_step_trigger_marker_pagination_and_ai_logs_filte
 
 @pytest.mark.asyncio
 async def test_ai052_export_service_and_admin_history_html_escape():
+    await _reset_db()
     admin_id = 931021
     uid = 931022
     await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
@@ -1315,7 +1360,7 @@ async def test_ai052_export_service_and_admin_history_html_escape():
         exported = await export_service.export_user_dialogue_history(session, uid, topic_slug="free_session")
         assert "Привет" in exported
         meta = await export_service.export_multiple_users_metadata(session, [uid])
-        assert meta[0]["funnel_stage"] == "post_analysis"
+        assert meta[0]["funnel"]["stage"] == "post_analysis"
 
     bot = _make_bot()
     cb_view = _make_callback(f"admin_history_view_{uid}_0", admin_id, bot=bot)
@@ -1334,6 +1379,7 @@ async def test_ai052_export_service_and_admin_history_html_escape():
 
 @pytest.mark.asyncio
 async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
+    await _reset_db()
     admin_id = 931023
     uid_crisis = 931024
     uid_gone = 931025
@@ -1404,9 +1450,8 @@ async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
         u_c.crisis_detected_at = msk_now()
         mailing = Mailing(
             text="Промо-рассылка",
-            audience_type="all",
+            target_audience="all",
             status="pending",
-            scheduled_at=msk_now() - timedelta(minutes=1),
         )
         session.add(mailing)
         await session.commit()
@@ -1420,10 +1465,9 @@ async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
             if sleep_ticks["loop"] >= 2:
                 raise asyncio.CancelledError
 
-    with patch("background_worker.send_mailing_message", new=AsyncMock(return_value=(False, "skipped"))):
-        with patch("background_worker.asyncio.sleep", new=AsyncMock(side_effect=_one_iter_sleep)):
-            with pytest.raises(asyncio.CancelledError):
-                await background_worker.process_mailings(bot)
+    with patch("background_worker.asyncio.sleep", new=AsyncMock(side_effect=_one_iter_sleep)):
+        with pytest.raises(asyncio.CancelledError):
+            await background_worker.process_mailings(bot)
 
     async with async_session_maker() as session:
         m_done = await session.get(Mailing, mailing_id)
@@ -1454,7 +1498,7 @@ async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
         assert u_g_after.is_blocked is True
         assert u_g_after.next_main_reminder_at is None
 
-    # 8. AI-060: thematic_session_choice rejects disabled MenuButton(is_active=False)
+    # 8. AI-060: thematic_session_choice rejects disabled MenuButton(enabled=False)
     async with async_session_maker() as session:
         btn = await session.scalar(
             select(MenuButton).where(MenuButton.section_key == "thematic").limit(1)
@@ -1462,16 +1506,16 @@ async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
         if btn is None:
             btn = MenuButton(
                 section_key="thematic",
-                title="Скрытая тема",
+                label="Скрытая тема",
                 action_type="callback",
                 action_value="thematic_hidden_demo",
                 legacy_callback="thematic_hidden_demo",
                 topic_slug="free_session",
-                is_active=False,
+                enabled=False,
             )
             session.add(btn)
         else:
-            btn.is_active = False
+            btn.enabled = False
         await session.commit()
         cb_val = btn.legacy_callback or btn.action_value
 

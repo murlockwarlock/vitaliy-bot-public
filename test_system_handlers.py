@@ -600,33 +600,75 @@ async def _send_long(
 
 
 async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[dict]) -> None:
-    # Atomic idempotency claim BEFORE sending loading indicator or invoking LLM (AI-029)
+    # Validate readiness & blocked status BEFORE claiming 'completing' or sending loading indicator (AI-029)
+    claimed_attempt_id: int | None = None
+    claimed_session_only = False
     async with async_session_maker() as claim_session:
         claim_tsess = await claim_session.get(TestSession, user_id, with_for_update=True)
         if claim_tsess and claim_tsess.is_finished:
             logger.info("Skipping duplicate _finish_test for already-finished TestSession user_id=%s", user_id)
             return
         claim_attempt_id = claim_tsess.attempt_id if claim_tsess else None
-        if claim_attempt_id:
-            claim_attempt = await claim_session.get(TestAttempt, claim_attempt_id)
-            if claim_attempt:
-                if claim_attempt.status in {"completing", "completed"}:
-                    logger.info(
-                        "Skipping duplicate _finish_test for attempt_id=%s status=%s user_id=%s",
-                        claim_attempt_id,
-                        claim_attempt.status,
-                        user_id,
-                    )
-                    return
-                res = await claim_session.execute(
-                    update(TestAttempt)
-                    .where(TestAttempt.id == claim_attempt_id, TestAttempt.status == "in_progress")
-                    .values(status="completing")
-                )
-                if (res.rowcount or 0) == 0:
-                    await claim_session.rollback()
-                    return
-                await claim_session.commit()
+        claim_attempt = await claim_session.get(TestAttempt, claim_attempt_id) if claim_attempt_id else None
+        if claim_attempt and claim_attempt.status in {"completing", "completed"}:
+            logger.info(
+                "Skipping duplicate _finish_test for attempt_id=%s status=%s user_id=%s",
+                claim_attempt_id,
+                claim_attempt.status,
+                user_id,
+            )
+            return
+
+        pre_user = await claim_session.get(User, user_id)
+        pre_live_test_set = await _get_test_set(claim_session, claim_tsess.test_set_id if claim_tsess else None)
+        pre_snapshot = load_test_attempt_snapshot(
+            claim_attempt.configuration_snapshot_json if claim_attempt else None
+        )
+        if pre_snapshot:
+            pre_test_set = snapshot_test_set(pre_snapshot, pre_live_test_set)
+            pre_questions = snapshot_questions(pre_snapshot)
+        else:
+            pre_test_set = pre_live_test_set
+            pre_questions = await _questions(
+                claim_session,
+                claim_tsess.test_set_id if claim_tsess else None,
+                topic_slug=claim_tsess.invocation_topic_slug if claim_tsess else None,
+            )
+        if not pre_test_set:
+            logger.warning("TestSet not found in _finish_test for user_id=%s, failing safely", user_id)
+            await claim_session.rollback()
+            await bot.send_message(user_id, "Ошибка: конфигурация теста не найдена.")
+            return
+
+        pre_topic_slug = claim_tsess.invocation_topic_slug if claim_tsess else (pre_user.current_topic_slug if pre_user else None)
+        if not pre_snapshot and pre_topic_slug in {"diagnostics", "express"} and not is_test_set_ready(pre_test_set, len(pre_questions), pre_topic_slug):
+            await claim_session.rollback()
+            await send_test_setup_unavailable(
+                bot,
+                user_id,
+                state,
+                active_count=len(pre_questions),
+                expected_count=expected_test_set_question_count(pre_test_set, pre_topic_slug),
+            )
+            return
+
+        if pre_user and pre_user.is_blocked:
+            await claim_session.rollback()
+            await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
+            await state.clear()
+            return
+
+        if claim_attempt is not None:
+            res = await claim_session.execute(
+                update(TestAttempt)
+                .where(TestAttempt.id == claim_attempt.id, TestAttempt.status == "in_progress")
+                .values(status="completing")
+            )
+            if (res.rowcount or 0) == 0:
+                await claim_session.rollback()
+                return
+            await claim_session.commit()
+            claimed_attempt_id = claim_attempt.id
         elif claim_tsess is not None:
             res = await claim_session.execute(
                 update(TestSession)
@@ -637,9 +679,11 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                 await claim_session.rollback()
                 return
             await claim_session.commit()
+            claimed_session_only = True
 
     loading = await bot.send_message(user_id, "Спасибо! Анализирую ответы…")
     loading_deleted = False
+    completed_committed = False
 
     async def _dismiss_loading() -> None:
         nonlocal loading_deleted
@@ -768,6 +812,7 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                     test_session.formula_results = json_dumps(formula_results) if formula_results else None
                     test_session.is_finished = True
             await session.commit()
+            completed_committed = True
 
         user_name = ((user.name or user.first_name) if user else "пользователь") or "пользователь"
         user_name = user_name.strip()
@@ -859,13 +904,18 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
                     logger.exception("Standalone test interpretation (handoff=none) failed for user_id=%s", user_id)
                     standalone_result = None
 
-            if standalone_result:
-                result_html = markdown_to_html(standalone_result)
-            elif prelim_mode == "formula" and formula_results:
+            formula_block = ""
+            if prelim_mode == "formula" and formula_results:
                 formula_lines = ["✅ <b>Тест завершён. Предварительные показатели:</b>"]
                 for var_name, val in formula_results.items():
                     formula_lines.append(f"• {html.escape(str(var_name))}: <b>{val:g}</b>")
-                result_html = "\n".join(formula_lines)
+                formula_block = "\n".join(formula_lines)
+
+            if standalone_result:
+                interp_html = markdown_to_html(standalone_result)
+                result_html = f"{formula_block}\n\n{interp_html}" if formula_block else interp_html
+            elif formula_block:
+                result_html = formula_block
             elif prelim_mode == "off":
                 result_html = "✅ <b>Тест завершён!</b> Спасибо за ответы."
             else:
@@ -1066,6 +1116,24 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
 
         await state.set_state("UserStates:chatting")
     finally:
+        if not completed_committed:
+            try:
+                async with async_session_maker() as rollback_session:
+                    if claimed_attempt_id is not None:
+                        await rollback_session.execute(
+                            update(TestAttempt)
+                            .where(TestAttempt.id == claimed_attempt_id, TestAttempt.status == "completing")
+                            .values(status="in_progress")
+                        )
+                    elif claimed_session_only:
+                        await rollback_session.execute(
+                            update(TestSession)
+                            .where(TestSession.user_id == user_id, TestSession.is_finished == True)
+                            .values(is_finished=False)
+                        )
+                    await rollback_session.commit()
+            except Exception:
+                logger.exception("Failed to release completing claim for user_id=%s", user_id)
         await _dismiss_loading()
 
 

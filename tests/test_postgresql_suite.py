@@ -2636,7 +2636,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             # 1. AI-033: Real PostgreSQL FK constraint between topic_kb_association and knowledge_base
             async with self.session_maker() as session:
                 topic = Topic(slug=topic_slug, name="PG KB Test", system_prompt="prompt")
-                kb_file = KnowledgeBase(filename="pg_kb.txt", file_id=f"pg_{uuid.uuid4().hex[:8]}")
+                kb_file = KnowledgeBase(filename="pg_kb.txt", indexed_content="pg sample content")
                 session.add_all([topic, kb_file])
                 await session.flush()
                 await session.execute(
@@ -2667,7 +2667,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
             # 2. AI-029: Truly concurrent TestSession._save_answer CAS across 6 independent PG18 sessions
             async with self.session_maker() as session:
-                ts = TestSet(title="PG Race Test", slug=f"pg_race_{uuid.uuid4().hex[:8]}", is_active=True)
+                ts = TestSet(title="PG Race Test", slug=f"pg_race_{uuid.uuid4().hex[:8]}", is_enabled=True)
                 session.add(ts)
                 await session.flush()
                 q1 = TestQuestion(test_set_id=ts.id, text="Q1", order_num=1, question_type="scale", variable_name="q1", is_active=True)
@@ -2679,7 +2679,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     test_set_id=ts.id,
                     status="in_progress",
                     dialogue_id=1,
-                    answers_json="[]",
+                    answers="[]",
                 )
                 session.add(attempt)
                 await session.flush()
@@ -2687,9 +2687,9 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     user_id=uid,
                     test_set_id=ts.id,
                     attempt_id=attempt.id,
-                    dialogue_id=1,
+                    invocation_dialogue_id=1,
                     current_question_index=0,
-                    answers_json="[]",
+                    answers="[]",
                     is_finished=False,
                 )
                 session.add(tsess)
@@ -2715,7 +2715,7 @@ class PostgreSQLJournalConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             async with self.session_maker() as session:
                 sess_after = await session.scalar(select(TestSession).where(TestSession.user_id == uid))
                 self.assertEqual(sess_after.current_question_index, 1)
-                self.assertEqual(len(json.loads(sess_after.answers_json)), 1)
+                self.assertEqual(len(json.loads(sess_after.answers)), 1)
 
             # 3. AI-029: Concurrent atomic TestAttempt completion claim ('in_progress' -> 'completing')
             barrier_fin = asyncio.Barrier(6)
