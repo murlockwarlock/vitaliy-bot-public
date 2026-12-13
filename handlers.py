@@ -3188,6 +3188,10 @@ async def _activate_ai_mode_inner(
             and (not from_start_button or dialogue_id is None or current_tsess.invocation_dialogue_id == dialogue_id)
         ):
             active_attempt = await session.get(TestAttempt, current_tsess.attempt_id)
+            if active_attempt and active_attempt.purpose == "pre_dialogue" and active_attempt.status == "completing":
+                from test_system_handlers import _heal_orphan_completing_attempt
+                if await _heal_orphan_completing_attempt(session, active_attempt):
+                    await session.commit()
             if active_attempt and active_attempt.purpose == "pre_dialogue" and active_attempt.status == "in_progress":
                 claim = await get_pre_test_claim(
                     session, user_id, slug, current_tsess.invocation_dialogue_id, test_set_id=current_tsess.test_set_id
@@ -9672,26 +9676,33 @@ async def process_kb_upload(message: Message, state: FSMContext, bot: Bot):
 async def _execute_kb_file_delete(callback: CallbackQuery, state: FSMContext | None, fid: int, page: int):
     await _clear_admin_navigation_state(state)
 
-    # Удаление из SQL: сначала дочерние связи topic_kb_association (критично для PostgreSQL FK!), затем knowledge_base
+    # 1. Сначала удаляем векторы из ChromaDB через единый singleton vector_store (в отдельном потоке).
+    # При недоступности или ошибке ChromaDB НЕ удаляем запись из SQL и НЕ сообщаем об успехе,
+    # чтобы исключить осиротевшие векторы и попадание старых чанков при повторном использовании ID (AI-033).
+    try:
+        import vector_store as _vector_store
+
+        def _delete_vectors(file_id: int) -> None:
+            col = _vector_store.get_collection()
+            if col is None:
+                raise RuntimeError("ChromaDB collection is unavailable")
+            col.delete(where={"file_id": int(file_id)})
+
+        await asyncio.to_thread(_delete_vectors, fid)
+    except Exception as e:
+        vector_logger.error("Vector delete error for file_id=%s: error_type=%s", fid, type(e).__name__)
+        await callback.answer(
+            "❌ Не удалось удалить векторы из ChromaDB. Файл не удалён, повторите попытку позже.",
+            show_alert=True,
+        )
+        await admin_kb_list(callback)
+        return
+
+    # 2. Удаление из SQL: сначала дочерние связи topic_kb_association (критично для PostgreSQL FK!), затем knowledge_base
     async with async_session_maker() as session:
         await session.execute(text("DELETE FROM topic_kb_association WHERE knowledge_base_id = :fid"), {"fid": fid})
         await session.execute(text("DELETE FROM knowledge_base WHERE id = :fid"), {"fid": fid})
         await session.commit()
-
-    # Удаление из векторной базы через единый singleton vector_store (в отдельном потоке)
-    try:
-        from vector_store import get_collection
-
-        def _delete_vectors(file_id: int) -> None:
-            col = get_collection()
-            if col is not None:
-                col.delete(where={"file_id": file_id})
-            else:
-                vector_logger.warning("Vector store unavailable during KB file delete (file_id=%s)", file_id)
-
-        await asyncio.to_thread(_delete_vectors, fid)
-    except Exception as e:
-        vector_logger.error("Vector delete error for file_id=%s: %s", fid, e)
 
     await callback.answer("Файл удален.")
     await admin_kb_list(callback)

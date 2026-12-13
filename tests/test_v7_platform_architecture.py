@@ -381,6 +381,18 @@ class PlatformArchitectureV7Tests(unittest.IsolatedAsyncioTestCase):
     async def test_apply_automation_data_and_stage_analytics(self):
         user_id = 99940
         async with async_session_maker() as session:
+            # Register configured active handler so LLM event PRACTICE_STARTED is authorized in funnel scope (AI-014)
+            session.add(
+                AutomationHandler(
+                    name="Funnel Practice Started",
+                    scope="funnel",
+                    event_name="PRACTICE_STARTED",
+                    action_type="set_metadata",
+                    action_payload_json="{}",
+                    is_active=1,
+                )
+            )
+            await session.commit()
             # Step 1
             payload1 = {
                 "current_state": {"current_step": "STEP_1_WELCOME"},

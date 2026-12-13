@@ -229,6 +229,14 @@ async def main():
         logger.error("Ошибка первичного восстановления очереди платежей Telegram: %s", exc)
     _spawn_supervised_worker(lambda: telegram_payment_inbox_worker(bot), "telegram_payment_inbox_worker")
 
+    try:
+        from test_system_handlers import recover_stale_completing_test_attempts
+        healed_tests = await recover_stale_completing_test_attempts()
+        if healed_tests:
+            logger.info("Восстановлено незавершённых попыток тестирования после перезапуска: %s", healed_tests)
+    except Exception as exc:
+        logger.error("Ошибка восстановления зависших попыток тестирования: %s", type(exc).__name__)
+
     await bot.delete_webhook(drop_pending_updates=False)
     try:
         await dp.start_polling(bot)

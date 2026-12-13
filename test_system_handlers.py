@@ -5,6 +5,7 @@ import io
 import logging
 import re
 from datetime import datetime
+from typing import Any, Optional
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -292,6 +293,15 @@ async def _send_question(
                 await session.commit()
 
     if index >= len(questions):
+        can_resume = False
+        resume_answers: list[dict] = []
+        async with async_session_maker() as resume_session:
+            can_resume, resume_answers = await _get_pending_completion_answers(resume_session, chat_id)
+            if can_resume:
+                await resume_session.commit()
+        if can_resume:
+            await _finish_test(bot, chat_id, state, resume_answers)
+            return
         await bot.send_message(chat_id, "Вопросы теста закончились.")
         return
     question = questions[index]
@@ -315,6 +325,7 @@ async def start_universal_test(
     admin_preview: bool = False,
     clear_state_on_unavailable: bool = True,
 ) -> bool:
+    pending_finish_answers: list[dict] | None = None
     async with async_session_maker() as session:
         effective_test_set_id = test_set_id
         if effective_test_set_id is None and topic_slug:
@@ -394,45 +405,72 @@ async def start_universal_test(
                 )).scalar_one_or_none()
                 if tsess and pre_claim and pre_claim.status == "in_progress" and (pre_claim.lease_until is None or pre_claim.lease_until > msk_now()):
                     await renew_pre_test_claim_lease(session, user_id, effective_topic_slug, effective_dialogue_id, actual_set_id)
+                    can_resume, resume_answers = await _get_pending_completion_answers(
+                        session,
+                        user_id,
+                        expected_test_set_id=actual_set_id,
+                        expected_topic_slug=effective_topic_slug,
+                        expected_dialogue_id=effective_dialogue_id,
+                    )
                     await session.commit()
-                    await state.set_state(UniversalTestStates.answering)
-                    await _send_question(bot, user_id, tsess.current_question_index, actual_set_id, state)
-                    return True
-                return False
+                    if can_resume:
+                        pending_finish_answers = resume_answers
+                    else:
+                        await state.set_state(UniversalTestStates.answering)
+                        await _send_question(bot, user_id, tsess.current_question_index, actual_set_id, state)
+                        return True
+                else:
+                    return False
 
-        attempt = TestAttempt(
-            user_id=user_id,
-            test_set_id=actual_set_id,
-            test_set_name=test_set_name,
-            test_set_slug=test_set_slug,
-            topic_slug=effective_topic_slug,
-            dialogue_id=effective_dialogue_id,
-            purpose=purpose,
-            answers="[]",
-            status="in_progress",
-            started_at=msk_now(),
-            configuration_snapshot_json=configuration_snapshot_json,
-        )
-        session.add(attempt)
-        await session.flush()
+        # Recover an interrupted completion for this exact TestSet from saved answers without retaking (AI-029)
+        if pending_finish_answers is None and not admin_preview and purpose != "preview":
+            can_resume_same, resume_answers_same = await _get_pending_completion_answers(
+                session,
+                user_id,
+                expected_test_set_id=actual_set_id,
+            )
+            if can_resume_same:
+                await session.commit()
+                pending_finish_answers = resume_answers_same
 
-        if pre_claim:
-            pre_claim.attempt_id = attempt.id
+        if pending_finish_answers is None:
+            attempt = TestAttempt(
+                user_id=user_id,
+                test_set_id=actual_set_id,
+                test_set_name=test_set_name,
+                test_set_slug=test_set_slug,
+                topic_slug=effective_topic_slug,
+                dialogue_id=effective_dialogue_id,
+                purpose=purpose,
+                answers="[]",
+                status="in_progress",
+                started_at=msk_now(),
+                configuration_snapshot_json=configuration_snapshot_json,
+            )
+            session.add(attempt)
+            await session.flush()
 
-        await session.execute(delete(TestSession).where(TestSession.user_id == user_id))
-        session.add(TestSession(
-            user_id=user_id,
-            answers="[]",
-            current_question_index=0,
-            is_finished=False,
-            invocation_topic_slug=effective_topic_slug,
-            invocation_dialogue_id=effective_dialogue_id,
-            test_set_id=actual_set_id,
-            topic_slug=effective_topic_slug,
-            attempt_id=attempt.id,
-            created_at=msk_now(),
-        ))
-        await session.commit()
+            if pre_claim:
+                pre_claim.attempt_id = attempt.id
+
+            await session.execute(delete(TestSession).where(TestSession.user_id == user_id))
+            session.add(TestSession(
+                user_id=user_id,
+                answers="[]",
+                current_question_index=0,
+                is_finished=False,
+                invocation_topic_slug=effective_topic_slug,
+                invocation_dialogue_id=effective_dialogue_id,
+                test_set_id=actual_set_id,
+                topic_slug=effective_topic_slug,
+                attempt_id=attempt.id,
+                created_at=msk_now(),
+            ))
+            await session.commit()
+
+    if pending_finish_answers is not None:
+        await _finish_test(bot, user_id, state, pending_finish_answers)
+        return True
 
     try:
         await state.set_state(UniversalTestStates.answering)
@@ -599,96 +637,123 @@ async def _send_long(
     return last_sent
 
 
+_IN_FLIGHT_FINISH_ATTEMPTS: set[int] = set()
+
+
+async def _heal_orphan_completing_attempt(session, attempt: TestAttempt | None) -> bool:
+    """Reset an orphaned 'completing' attempt (from a prior crashed process) back to 'in_progress'."""
+    if (
+        attempt is None
+        or attempt.status != "completing"
+        or bool(attempt.is_completed)
+        or attempt.id in _IN_FLIGHT_FINISH_ATTEMPTS
+    ):
+        return False
+    res = await session.execute(
+        update(TestAttempt)
+        .where(
+            TestAttempt.id == attempt.id,
+            TestAttempt.status == "completing",
+            TestAttempt.is_completed == False,
+        )
+        .values(status="in_progress")
+    )
+    if (res.rowcount or 0) > 0:
+        attempt.status = "in_progress"
+        logger.warning("Healed orphaned completing TestAttempt id=%s user_id=%s", attempt.id, attempt.user_id)
+        return True
+    return False
+
+
+async def recover_stale_completing_test_attempts() -> int:
+    """Startup recovery: release any TestAttempt rows stuck in 'completing' across a bot restart."""
+    async with async_session_maker() as session:
+        stmt = select(TestAttempt.id).where(
+            TestAttempt.status == "completing",
+            TestAttempt.is_completed == False,
+        )
+        stuck_ids = [
+            aid for aid in (await session.scalars(stmt)).all()
+            if aid not in _IN_FLIGHT_FINISH_ATTEMPTS
+        ]
+        if not stuck_ids:
+            return 0
+        res = await session.execute(
+            update(TestAttempt)
+            .where(
+                TestAttempt.id.in_(stuck_ids),
+                TestAttempt.status == "completing",
+                TestAttempt.is_completed == False,
+            )
+            .values(status="in_progress")
+        )
+        await session.commit()
+        return int(res.rowcount or 0)
+
+
+async def _get_pending_completion_answers(
+    session,
+    user_id: int,
+    *,
+    expected_test_set_id: int | None = None,
+    expected_topic_slug: str | None = None,
+    expected_dialogue_id: int | None = None,
+) -> tuple[bool, list[dict]]:
+    """Detect a finished-answers TestSession waiting to complete after failure or restart."""
+    tsess = await session.get(TestSession, user_id)
+    if not tsess or tsess.is_finished:
+        return False, []
+    if expected_test_set_id is not None and tsess.test_set_id != expected_test_set_id:
+        return False, []
+    if expected_topic_slug is not None and tsess.invocation_topic_slug != expected_topic_slug:
+        return False, []
+    if expected_dialogue_id is not None and tsess.invocation_dialogue_id != expected_dialogue_id:
+        return False, []
+
+    attempt = await session.get(TestAttempt, tsess.attempt_id) if tsess.attempt_id else None
+    if attempt is not None:
+        if attempt.status == "completed" or bool(attempt.is_completed):
+            return False, []
+        if attempt.status == "completing":
+            if attempt.id in _IN_FLIGHT_FINISH_ATTEMPTS:
+                return False, []
+            await _heal_orphan_completing_attempt(session, attempt)
+            await session.flush()
+        if attempt.status != "in_progress":
+            return False, []
+
+    snapshot = load_test_attempt_snapshot(attempt.configuration_snapshot_json if attempt else None)
+    if snapshot:
+        questions = snapshot_questions(snapshot)
+    else:
+        questions = await _questions(
+            session,
+            tsess.test_set_id,
+            topic_slug=tsess.invocation_topic_slug,
+        )
+    if not questions:
+        return False, []
+
+    saved_answers = parse_answers(tsess.answers)
+    if not saved_answers and attempt is not None:
+        saved_answers = parse_answers(attempt.answers)
+    if tsess.current_question_index >= len(questions) and len(saved_answers) >= len(questions):
+        return True, saved_answers
+    return False, []
+
+
 async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[dict]) -> None:
-    # Validate readiness & blocked status BEFORE claiming 'completing' or sending loading indicator (AI-029)
+    # Validate readiness & blocked status BEFORE claiming 'completing' or sending loading indicator (AI-029).
+    # Wrap claim + loading send + completion in ONE try/finally so a Telegram error on loading NEVER leaks the claim.
     claimed_attempt_id: int | None = None
     claimed_session_only = False
-    async with async_session_maker() as claim_session:
-        claim_tsess = await claim_session.get(TestSession, user_id, with_for_update=True)
-        if claim_tsess and claim_tsess.is_finished:
-            logger.info("Skipping duplicate _finish_test for already-finished TestSession user_id=%s", user_id)
-            return
-        claim_attempt_id = claim_tsess.attempt_id if claim_tsess else None
-        claim_attempt = await claim_session.get(TestAttempt, claim_attempt_id) if claim_attempt_id else None
-        if claim_attempt and claim_attempt.status in {"completing", "completed"}:
-            logger.info(
-                "Skipping duplicate _finish_test for attempt_id=%s status=%s user_id=%s",
-                claim_attempt_id,
-                claim_attempt.status,
-                user_id,
-            )
-            return
-
-        pre_user = await claim_session.get(User, user_id)
-        pre_live_test_set = await _get_test_set(claim_session, claim_tsess.test_set_id if claim_tsess else None)
-        pre_snapshot = load_test_attempt_snapshot(
-            claim_attempt.configuration_snapshot_json if claim_attempt else None
-        )
-        if pre_snapshot:
-            pre_test_set = snapshot_test_set(pre_snapshot, pre_live_test_set)
-            pre_questions = snapshot_questions(pre_snapshot)
-        else:
-            pre_test_set = pre_live_test_set
-            pre_questions = await _questions(
-                claim_session,
-                claim_tsess.test_set_id if claim_tsess else None,
-                topic_slug=claim_tsess.invocation_topic_slug if claim_tsess else None,
-            )
-        if not pre_test_set:
-            logger.warning("TestSet not found in _finish_test for user_id=%s, failing safely", user_id)
-            await claim_session.rollback()
-            await bot.send_message(user_id, "Ошибка: конфигурация теста не найдена.")
-            return
-
-        pre_topic_slug = claim_tsess.invocation_topic_slug if claim_tsess else (pre_user.current_topic_slug if pre_user else None)
-        if not pre_snapshot and pre_topic_slug in {"diagnostics", "express"} and not is_test_set_ready(pre_test_set, len(pre_questions), pre_topic_slug):
-            expected_q_count = expected_test_set_question_count(pre_test_set, pre_topic_slug)
-            await claim_session.rollback()
-            await send_test_setup_unavailable(
-                bot,
-                user_id,
-                state,
-                active_count=len(pre_questions),
-                expected_count=expected_q_count,
-            )
-            return
-
-        if pre_user and pre_user.is_blocked:
-            await claim_session.rollback()
-            await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
-            await state.clear()
-            return
-
-        if claim_attempt is not None:
-            res = await claim_session.execute(
-                update(TestAttempt)
-                .where(TestAttempt.id == claim_attempt.id, TestAttempt.status == "in_progress")
-                .values(status="completing")
-            )
-            if (res.rowcount or 0) == 0:
-                await claim_session.rollback()
-                return
-            await claim_session.commit()
-            claimed_attempt_id = claim_attempt.id
-        elif claim_tsess is not None:
-            res = await claim_session.execute(
-                update(TestSession)
-                .where(TestSession.user_id == user_id, TestSession.is_finished == False)
-                .values(is_finished=True)
-            )
-            if (res.rowcount or 0) == 0:
-                await claim_session.rollback()
-                return
-            await claim_session.commit()
-            claimed_session_only = True
-
-    loading = await bot.send_message(user_id, "Спасибо! Анализирую ответы…")
+    loading = None
     loading_deleted = False
     completed_committed = False
 
     async def _dismiss_loading() -> None:
         nonlocal loading_deleted
-        if loading_deleted:
+        if loading is None or loading_deleted:
             return
         loading_deleted = True
         try:
@@ -697,6 +762,100 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
             pass
 
     try:
+        async with async_session_maker() as claim_session:
+            claim_tsess = await claim_session.get(TestSession, user_id, with_for_update=True)
+            if claim_tsess and claim_tsess.is_finished:
+                logger.info("Skipping duplicate _finish_test for already-finished TestSession user_id=%s", user_id)
+                return
+            claim_attempt_id = claim_tsess.attempt_id if claim_tsess else None
+            claim_attempt = await claim_session.get(TestAttempt, claim_attempt_id) if claim_attempt_id else None
+            if claim_attempt:
+                if claim_attempt.status == "completed" or bool(claim_attempt.is_completed):
+                    logger.info(
+                        "Skipping duplicate _finish_test for attempt_id=%s status=%s user_id=%s",
+                        claim_attempt_id,
+                        claim_attempt.status,
+                        user_id,
+                    )
+                    return
+                if claim_attempt.status == "completing":
+                    if claim_attempt.id in _IN_FLIGHT_FINISH_ATTEMPTS:
+                        logger.info(
+                            "Skipping duplicate in-flight _finish_test for attempt_id=%s user_id=%s",
+                            claim_attempt_id,
+                            user_id,
+                        )
+                        return
+                    await _heal_orphan_completing_attempt(claim_session, claim_attempt)
+
+            pre_user = await claim_session.get(User, user_id)
+            pre_live_test_set = await _get_test_set(claim_session, claim_tsess.test_set_id if claim_tsess else None)
+            pre_snapshot = load_test_attempt_snapshot(
+                claim_attempt.configuration_snapshot_json if claim_attempt else None
+            )
+            if pre_snapshot:
+                pre_test_set = snapshot_test_set(pre_snapshot, pre_live_test_set)
+                pre_questions = snapshot_questions(pre_snapshot)
+            else:
+                pre_test_set = pre_live_test_set
+                pre_questions = await _questions(
+                    claim_session,
+                    claim_tsess.test_set_id if claim_tsess else None,
+                    topic_slug=claim_tsess.invocation_topic_slug if claim_tsess else None,
+                )
+            if not pre_test_set:
+                logger.warning("TestSet not found in _finish_test for user_id=%s, failing safely", user_id)
+                await claim_session.rollback()
+                await bot.send_message(user_id, "Ошибка: конфигурация теста не найдена.")
+                return
+
+            pre_topic_slug = claim_tsess.invocation_topic_slug if claim_tsess else (pre_user.current_topic_slug if pre_user else None)
+            if not pre_snapshot and pre_topic_slug in {"diagnostics", "express"} and not is_test_set_ready(pre_test_set, len(pre_questions), pre_topic_slug):
+                expected_q_count = expected_test_set_question_count(pre_test_set, pre_topic_slug)
+                await claim_session.rollback()
+                await send_test_setup_unavailable(
+                    bot,
+                    user_id,
+                    state,
+                    active_count=len(pre_questions),
+                    expected_count=expected_q_count,
+                )
+                return
+
+            if pre_user and pre_user.is_blocked:
+                await claim_session.rollback()
+                await bot.send_message(user_id, "⛔️ Ты заблокирован(а) администратором.")
+                await state.clear()
+                return
+
+            if claim_attempt is not None:
+                if claim_attempt.id in _IN_FLIGHT_FINISH_ATTEMPTS:
+                    await claim_session.rollback()
+                    return
+                res = await claim_session.execute(
+                    update(TestAttempt)
+                    .where(TestAttempt.id == claim_attempt.id, TestAttempt.status == "in_progress")
+                    .values(status="completing")
+                )
+                if (res.rowcount or 0) == 0:
+                    await claim_session.rollback()
+                    return
+                await claim_session.commit()
+                claimed_attempt_id = claim_attempt.id
+                _IN_FLIGHT_FINISH_ATTEMPTS.add(claimed_attempt_id)
+            elif claim_tsess is not None:
+                res = await claim_session.execute(
+                    update(TestSession)
+                    .where(TestSession.user_id == user_id, TestSession.is_finished == False)
+                    .values(is_finished=True)
+                )
+                if (res.rowcount or 0) == 0:
+                    await claim_session.rollback()
+                    return
+                await claim_session.commit()
+                claimed_session_only = True
+
+        loading = await bot.send_message(user_id, "Спасибо! Анализирую ответы…")
         async with async_session_maker() as session:
             user = await session.get(User, user_id)
             test_session = await session.get(TestSession, user_id, with_for_update=True)
@@ -1117,14 +1276,19 @@ async def _finish_test(bot: Bot, user_id: int, state: FSMContext, answers: list[
 
         await state.set_state("UserStates:chatting")
     finally:
-        if not completed_committed:
+        if claimed_attempt_id is not None:
+            _IN_FLIGHT_FINISH_ATTEMPTS.discard(claimed_attempt_id)
+        if not completed_committed and (claimed_attempt_id is not None or claimed_session_only):
             try:
                 async with async_session_maker() as rollback_session:
                     if claimed_attempt_id is not None:
+                        rollback_vals: dict[str, Any] = {"status": "in_progress"}
+                        if answers:
+                            rollback_vals["answers"] = serialize_answers(answers)
                         await rollback_session.execute(
                             update(TestAttempt)
                             .where(TestAttempt.id == claimed_attempt_id, TestAttempt.status == "completing")
-                            .values(status="in_progress")
+                            .values(**rollback_vals)
                         )
                     elif claimed_session_only:
                         await rollback_session.execute(
@@ -1145,6 +1309,16 @@ async def answer_test_option(callback: CallbackQuery, state: FSMContext, bot: Bo
         try:
             next_index, total, answers = await _save_answer(user_id, callback.data, is_text=False)
         except ValueError as exc:
+            can_resume = False
+            resume_answers: list[dict] = []
+            async with async_session_maker() as resume_session:
+                can_resume, resume_answers = await _get_pending_completion_answers(resume_session, user_id)
+                if can_resume:
+                    await resume_session.commit()
+            if can_resume:
+                await callback.answer("Завершаю обработку ответов…")
+                await _finish_test(bot, user_id, state, resume_answers)
+                return
             await callback.answer(str(exc), show_alert=True)
             return
         await callback.answer()
@@ -1219,6 +1393,15 @@ async def answer_test_text(message: Message, state: FSMContext, bot: Bot):
         try:
             next_index, total, answers = await _save_answer(user_id, message.text, is_text=True)
         except ValueError as exc:
+            can_resume = False
+            resume_answers: list[dict] = []
+            async with async_session_maker() as resume_session:
+                can_resume, resume_answers = await _get_pending_completion_answers(resume_session, user_id)
+                if can_resume:
+                    await resume_session.commit()
+            if can_resume:
+                await _finish_test(bot, user_id, state, resume_answers)
+                return
             await message.answer(str(exc))
             return
         if next_index < total:

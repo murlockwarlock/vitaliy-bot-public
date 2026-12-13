@@ -1564,3 +1564,497 @@ async def test_ai056_ai057_ai060_callbacks_admin_fsm_validation_and_low_fixes():
     await handlers.thematic_session_choice(cb_disabled, _make_state(admin_id), bot)
     assert cb_disabled.answer.await_args.kwargs.get("show_alert") is True
     assert "недоступна" in cb_disabled.answer.await_args.args[0].lower()
+
+
+# =============================================================================
+# PR #15 Independent Review Regressions (AI-029, AI-033, AI-036, AI-014)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_review1_ai029_loading_failure_releases_claim_and_restart_recovers_without_retaking():
+    """AI-029: Telegram error on loading message releases 'completing' claim; restart/retry finishes from saved answers."""
+    await _reset_db()
+    uid_fail = 931101
+    uid_restart = 931102
+    uid_lazy = 931103
+    for u in (uid_fail, uid_restart, uid_lazy):
+        await _seed_user(u)
+
+    async with async_session_maker() as session:
+        ts = TestSet(
+            title="Тест восстановления",
+            slug="recover_finish_set",
+            is_enabled=True,
+            handoff_mode="none",
+            calculation_enabled=True,
+            formulas_json=json.dumps([{"name": "Сумма", "formula": "q1 + q2"}]),
+            preliminary_results_mode="formula",
+        )
+        session.add(ts)
+        await session.flush()
+        session.add_all([
+            TestQuestion(test_set_id=ts.id, text="Q1", order_num=1, question_type="scale", variable_name="q1", is_active=True),
+            TestQuestion(test_set_id=ts.id, text="Q2", order_num=2, question_type="scale", variable_name="q2", is_active=True),
+        ])
+        await session.commit()
+        ts_id = ts.id
+
+    # Scenario A: Telegram fails right when sending loading message ("Спасибо! Анализирую ответы…") after claim commit
+    bot_fail = _make_bot()
+    orig_send = bot_fail.send_message.side_effect
+    fail_loading = {"flag": False}
+
+    async def _flaky_send(chat_id, text, **kwargs):
+        if fail_loading["flag"] and "Анализирую ответы" in str(text):
+            raise RuntimeError("Telegram temporary timeout")
+        return await orig_send(chat_id, text, **kwargs)
+
+    bot_fail.send_message = AsyncMock(side_effect=_flaky_send)
+    st_fail = _make_state(uid_fail)
+    await test_system_handlers.start_universal_test(bot_fail, uid_fail, st_fail, test_set_id=ts_id, dialogue_id=1)
+
+    # Answer Q1 cleanly (index 2 => value 3)
+    await test_system_handlers.answer_test_option(_make_callback("test_opt_0_2", uid_fail, bot=bot_fail), st_fail, bot_fail)
+
+    # Answer Q2 (index 4 => value 5) while Telegram loading send fails -> claim MUST be released back to 'in_progress'!
+    fail_loading["flag"] = True
+    with pytest.raises(RuntimeError, match="Telegram temporary timeout"):
+        await test_system_handlers.answer_test_option(_make_callback("test_opt_1_4", uid_fail, bot=bot_fail), st_fail, bot_fail)
+
+    async with async_session_maker() as session:
+        att = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_fail))
+        sess = await session.get(TestSession, uid_fail)
+        assert att is not None
+        assert att.status == "in_progress"
+        assert att.is_completed is False
+        assert sess is not None
+        assert sess.is_finished is False
+        assert sess.current_question_index == 2
+        assert len(universal_tests.parse_answers(sess.answers)) == 2
+        assert att.id not in test_system_handlers._IN_FLIGHT_FINISH_ATTEMPTS
+
+    # Telegram recovers: user clicks option button again -> finishes directly from saved answers (3 + 5 = 8) without retaking!
+    fail_loading["flag"] = False
+    bot_fail.send_message.reset_mock()
+    cb_retry = _make_callback("test_opt_1_4", uid_fail, bot=bot_fail)
+    await test_system_handlers.answer_test_option(cb_retry, st_fail, bot_fail)
+
+    async with async_session_maker() as session:
+        att_done = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_fail))
+        sess_done = await session.get(TestSession, uid_fail)
+        assert att_done.status == "completed"
+        assert att_done.is_completed is True
+        assert sess_done.is_finished is True
+    sent_texts = "\n".join(str(c.args[1]) for c in bot_fail.send_message.await_args_list)
+    assert "Сумма" in sent_texts and "8" in sent_texts
+    assert "Q1" not in sent_texts  # Did NOT force user to retake the questionnaire!
+
+    # Scenario B1: Hard crash / restart leaves TestAttempt stuck in 'completing' (not in _IN_FLIGHT_FINISH_ATTEMPTS)
+    bot_r = _make_bot()
+    st_r = _make_state(uid_restart)
+    await test_system_handlers.start_universal_test(bot_r, uid_restart, st_r, test_set_id=ts_id, dialogue_id=1)
+    await test_system_handlers._save_answer(uid_restart, "test_opt_0_1", is_text=False)  # value 2
+    await test_system_handlers._save_answer(uid_restart, "test_opt_1_3", is_text=False)  # value 4
+    async with async_session_maker() as session:
+        att_r = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_restart))
+        att_r.status = "completing"
+        await session.commit()
+
+    healed = await test_system_handlers.recover_stale_completing_test_attempts()
+    assert healed >= 1
+    bot_r.send_message.reset_mock()
+    resumed = await test_system_handlers.start_universal_test(bot_r, uid_restart, st_r, test_set_id=ts_id, dialogue_id=1)
+    assert resumed is True
+    async with async_session_maker() as session:
+        att_r_done = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_restart))
+        assert att_r_done.status == "completed"
+        assert att_r_done.is_completed is True
+    sent_r = "\n".join(str(c.args[1]) for c in bot_r.send_message.await_args_list)
+    assert "Сумма" in sent_r and "6" in sent_r
+    assert "Q1" not in sent_r
+
+    # Scenario B2: Lazy recovery even if user clicks button before explicit startup sweep
+    bot_l = _make_bot()
+    st_l = _make_state(uid_lazy)
+    await test_system_handlers.start_universal_test(bot_l, uid_lazy, st_l, test_set_id=ts_id, dialogue_id=1)
+    await test_system_handlers._save_answer(uid_lazy, "test_opt_0_0", is_text=False)  # value 1
+    await test_system_handlers._save_answer(uid_lazy, "test_opt_1_2", is_text=False)  # value 3
+    async with async_session_maker() as session:
+        att_l = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_lazy))
+        att_l.status = "completing"
+        await session.commit()
+
+    bot_l.send_message.reset_mock()
+    # User clicks old test button after restart with empty FSM state (recovery route)
+    cb_l = _make_callback("test_opt_1_2", uid_lazy, bot=bot_l)
+    await test_system_handlers.answer_test_option_recovery(cb_l, _make_state(uid_lazy), bot_l)
+    async with async_session_maker() as session:
+        att_l_done = await session.scalar(select(TestAttempt).where(TestAttempt.user_id == uid_lazy))
+        assert att_l_done.status == "completed"
+        assert att_l_done.is_completed is True
+    sent_l = "\n".join(str(c.args[1]) for c in bot_l.send_message.await_args_list)
+    assert "Сумма" in sent_l and "4" in sent_l
+
+
+@pytest.mark.asyncio
+async def test_review2_ai033_kb_rollback_no_missing_greenlet_vector_cleanup_reused_id_and_honest_delete():
+    """AI-033: rollback keeps scalar job_id without MissingGreenlet, cleans partial/stale vectors, honest delete, post-commit notify safe."""
+    await _reset_db()
+    admin_id = 931110
+    await _seed_user(admin_id, is_admin=True, admin_role="full_admin")
+
+    # Stateful fake Chroma collection to verify exact stored chunks across upsert/delete/rollback/reuse
+    class _FakeChromaCollection:
+        def __init__(self, fail_on_upsert_call: int | None = None):
+            self.store: dict[str, dict] = {}
+            self.upsert_calls = 0
+            self.fail_on_upsert_call = fail_on_upsert_call
+            self.delete_calls: list[dict] = []
+
+        def upsert(self, ids, embeddings, documents, metadatas):
+            self.upsert_calls += 1
+            if self.fail_on_upsert_call is not None and self.upsert_calls == self.fail_on_upsert_call:
+                raise RuntimeError("Chroma mid-batch write error")
+            for cid, emb, doc, meta in zip(ids, embeddings, documents, metadatas):
+                self.store[cid] = {"embedding": emb, "document": doc, "metadata": dict(meta)}
+
+        def delete(self, where):
+            self.delete_calls.append(dict(where))
+            target_fid = where.get("file_id")
+            for k in [k for k, v in self.store.items() if v["metadata"].get("file_id") == target_fid]:
+                del self.store[k]
+
+    def _make_fake_emb():
+        emb = AsyncMock()
+        emb.close = AsyncMock()
+
+        async def _create(input, model):
+            return SimpleNamespace(data=[SimpleNamespace(embedding=[0.1, 0.2]) for _ in input])
+
+        emb.embeddings = SimpleNamespace(create=AsyncMock(side_effect=_create))
+        return emb
+
+    # 1. Reused file_id purges stale chunks from previous deleted document (no leftover tail chunks!)
+    col_reuse = _FakeChromaCollection()
+    col_reuse.store["42_0"] = {"embedding": [0.0], "document": "OLD CHUNK 0", "metadata": {"file_id": 42}}
+    col_reuse.store["42_1"] = {"embedding": [0.0], "document": "OLD CHUNK 1", "metadata": {"file_id": 42}}
+    col_reuse.store["42_2"] = {"embedding": [0.0], "document": "OLD CHUNK 2", "metadata": {"file_id": 42}}
+    with patch("background_worker.get_collection", return_value=col_reuse):
+        await background_worker.update_vector_index(42, "Новый короткий документ.", _make_fake_emb())
+    assert len(col_reuse.store) == 1
+    only_doc = next(iter(col_reuse.store.values()))["document"]
+    assert only_doc == "Новый короткий документ."
+    assert col_reuse.delete_calls == [{"file_id": 42}]
+
+    # 2. Mid-batch failure in process_queue: NO MissingGreenlet after rollback, partial vectors purged, no phantom KB row, job -> failed
+    async with async_session_maker() as session:
+        q_fail = IndexingQueue(file_id="tg_f_1", filename="broken.txt", uploader_id=admin_id, status="pending")
+        session.add(q_fail)
+        await session.commit()
+        q_fail_id = q_fail.id
+
+    col_partial = _FakeChromaCollection(fail_on_upsert_call=2)
+    bot_q = _make_bot()
+    bot_q.get_file = AsyncMock(return_value=SimpleNamespace(file_path="docs/broken.txt"))
+    bot_q.download_file = AsyncMock(return_value=io.BytesIO("Контент".encode("utf-8")))
+
+    ticks = {"n": 0}
+
+    async def _one_tick(_delay):
+        ticks["n"] += 1
+        if ticks["n"] >= 2:
+            raise asyncio.CancelledError
+
+    with patch("background_worker.get_embedding_client_and_model", new=AsyncMock(return_value=(_make_fake_emb(), "text-embedding-3-small"))), \
+         patch("background_worker.get_collection", return_value=col_partial), \
+         patch("background_worker.smart_split", return_value=[f"Chunk {i}" for i in range(105)]), \
+         patch("background_worker.asyncio.sleep", new=AsyncMock(side_effect=_one_tick)):
+        with pytest.raises(asyncio.CancelledError):
+            await background_worker.process_queue(bot_q)
+
+    # Zero leftover partial vectors in ChromaDB!
+    assert col_partial.store == {}
+    assert len(col_partial.delete_calls) >= 2
+    async with async_session_maker() as session:
+        q_row = await session.get(IndexingQueue, q_fail_id)
+        assert q_row.status == "failed"
+        assert (await session.scalar(select(func.count(KnowledgeBase.id)))) == 0
+
+    # 3. Post-commit Telegram notification failure MUST NOT flip completed job to 'failed' or delete vectors
+    async with async_session_maker() as session:
+        q_ok = IndexingQueue(file_id="tg_f_2", filename="good.txt", uploader_id=admin_id, status="pending")
+        session.add(q_ok)
+        await session.commit()
+        q_ok_id = q_ok.id
+
+    col_ok = _FakeChromaCollection()
+    bot_notify_fail = _make_bot()
+    bot_notify_fail.get_file = AsyncMock(return_value=SimpleNamespace(file_path="docs/good.txt"))
+    bot_notify_fail.download_file = AsyncMock(return_value=io.BytesIO("Отличная методика для базы знаний.".encode("utf-8")))
+    bot_notify_fail.send_message = AsyncMock(
+        side_effect=TelegramForbiddenError(method=MagicMock(), message="Forbidden: bot was blocked")
+    )
+    ticks["n"] = 0
+    with patch("background_worker.get_embedding_client_and_model", new=AsyncMock(return_value=(_make_fake_emb(), "text-embedding-3-small"))), \
+         patch("background_worker.get_collection", return_value=col_ok), \
+         patch("background_worker.asyncio.sleep", new=AsyncMock(side_effect=_one_tick)):
+        with pytest.raises(asyncio.CancelledError):
+            await background_worker.process_queue(bot_notify_fail)
+
+    async with async_session_maker() as session:
+        q_ok_after = await session.get(IndexingQueue, q_ok_id)
+        kb_rows = (await session.scalars(select(KnowledgeBase))).all()
+        assert q_ok_after.status == "completed"
+        assert len(kb_rows) == 1
+        assert kb_rows[0].filename == "good.txt"
+        fid_keep = kb_rows[0].id
+    assert len(col_ok.store) == 1
+
+    # 4. _execute_kb_file_delete does NOT claim success or delete SQL row when ChromaDB fails / is unavailable
+    bad_col = MagicMock()
+    bad_col.delete.side_effect = RuntimeError("chroma disk io error")
+    for fake_get_col in (lambda: None, lambda: bad_col):
+        cb_del = _make_callback(f"confirmed_del_kb_{fid_keep}_0", admin_id, bot=bot_q)
+        with patch("vector_store.get_collection", side_effect=fake_get_col), \
+             patch("handlers.admin_kb_list", new=AsyncMock()):
+            await handlers._execute_kb_file_delete(cb_del, _make_state(admin_id), fid_keep, 0)
+        assert cb_del.answer.await_args.kwargs.get("show_alert") is True
+        assert "не удалось" in cb_del.answer.await_args.args[0].lower()
+        assert "файл удален" not in cb_del.answer.await_args.args[0].lower()
+        async with async_session_maker() as session:
+            assert await session.get(KnowledgeBase, fid_keep) is not None
+
+
+@pytest.mark.asyncio
+async def test_review3_ai036_funnel_worker_rechecks_claim_stage_campaign_and_never_overwrites_user_change():
+    """AI-036: Stale funnel worker rechecks claim/stage/campaign before send & finalization; never clobbers user progress."""
+    await _reset_db()
+    u_mid_send = 931120
+    u_disabled_pre = 931121
+    u_mid_retry = 931122
+    for u in (u_mid_send, u_disabled_pre, u_mid_retry):
+        await _seed_user(u)
+
+    day_now = datetime(2026, 12, 10, 14, 0)
+    t_initial = day_now - timedelta(hours=2)
+
+    async with async_session_maker() as session:
+        fcfg = await session.get(FunnelConfig, 1)
+        if fcfg is None:
+            fcfg = FunnelConfig(id=1, nurture_enabled=True, meditation_timeouts_enabled=True, remarketing_enabled=True)
+            session.add(fcfg)
+        else:
+            fcfg.nurture_enabled = True
+            fcfg.meditation_timeouts_enabled = True
+            fcfg.remarketing_enabled = True
+        session.add_all([
+            FunnelState(
+                user_id=u_mid_send,
+                stage="remarketing_7d",
+                is_active=True,
+                reminder_count=0,
+                next_followup_at=day_now - timedelta(minutes=5),
+                stage_changed_at=t_initial,
+                last_user_action_at=t_initial,
+            ),
+            FunnelState(
+                user_id=u_mid_retry,
+                stage="post_analysis",
+                is_active=True,
+                reminder_count=0,
+                next_followup_at=day_now - timedelta(minutes=5),
+                followup_sequence_anchor=day_now - timedelta(days=1),
+                stage_changed_at=t_initial,
+                last_user_action_at=t_initial,
+            ),
+        ])
+        await session.commit()
+
+    # 1. User moves to 'strategy_chat' WHILE Telegram HTTP send is in flight (both on success and on RetryAfter!)
+    bot = _make_bot()
+
+    async def _send_while_user_advances(chat_id, text, **kwargs):
+        async with async_session_maker() as s2:
+            st_u = await s2.get(FunnelState, chat_id)
+            st_u.stage = "strategy_chat"
+            st_u.is_active = True
+            st_u.next_followup_at = None
+            st_u.stage_changed_at = day_now + timedelta(seconds=3)
+            st_u.last_user_action_at = day_now + timedelta(seconds=3)
+            await s2.commit()
+        if chat_id == u_mid_retry:
+            raise TelegramRetryAfter(method=MagicMock(), message="Too Many Requests", retry_after=90)
+        return MagicMock()
+
+    bot.send_message = AsyncMock(side_effect=_send_while_user_advances)
+
+    with patch("funnel.msk_now", return_value=day_now), \
+         patch("funnel.configured_reminder_keyboard", new=AsyncMock(return_value=None)), \
+         patch("funnel.configured_no_strategy_keyboard", new=AsyncMock(return_value=None)):
+        await funnel._process_due_funnel_reminders(bot, day_now, timeout=False)
+
+    async with async_session_maker() as session:
+        st1 = await session.get(FunnelState, u_mid_send)
+        assert st1.stage == "strategy_chat"
+        assert st1.is_active is True
+        assert st1.next_followup_at is None
+
+        st3 = await session.get(FunnelState, u_mid_retry)
+        assert st3.stage == "strategy_chat"
+        assert st3.is_active is True
+        assert st3.next_followup_at is None  # RetryAfter MUST NOT schedule over user's new stage!
+
+    # 2. Admin disables campaign between Phase 1 claim and Phase 2b send -> worker MUST abort before bot.send_message!
+    async with async_session_maker() as session:
+        session.add(
+            FunnelState(
+                user_id=u_disabled_pre,
+                stage="post_analysis",
+                is_active=True,
+                reminder_count=0,
+                next_followup_at=day_now - timedelta(minutes=5),
+                followup_sequence_anchor=day_now - timedelta(days=1),
+                stage_changed_at=t_initial,
+                last_user_action_at=t_initial,
+            )
+        )
+        await session.commit()
+
+    bot_pre = _make_bot()
+
+    async def _disable_campaign_before_send(uid_arg):
+        async with async_session_maker() as s2:
+            cfg2 = await s2.get(FunnelConfig, 1)
+            cfg2.nurture_enabled = False
+            await s2.commit()
+        return False
+
+    with patch("funnel.msk_now", return_value=day_now), \
+         patch("funnel.configured_reminder_keyboard", new=AsyncMock(return_value=None)), \
+         patch("funnel._before_funnel_followup_send", new=AsyncMock(side_effect=_disable_campaign_before_send)):
+        await funnel._process_due_funnel_reminders(bot_pre, day_now, timeout=False)
+
+    bot_pre.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review4_ai014_llm_event_allowlist_scope_topic_system_only_crisis_and_private_log_hygiene(caplog):
+    """AI-014: LLM <DATA> event authorization enforces scope/topic allowlist, blocks system-only spoofing, keeps crisis, never logs private text."""
+    await _reset_db()
+    uid = 931130
+    await _seed_user(uid)
+
+    async with async_session_maker() as session:
+        session.add_all([
+            automation_engine.AutomationHandler(
+                name="Topic Lead Handler",
+                scope="topic",
+                topic_slug="strategy_session",
+                event_name="LEAD_QUALIFIED",
+                action_type="set_metadata",
+                action_payload_json="{}",
+                is_active=1,
+            ),
+            automation_engine.AutomationHandler(
+                name="Funnel Practice Handler",
+                scope="funnel",
+                topic_slug=None,
+                event_name="PRACTICE_DONE",
+                action_type="set_metadata",
+                action_payload_json="{}",
+                is_active=1,
+            ),
+            automation_engine.AutomationHandler(
+                name="Global Custom Handler",
+                scope="global",
+                topic_slug=None,
+                event_name="GLOBAL_FLAG",
+                action_type="set_metadata",
+                action_payload_json="{}",
+                is_active=1,
+            ),
+            automation_engine.AutomationHandler(
+                name="System UI Signup Handler",
+                scope="global",
+                topic_slug=None,
+                event_name="signup_clicked",
+                action_type="send_admin_message",
+                action_payload_json="{}",
+                is_active=1,
+            ),
+            automation_engine.AutomationHandler(
+                name="Disabled Handler",
+                scope="topic",
+                topic_slug="strategy_session",
+                event_name="DISABLED_EVENT",
+                action_type="set_metadata",
+                action_payload_json="{}",
+                is_active=0,
+            ),
+        ])
+        await session.commit()
+
+        with caplog.at_level("WARNING", logger="automation_engine"):
+            res_strat = await automation_engine.apply_automation_data(
+                session,
+                user_id=uid,
+                dialogue_id=1,
+                scope="topic",
+                topic_slug="strategy_session",
+                payload={
+                    "events": [
+                        "LEAD_QUALIFIED",
+                        "PRACTICE_DONE",
+                        "GLOBAL_FLAG",
+                        "signup_clicked",
+                        "offer_requested",
+                        "parse_failed",
+                        "crisis_detected",
+                        "clinical_detected",
+                        "ARBITRARY_HACK",
+                        "DISABLED_EVENT",
+                        "Приватная исповедь клиента: секрет123",
+                    ]
+                },
+            )
+            res_other_topic = await automation_engine.apply_automation_data(
+                session,
+                user_id=uid,
+                dialogue_id=1,
+                scope="topic",
+                topic_slug="free_session",
+                payload={"events": ["LEAD_QUALIFIED", "crisis_detected"]},
+            )
+            res_funnel = await automation_engine.apply_automation_data(
+                session,
+                user_id=uid,
+                dialogue_id=1,
+                scope="funnel",
+                topic_slug="funnel_demo",
+                payload={"events": ["PRACTICE_DONE", "LEAD_QUALIFIED", "signup_clicked"]},
+            )
+            await session.commit()
+
+    # Topic strategy_session: configured topic + global + mandatory crisis/clinical allowed; system-only/wrong-scope/inactive/arbitrary rejected!
+    assert set(res_strat.events) == {"LEAD_QUALIFIED", "GLOBAL_FLAG", "crisis_detected", "clinical_detected"}
+    assert "PRACTICE_DONE" not in res_strat.events
+    assert "signup_clicked" not in res_strat.events
+    assert "offer_requested" not in res_strat.events
+    assert "parse_failed" not in res_strat.events
+    assert "ARBITRARY_HACK" not in res_strat.events
+    assert "DISABLED_EVENT" not in res_strat.events
+
+    # Wrong topic cannot trigger strategy_session's LEAD_QUALIFIED, while mandatory crisis_detected still passes
+    assert res_other_topic.events == ("crisis_detected",)
+
+    # Funnel scope allows PRACTICE_DONE, rejects topic-scoped LEAD_QUALIFIED and system-only signup_clicked
+    assert res_funnel.events == ("PRACTICE_DONE",)
+
+    # Technical logs record rejections WITHOUT leaking arbitrary private text or raw rejected strings
+    warn_messages = [rec.getMessage() for rec in caplog.records if rec.name == "automation_engine"]
+    assert any("reason=invalid_format" in m for m in warn_messages)
+    assert any("reason=system_only_event" in m for m in warn_messages)
+    assert any("reason=unauthorized_for_scope" in m for m in warn_messages)
+    assert all("Приватная исповедь" not in m and "секрет123" not in m for m in warn_messages)
+    assert all("ARBITRARY_HACK" not in m for m in warn_messages)

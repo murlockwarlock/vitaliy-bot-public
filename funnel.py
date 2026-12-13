@@ -5515,12 +5515,49 @@ async def _deliver_due_funnel_reminder(session, bot, state, *, timeout):
         await schedule_next_nurture_touch(session, state)
 
 
+def _is_funnel_campaign_enabled(config: FunnelConfig, *, timeout: bool, kind: str) -> bool:
+    if timeout:
+        return bool(config.meditation_timeouts_enabled)
+    if kind == "remarketing":
+        return bool(config.remarketing_enabled)
+    return bool(config.nurture_enabled)
+
+
+def _funnel_claim_still_matches(
+    state: FunnelState | None,
+    *,
+    timeout: bool,
+    due_attr: str,
+    lease_at: datetime,
+    claimed_stage: str,
+    claimed_reminder_count: int,
+    claimed_stage_changed_at: datetime | None,
+    claimed_last_user_action_at: datetime | None,
+) -> bool:
+    if state is None or not bool(state.is_active):
+        return False
+    if state.stage != claimed_stage:
+        return False
+    if (state.reminder_count or 0) != (claimed_reminder_count or 0):
+        return False
+    if getattr(state, due_attr) != lease_at:
+        return False
+    if timeout and bool(state.stage_timeout_sent):
+        return False
+    if claimed_stage_changed_at is not None and state.stage_changed_at != claimed_stage_changed_at:
+        return False
+    if claimed_last_user_action_at is not None and state.last_user_action_at != claimed_last_user_action_at:
+        return False
+    return True
+
+
 async def _process_due_funnel_reminders(bot, now, *, timeout):
     """3-phase due reminder processor:
     1) Short DB transaction atomically claims a lease and loads content (NO HTTP inside transaction).
-    2) External Telegram send runs with ZERO DB session held open.
-    3) Short DB transaction records delivery, terminal stop (Forbidden/permanent), RetryAfter backoff,
-       or releases lease on transient failure.
+    2) Freshness re-check (claim, stage, campaign, crisis/block) + External Telegram send with ZERO DB session held open.
+    3) Short DB transaction re-verifies claim/stage/campaign atomically before recording delivery,
+       terminal stop (Forbidden/permanent), RetryAfter backoff, or releasing lease — so a stale worker
+       can NEVER overwrite FunnelState modified by the user during Telegram HTTP I/O (AI-036).
     """
     due = FunnelState.stage_timeout_at if timeout else FunnelState.next_followup_at
     due_attr = "stage_timeout_at" if timeout else "next_followup_at"
@@ -5539,6 +5576,8 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
 
     for user_id, stage, due_at, reminder_count in candidates:
         payload = None
+        claimed_stage_changed_at: datetime | None = None
+        claimed_last_user_action_at: datetime | None = None
         try:
             # Phase 1: Atomic lease claim + payload prep in short DB transaction
             async with async_session_maker() as session, session.begin():
@@ -5558,6 +5597,8 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
                 state = await session.get(FunnelState, user_id)
                 if state is None:
                     continue
+                claimed_stage_changed_at = state.stage_changed_at
+                claimed_last_user_action_at = state.last_user_action_at
                 payload = await _prepare_funnel_reminder_payload(session, state, timeout=timeout, now=now)
         except Exception as exc:
             logger.warning("Failed to claim funnel reminder for user_id=%s: %s", user_id, type(exc).__name__)
@@ -5566,11 +5607,22 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
         if payload is None:
             continue
 
-        # Phase 2: External Telegram I/O with NO DB session held open!
+        # Phase 2a: Re-verify claim freshness, stage, campaign flag, and automatic send gate BEFORE Telegram HTTP
         if await _before_funnel_followup_send(user_id):
             async with async_session_maker() as session, session.begin():
-                state = await session.get(FunnelState, user_id)
-                if state is not None:
+                state = await session.scalar(
+                    select(FunnelState).where(FunnelState.user_id == user_id).with_for_update()
+                )
+                if _funnel_claim_still_matches(
+                    state,
+                    timeout=timeout,
+                    due_attr=due_attr,
+                    lease_at=lease_at,
+                    claimed_stage=stage,
+                    claimed_reminder_count=reminder_count,
+                    claimed_stage_changed_at=claimed_stage_changed_at,
+                    claimed_last_user_action_at=claimed_last_user_action_at,
+                ):
                     await cancel_nurture_campaign(session, state)
                     if timeout:
                         state.stage_timeout_sent = True
@@ -5579,6 +5631,48 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
                         state.is_active = False
             continue
 
+        pre_send_valid = False
+        async with async_session_maker() as session, session.begin():
+            state = await session.scalar(
+                select(FunnelState).where(FunnelState.user_id == user_id).with_for_update()
+            )
+            config = await get_funnel_config(session)
+            user = await session.get(User, user_id)
+            claim_ok = _funnel_claim_still_matches(
+                state,
+                timeout=timeout,
+                due_attr=due_attr,
+                lease_at=lease_at,
+                claimed_stage=stage,
+                claimed_reminder_count=reminder_count,
+                claimed_stage_changed_at=claimed_stage_changed_at,
+                claimed_last_user_action_at=claimed_last_user_action_at,
+            )
+            campaign_ok = _is_funnel_campaign_enabled(config, timeout=timeout, kind=payload["kind"])
+            user_ok = not bool(user and (user.is_blocked or user.crisis_detected_at))
+            if claim_ok and campaign_ok and user_ok:
+                pre_send_valid = True
+            elif claim_ok and (not campaign_ok or not user_ok):
+                if timeout:
+                    state.stage_timeout_sent = True
+                    state.stage_timeout_at = None
+                if not timeout or not user_ok:
+                    await cancel_nurture_campaign(session, state)
+                if not timeout and (payload["kind"] == "remarketing" or not user_ok):
+                    state.is_active = False
+                    if payload["kind"] == "remarketing":
+                        state.stage = "completed_unconverted"
+
+        if not pre_send_valid:
+            logger.info(
+                "Skipping stale/cancelled funnel reminder before send user_id=%s stage=%s kind=%s",
+                user_id,
+                stage,
+                payload["kind"],
+            )
+            continue
+
+        # Phase 2b: External Telegram I/O with NO DB session held open!
         outcome = "sent"
         retry_after_sec: float | None = None
         error_desc = ""
@@ -5615,21 +5709,46 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
             outcome = "transient_error"
             error_desc = type(exc).__name__
 
-        # Phase 3: Commit final state in a short DB transaction (NO asyncio.sleep under lock!)
+        # Phase 3: Re-verify claim, stage, and campaign freshness before mutating FunnelState (NO asyncio.sleep under lock!)
         try:
             async with async_session_maker() as session, session.begin():
-                state = await session.get(FunnelState, user_id)
+                state = await session.scalar(
+                    select(FunnelState).where(FunnelState.user_id == user_id).with_for_update()
+                )
                 if state is None:
                     continue
+                claim_matches = _funnel_claim_still_matches(
+                    state,
+                    timeout=timeout,
+                    due_attr=due_attr,
+                    lease_at=lease_at,
+                    claimed_stage=stage,
+                    claimed_reminder_count=reminder_count,
+                    claimed_stage_changed_at=claimed_stage_changed_at,
+                    claimed_last_user_action_at=claimed_last_user_action_at,
+                )
+                config = await get_funnel_config(session)
+                campaign_still_enabled = _is_funnel_campaign_enabled(
+                    config, timeout=timeout, kind=payload["kind"]
+                )
+
                 if outcome == "sent":
                     await register_event(
                         session,
-                        state.user_id,
-                        state.stage,
+                        user_id,
+                        stage,
                         payload["event_type"],
-                        meditation_id=state.meditation_id,
+                        meditation_id=payload.get("meditation_id"),
                         payload=payload["text"][:1000],
                     )
+                    if not claim_matches:
+                        logger.info(
+                            "FunnelState changed during HTTP send for user_id=%s (claimed_stage=%s current_stage=%s); skipping stale state overwrite",
+                            user_id,
+                            stage,
+                            state.stage,
+                        )
+                        continue
                     if payload["kind"] == "timeout":
                         state.stage_timeout_sent = True
                         state.stage_timeout_at = None
@@ -5639,7 +5758,10 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
                         state.stage = "completed_unconverted"
                     else:
                         state.reminder_count += 1
-                        await schedule_next_nurture_touch(session, state)
+                        if campaign_still_enabled:
+                            await schedule_next_nurture_touch(session, state)
+                        else:
+                            await cancel_nurture_campaign(session, state)
                 elif outcome == "forbidden":
                     logger.info(
                         "Funnel reminder permanently stopped for user_id=%s (%s): %s",
@@ -5647,6 +5769,14 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
                         payload["kind"],
                         error_desc,
                     )
+                    if not claim_matches:
+                        logger.info(
+                            "FunnelState changed during forbidden reminder for user_id=%s (claimed_stage=%s current_stage=%s); preserving newer state",
+                            user_id,
+                            stage,
+                            state.stage,
+                        )
+                        continue
                     await cancel_nurture_campaign(session, state)
                     state.stage_timeout_sent = True
                     state.stage_timeout_at = None
@@ -5658,16 +5788,22 @@ async def _process_due_funnel_reminders(bot, now, *, timeout):
                         user_id,
                         defer_until.isoformat(),
                     )
-                    if getattr(state, due_attr) == lease_at:
-                        setattr(state, due_attr, defer_until)
+                    if claim_matches:
+                        if campaign_still_enabled:
+                            setattr(state, due_attr, defer_until)
+                        else:
+                            setattr(state, due_attr, None)
                 else:
                     logger.warning(
                         "Failed to process funnel reminder for user_id=%s: %s",
                         user_id,
                         error_desc,
                     )
-                    if getattr(state, due_attr) == lease_at:
-                        setattr(state, due_attr, due_at)
+                    if claim_matches:
+                        if campaign_still_enabled:
+                            setattr(state, due_attr, due_at)
+                        else:
+                            setattr(state, due_attr, None)
         except Exception as exc:
             logger.warning("Failed to finalize funnel reminder for user_id=%s: %s", user_id, type(exc).__name__)
 

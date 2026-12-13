@@ -3,6 +3,7 @@ import html
 import io
 import os
 import re
+import uuid
 from typing import Any, Optional
 import httpx
 from sqlalchemy import delete, select, update
@@ -171,6 +172,13 @@ def smart_split(text: str, chunk_size: int = 1000, overlap: int = 100) -> list[s
     return chunks
 
 
+def _delete_vectors_for_file_sync(file_id: int) -> None:
+    """Best-effort delete of all ChromaDB chunks belonging to file_id."""
+    collection = get_collection()
+    if collection is not None:
+        collection.delete(where={"file_id": int(file_id)})
+
+
 async def update_vector_index(
     file_id: int,
     text: str,
@@ -188,7 +196,9 @@ async def update_vector_index(
     if not chunks:
         raise ValueError("После разбиения файла не получено ни одного текстового фрагмента.")
 
-    ids = [f"{file_id}_{i}" for i in range(len(chunks))]
+    # Use collision-proof chunk IDs and purge any stale vectors for this file_id before writing (AI-033)
+    batch_nonce = uuid.uuid4().hex[:8]
+    ids = [f"{file_id}_{batch_nonce}_{i}" for i in range(len(chunks))]
     metadatas = [{"file_id": int(file_id)} for _ in range(len(chunks))]
 
     embeddings = []
@@ -201,17 +211,33 @@ async def update_vector_index(
     if embeddings:
         upsert_batch_size = 100
 
-        def _upsert_batched():
-            for start in range(0, len(ids), upsert_batch_size):
-                end = start + upsert_batch_size
-                collection.upsert(
-                    ids=ids[start:end],
-                    embeddings=embeddings[start:end],
-                    documents=chunks[start:end],
-                    metadatas=metadatas[start:end],
-                )
+        def _replace_vectors_batched():
+            # Purge any orphaned/previous chunks for a reused file_id before inserting new ones
+            collection.delete(where={"file_id": int(file_id)})
+            written = False
+            try:
+                for start in range(0, len(ids), upsert_batch_size):
+                    end = start + upsert_batch_size
+                    collection.upsert(
+                        ids=ids[start:end],
+                        embeddings=embeddings[start:end],
+                        documents=chunks[start:end],
+                        metadatas=metadatas[start:end],
+                    )
+                    written = True
+            except Exception:
+                if written:
+                    try:
+                        collection.delete(where={"file_id": int(file_id)})
+                    except Exception as cleanup_exc:
+                        vector_logger.warning(
+                            "Failed to roll back partial vectors for file_id=%s: error_type=%s",
+                            file_id,
+                            type(cleanup_exc).__name__,
+                        )
+                raise
 
-        await asyncio.to_thread(_upsert_batched)
+        await asyncio.to_thread(_replace_vectors_batched)
 
 
 async def process_queue(bot):
@@ -227,68 +253,87 @@ async def process_queue(bot):
                     consecutive_errors = 0
                     continue
 
+                # Capture scalar identifiers upfront before any commit/rollback expires ORM state (AI-033)
+                job_id = job.id
+                job_file_id = job.file_id
+                job_filename = job.filename
+                job_uploader_id = job.uploader_id
+
                 job.status = 'processing'
                 await session.commit()
 
                 client, embedding_model = await get_embedding_client_and_model()
                 if not client:
-                    job.status = 'failed'
+                    failed_no_key = await session.get(IndexingQueue, job_id)
+                    if failed_no_key is not None:
+                        failed_no_key.status = 'failed'
+                        await session.commit()
                     try:
                         await bot.send_message(
-                            job.uploader_id,
-                            "❌ Ошибка: не настроен API ключ для индексации БЗ (укажите ключ OpenAI или OpenRouter в настройках ИИ).",
+                            job_uploader_id,
+                            "❌ Ошибка: не настроен OpenAI API ключ для индексации БЗ (укажите ключ OpenAI в настройках ИИ).",
                         )
                     except Exception:
                         pass
-                    await session.commit()
                     worker_heartbeat("process_queue")
                     continue
 
-                kb_record = None
+                kb_id: int | None = None
+                indexed_committed = False
+                active_path = "./chroma_db"
                 try:
-                    file_info = await bot.get_file(job.file_id)
+                    file_info = await bot.get_file(job_file_id)
                     file_bytes = await bot.download_file(file_info.file_path)
-                    text = await parse_file(file_bytes, job.filename)
+                    text = await parse_file(file_bytes, job_filename)
 
                     if not text:
                         raise ValueError("Не удалось извлечь текст из файла (пустой файл или неподдерживаемый формат).")
 
-                    kb_record = KnowledgeBase(filename=job.filename, indexed_content=text[:100] + "...")
+                    kb_record = KnowledgeBase(filename=job_filename, indexed_content=text[:100] + "...")
                     session.add(kb_record)
                     await session.flush()
+                    kb_id = kb_record.id
 
                     await update_vector_index(
-                        kb_record.id,
+                        kb_id,
                         text,
                         client,
                         embedding_model=embedding_model or "text-embedding-3-small",
                     )
 
-                    job.status = 'completed'
+                    done_job = await session.get(IndexingQueue, job_id)
+                    if done_job is not None:
+                        done_job.status = 'completed'
                     await session.commit()
+                    indexed_committed = True
                     active_path = get_active_path() or "./chroma_db"
                     vector_logger.info(
                         "Indexed KB file=%s kb_id=%s path=%s model=%s",
-                        job.filename,
-                        kb_record.id,
+                        job_filename,
+                        kb_id,
                         active_path,
                         embedding_model,
                     )
-                    await bot.send_message(
-                        job.uploader_id,
-                        f"✅ Файл {job.filename} успешно обработан и добавлен в базу знаний.\nХранилище: {active_path}",
-                    )
                 except Exception as e:
-                    # Roll back uncommitted KnowledgeBase row so no phantom 0-chunk KB record survives (AI-033)
+                    # Roll back uncommitted KnowledgeBase row and clean up any partially written vectors (AI-033)
                     await session.rollback()
-                    failed_job = await session.get(IndexingQueue, job.id)
+                    if kb_id is not None and not indexed_committed:
+                        try:
+                            await asyncio.to_thread(_delete_vectors_for_file_sync, kb_id)
+                        except Exception as vec_cleanup_exc:
+                            vector_logger.warning(
+                                "Failed to clean up partial vectors kb_id=%s: error_type=%s",
+                                kb_id,
+                                type(vec_cleanup_exc).__name__,
+                            )
+                    failed_job = await session.get(IndexingQueue, job_id)
                     if failed_job is not None:
                         failed_job.status = 'failed'
                         await session.commit()
-                    vector_logger.error("Indexing failed: file=%s error_type=%s", job.filename, type(e).__name__)
+                    vector_logger.error("Indexing failed: file=%s error_type=%s", job_filename, type(e).__name__)
 
                     error_str = str(e)
-                    user_text = f"❌ Ошибка обработки {job.filename}:\n"
+                    user_text = f"❌ Ошибка обработки {job_filename}:\n"
 
                     admin_alert = ""
 
@@ -307,7 +352,7 @@ async def process_queue(bot):
                         user_text += f"Техническая ошибка ({type(e).__name__})."
 
                     try:
-                        await bot.send_message(job.uploader_id, user_text)
+                        await bot.send_message(job_uploader_id, user_text)
                     except Exception:
                         pass
 
@@ -322,6 +367,20 @@ async def process_queue(bot):
                         await client.close()
                     except Exception:
                         pass
+
+                # Notification is strictly post-commit and isolated so delivery failure NEVER marks a completed job failed (AI-033)
+                if indexed_committed:
+                    try:
+                        await bot.send_message(
+                            job_uploader_id,
+                            f"✅ Файл {job_filename} успешно обработан и добавлен в базу знаний.\nХранилище: {active_path}",
+                        )
+                    except Exception as notify_exc:
+                        vector_logger.warning(
+                            "KB indexing completed (kb_id=%s) but admin notification failed: error_type=%s",
+                            kb_id,
+                            type(notify_exc).__name__,
+                        )
             worker_heartbeat("process_queue")
             consecutive_errors = 0
         except asyncio.CancelledError:

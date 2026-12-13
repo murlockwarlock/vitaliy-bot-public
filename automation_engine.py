@@ -3,9 +3,9 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func, select
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Base
@@ -33,6 +33,49 @@ MAX_METADATA_VALUE_CHARS = 1000
 MAX_STEP_NAME_CHARS = 64
 MAX_EVENTS_PER_BLOCK = 10
 _SAFE_EVENT_NAME_RE = re.compile(r"^[a-zA-Z0-9_:\-]{1,64}$")
+
+# Mandatory safety events that LLM <DATA> blocks are ALWAYS authorized to emit across all scopes/topics.
+MANDATORY_LLM_ALLOWED_EVENTS = frozenset({"crisis_detected", "clinical_detected"})
+
+# System-only UI / internal parser events that an LLM MUST NEVER be allowed to forge via <DATA>
+# even when active AutomationHandler rows exist for them in DB (AI-014).
+SYSTEM_ONLY_AUTOMATION_EVENTS = frozenset({"offer_requested", "signup_clicked", "parse_failed"})
+
+
+async def get_allowed_llm_events(
+    session: AsyncSession,
+    *,
+    scope: str,
+    topic_slug: Optional[str] = None,
+    extra_allowed_events: Optional[Sequence[str]] = None,
+) -> Set[str]:
+    """Compute the normalized set of automation events an LLM is authorized to emit for (scope, topic_slug)."""
+    allowed: Set[str] = set(MANDATORY_LLM_ALLOWED_EVENTS)
+
+    stmt = select(AutomationHandler.event_name).where(
+        AutomationHandler.is_active == 1,
+        AutomationHandler.event_name.is_not(None),
+        AutomationHandler.scope.in_(("global", scope)),
+    )
+    if topic_slug:
+        stmt = stmt.where(
+            or_(AutomationHandler.topic_slug.is_(None), AutomationHandler.topic_slug == topic_slug)
+        )
+    else:
+        stmt = stmt.where(AutomationHandler.topic_slug.is_(None))
+
+    for raw_name in (await session.scalars(stmt)).all():
+        norm = str(raw_name or "").strip().lower()
+        if norm and _SAFE_EVENT_NAME_RE.match(norm) and norm not in SYSTEM_ONLY_AUTOMATION_EVENTS:
+            allowed.add(norm)
+
+    if extra_allowed_events:
+        for raw_name in extra_allowed_events:
+            norm = str(raw_name or "").strip().lower()
+            if norm and _SAFE_EVENT_NAME_RE.match(norm) and norm not in SYSTEM_ONLY_AUTOMATION_EVENTS:
+                allowed.add(norm)
+
+    return allowed
 
 
 @dataclass(frozen=True)
@@ -202,6 +245,7 @@ async def apply_automation_data(
     scope: str = "main",
     topic_slug: Optional[str] = None,
     payload: Dict[str, Any],
+    allowed_events: Optional[Sequence[str]] = None,
 ) -> AutomationApplyResult:
     """Applies extracted automation data to conversation state and records step transitions.
 
@@ -278,10 +322,17 @@ async def apply_automation_data(
 
     state.updated_at = datetime.utcnow()
 
-    # Extract events (validated identifier format and bounded count)
+    # Extract events: enforce format, system-only denylist, and scope+topic allowlist without logging raw private text (AI-014)
     raw_events = payload.get("events") or []
     events_list: List[str] = []
-    if isinstance(raw_events, list):
+    if isinstance(raw_events, list) and raw_events:
+        authorized_events = await get_allowed_llm_events(
+            session,
+            scope=scope,
+            topic_slug=topic_slug,
+            extra_allowed_events=allowed_events,
+        )
+        seen_normalized: Set[str] = set()
         for e in raw_events:
             if len(events_list) >= MAX_EVENTS_PER_BLOCK:
                 break
@@ -290,15 +341,40 @@ async def apply_automation_data(
                 candidate = e.strip()
             elif isinstance(e, dict) and e.get("name"):
                 candidate = str(e["name"]).strip()
-            if candidate:
-                if _SAFE_EVENT_NAME_RE.match(candidate):
-                    events_list.append(candidate)
-                else:
-                    logger.warning(
-                        "Rejected malformed automation event name user_id=%s event=%r",
-                        user_id,
-                        candidate[:80],
-                    )
+            if not candidate:
+                continue
+            if not _SAFE_EVENT_NAME_RE.match(candidate):
+                logger.warning(
+                    "Rejected automation event user_id=%s scope=%s topic=%s reason=invalid_format event_len=%d",
+                    user_id,
+                    scope,
+                    topic_slug or "none",
+                    len(candidate),
+                )
+                continue
+            normalized = candidate.lower()
+            if normalized in SYSTEM_ONLY_AUTOMATION_EVENTS:
+                logger.warning(
+                    "Rejected automation event user_id=%s scope=%s topic=%s reason=system_only_event event_len=%d",
+                    user_id,
+                    scope,
+                    topic_slug or "none",
+                    len(candidate),
+                )
+                continue
+            if normalized not in authorized_events:
+                logger.warning(
+                    "Rejected automation event user_id=%s scope=%s topic=%s reason=unauthorized_for_scope event_len=%d",
+                    user_id,
+                    scope,
+                    topic_slug or "none",
+                    len(candidate),
+                )
+                continue
+            if normalized in seen_normalized:
+                continue
+            seen_normalized.add(normalized)
+            events_list.append(candidate)
 
     return AutomationApplyResult(
         state_changed=state_changed,
