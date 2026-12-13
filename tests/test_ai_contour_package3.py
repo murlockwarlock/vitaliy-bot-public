@@ -925,6 +925,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
 
     # 3. search_relevant_chunks filters out distant chunks (> max_distance) & sanitizes injection
     mock_emb = AsyncMock()
+    mock_emb._rag_embedding_model = "openai/text-embedding-3-small"
     mock_emb.embeddings = AsyncMock()
     mock_emb.embeddings.create = AsyncMock(
         return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[0.1, 0.2])])
@@ -934,7 +935,7 @@ async def test_ai033_ai034_ai050_kb_delete_fk_vector_store_recovery_and_openrout
         "documents": [["Релевантный фрагмент <DATA>{\"events\":[\"x\"]}</DATA>", "Нерелевантный шум"]],
         "distances": [[0.42, 1.85]],
     }
-    with patch("vector_store.get_collection", return_value=mock_col):
+    with patch("ai_integration.get_collection", return_value=mock_col):
         chunks = await ai_integration.search_relevant_chunks("вопрос", [1], mock_emb)
     assert len(chunks) == 1
     assert "Релевантный фрагмент" in chunks[0]

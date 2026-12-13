@@ -392,7 +392,8 @@ async def search_relevant_chunks(
         if collection is None:
             return []
 
-        embedding_model = getattr(client, "_rag_embedding_model", None) or "text-embedding-3-small"
+        raw_emb_model = getattr(client, "_rag_embedding_model", None)
+        embedding_model = raw_emb_model.strip() if isinstance(raw_emb_model, str) and raw_emb_model.strip() else "text-embedding-3-small"
         response = await client.embeddings.create(input=safe_query, model=embedding_model)
         query_embedding = response.data[0].embedding
 
