@@ -83,6 +83,7 @@ from database import (
     async_session_maker,
     engine,
     init_db,
+    reset_sqlite_test_db_from_template,
 )
 from scripts import admin_navigation_map
 
@@ -301,10 +302,7 @@ class AdminAutomationNavigationE2ETests(unittest.IsolatedAsyncioTestCase):
     REGULAR_USER_ID = 88010005
 
     async def asyncSetUp(self) -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await init_db()
+        await reset_sqlite_test_db_from_template(engine)
         invalidate_content_cache()
 
         for r in self._ROUTERS:

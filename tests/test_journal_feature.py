@@ -108,6 +108,7 @@ from database import (
     async_session_maker,
     engine,
     init_db,
+    reset_sqlite_test_db_from_template,
 )
 from journal_keyboards import (
     journal_admin_cancel_keyboard,
@@ -206,29 +207,13 @@ def make_message(text: str, user_id: int, chat_id: int = None, bot: MockBot = No
 
 class JournalFeatureBaseTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        await init_db()
+        await reset_sqlite_test_db_from_template()
         async with async_session_maker() as session:
-            for model in [
-                JournalAnswer,
-                JournalEntry,
-                JournalReward,
-                JournalAiOperation,
-                JournalSettings,
-                UserSubscription,
-                AiDisclaimerClaim,
-                User,
-            ]:
-                await session.execute(delete(model))
-            vid_content = await session.get(Content, "journal_video")
-            if vid_content:
-                vid_content.text_content = "Видеоурок по саморефлексии"
-            j_cfg = await session.get(JournalConfig, 1)
-            if j_cfg:
-                j_cfg.points_per_reflection = 10
-            p_cfg = await session.get(PaymentConfig, 1)
-            if p_cfg:
-                p_cfg.mode = "free"
-            await session.commit()
+            cfg = await session.get(AIConfig, 1)
+            if cfg is not None:
+                cfg.provider = "OpenAI"
+                cfg.openai_api_key = "sk-test"
+                await session.commit()
         self.bot = MockBot()
         self.storage = MemoryStorage()
 

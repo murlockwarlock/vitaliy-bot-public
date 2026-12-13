@@ -85,7 +85,9 @@ class ButtonManagementTests(unittest.IsolatedAsyncioTestCase):
         content_service.async_session_maker = self._test_session_maker
         globals()["async_session_maker"] = self._test_session_maker
         content_service.invalidate_content_cache()
-        await init_db()
+        await database_module.reset_sqlite_test_db_from_template(
+            self._test_engine, target_db_path=self._test_db_path
+        )
         async with async_session_maker() as session:
             session.add_all([
                 User(id=self.admin_id, first_name="Менеджер", is_admin=True),

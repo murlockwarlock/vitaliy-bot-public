@@ -67,6 +67,7 @@ from database import (
     async_session_maker,
     engine,
     init_db,
+    reset_sqlite_test_db_from_template,
 )
 import database
 import handlers
@@ -161,10 +162,7 @@ class StateStore:
 
 class AiDialoguePlatformV6Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await init_db()
+        await reset_sqlite_test_db_from_template(engine)
         self.bot = MockBot()
 
     # =========================================================================
