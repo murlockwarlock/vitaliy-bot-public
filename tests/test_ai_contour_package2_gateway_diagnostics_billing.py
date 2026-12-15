@@ -534,8 +534,12 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, 2)
         self.assertGreaterEqual(worker_bot.send_message.await_count, 1)
         alert_text = worker_bot.send_message.await_args_list[0].args[1]
-        self.assertIn("Аварийная остановка фонового воркера", alert_text)
+        self.assertIn("Сбой фоновой задачи", alert_text)
         self.assertIn("test_flaky_worker", alert_text)
+        self.assertIn("<b>Что произошло:</b>", alert_text)
+        self.assertIn("<b>Последствия:</b>", alert_text)
+        self.assertIn("<b>Что делать:</b>", alert_text)
+        self.assertNotIn("application_internal", alert_text)
         self.assertNotIn("PRIVATE_WORKER_TEXT_9911", alert_text)
         self.assertNotIn("sk-proj-WorkerSecret", alert_text)
         snap = {w["name"]: w for w in worker_supervisor.get_workers_status_snapshot()}
@@ -827,11 +831,12 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai042_error_classification_cooldown_and_recovery_alert(self):
         e402 = RuntimeError("payment needed")
         e402.status_code = 402
-        self.assertEqual(error_reporting.classify_external_error(e402)[0], "insufficient_balance")
+        self.assertEqual(error_reporting.classify_external_error(e402)[0], "insufficient_balance_quota")
 
         e429_quota = RuntimeError("Error 429: insufficient_quota exceeded")
         e429_quota.status_code = 429
-        self.assertEqual(error_reporting.classify_external_error(e429_quota)[0], "insufficient_balance")
+        self.assertEqual(error_reporting.classify_external_error(e429_quota)[0], "insufficient_balance_quota")
+        self.assertEqual(error_reporting.canonical_classification("insufficient_balance"), "insufficient_balance_quota")
 
         self.assertEqual(error_reporting.classify_external_error(asyncio.TimeoutError())[0], "timeout")
 
@@ -865,7 +870,7 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
                 bot=ok_bot, provider="OpenAI", model="gpt-4o", request_type="chat"
             )
             self.assertEqual(ok_bot.send_message.await_count, 2)
-            self.assertIn("восстановлен", ok_bot.send_message.await_args_list[-1].args[1].lower())
+            self.assertIn("восстановил работу", ok_bot.send_message.await_args_list[-1].args[1].lower())
 
     # ------------------------------------------------------------------
     # AI-044 / AI-045 / AI-046 / AI-047 / AI-048
@@ -1085,7 +1090,11 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handled)
         self.assertEqual(disp_bot.send_message.await_count, 1)
         sent_text = disp_bot.send_message.await_args.args[1]
-        self.assertIn("Неперехваченное исключение диспетчера", sent_text)
+        self.assertIn("Сбой при обработке сообщения", sent_text)
+        self.assertNotIn("Неперехваченное исключение диспетчера", sent_text)
+        self.assertNotIn("application_internal", sent_text)
+        self.assertNotIn("Traceback", sent_text)
+        self.assertNotIn('"error_type"', sent_text)
         self.assertIn(str(uid), sent_text)
         self.assertNotIn("PRIVATE_DIARY_CONFESSION_7744", sent_text)
         self.assertNotIn("sk-live-DispatcherSecret", sent_text)
@@ -1109,7 +1118,8 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(sent_tb)
         tb_html = tb_bot.send_message.await_args.args[1]
-        self.assertIn("detail_redacted=true", tb_html)
+        self.assertNotIn("detail_redacted=true", tb_html)
+        self.assertNotIn("Traceback", tb_html)
         self.assertNotIn("PRIVATE_DIARY_CONFESSION_7744", tb_html)
         self.assertNotIn("sk-live-DispatcherSecret", tb_html)
 

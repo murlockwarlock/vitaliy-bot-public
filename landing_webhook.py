@@ -198,19 +198,32 @@ async def handle_incoming_webhook(payload: dict, bot) -> dict:
             )
             await session.commit()
 
+        status_labels = {
+            "paid": "Оплата",
+            "refunded": "Возврат",
+            "form_submitted": "Заполнена анкета",
+            "created": "Создана заявка",
+        }
+        reason_labels = {
+            "missing_user_id": "в уведомлении с лендинга не передан клиент (нет Telegram ID и токена сделки)",
+            "unknown_user_fk": "указанный клиент не найден в базе бота",
+            "landing_resolve_failed": "не удалось найти или создать связанную сделку",
+        }
+        status_ru = status_labels.get(str(status or "").strip().lower(), "Событие")
+        reason_ru = reason_labels.get(str(unmatched_reason or "").strip(), "не удалось автоматически сопоставить клиента")
+
         admin_ids = await get_all_admin_ids()
         for aid in admin_ids:
             try:
                 await bot.send_message(
                     aid,
-                    "⚠️ <b>Несопоставленное событие с лендинга!</b>\n\n"
-                    f"Статус: <code>{html.escape(status)}</code>\n"
-                    f"Причина: <code>{html.escape(unmatched_reason or 'unmatched')}</code>\n"
-                    f"Сумма: {parsed_amount_int or 0} {html.escape(currency_str)}\n"
-                    f"Telegram ID: <code>{html.escape(str(parsed_user_id or 'не указан'))}</code>\n"
-                    f"Токен: <code>{html.escape(token or '—')}</code>\n"
-                    f"Payment ID: <code>{html.escape(ext_payment_id or '—')}</code>\n"
-                    "Событие сохранено в очереди сверки.",
+                    "⚠️ <b>Несопоставленное событие с лендинга</b>\n\n"
+                    f"<b>Что произошло:</b> Получено событие «{html.escape(status_ru)}», но {html.escape(reason_ru)}.\n"
+                    f"• Сумма: {parsed_amount_int or 0} {html.escape(currency_str)}\n"
+                    f"• Клиент ID: <code>{html.escape(str(parsed_user_id or 'не указан'))}</code>\n"
+                    f"• Номер платежа: <code>{html.escape(ext_payment_id or '—')}</code>\n\n"
+                    "<b>Последствия:</b> Данные сохранены в очереди сверки, автоматически ничего не активировалось.\n"
+                    "<b>Что делать:</b> Откройте «Подписки и оплата → Сверка платежей» и проверьте событие.",
                     parse_mode="HTML",
                 )
             except Exception:
@@ -595,26 +608,65 @@ async def _should_start_webhook_server() -> tuple[bool, str, int]:
     return (landing_active or prodamus_active), secret, port
 
 
-async def _alert_admins_webhook_server_failure(bot, port: int, exc: Exception) -> None:
+async def _alert_admins_webhook_server_failure(bot, port: int, exc: Exception) -> bool:
     if bot is None:
-        return
+        return False
     try:
         admin_ids = await get_all_admin_ids()
     except Exception:
         admin_ids = list(OWNER_IDS)
-    err_text = html.escape(str(exc)[:250])
-    msg = (
-        "🚨 <b>Сбой запуска сервера приёма платежей (Prodamus / лендинг)</b>\n\n"
-        f"Порт: <code>{port}</code>\n"
-        f"Ошибка: <code>{err_text}</code>\n\n"
-        "Бот автоматически повторит попытку запуска. Пока сервер не запущен, уведомления об оплатах "
-        "Prodamus и с лендинга не могут приниматься."
+    from error_reporting import format_admin_alert_card
+    is_port_busy = isinstance(exc, OSError) and getattr(exc, "errno", None) in {98, 48}
+    if is_port_busy:
+        what_happened = f"Не удалось запустить сервер приёма платежей — порт {port} уже занят другим процессом."
+    else:
+        what_happened = f"Не удалось запустить сервер приёма платежей (порт {port}). Подробности записаны в логи."
+    msg = format_admin_alert_card(
+        icon="🚨",
+        title="Сбой запуска сервера приёма платежей",
+        operation="Сервер приёма платежей (Prodamus / лендинг)",
+        what_happened=what_happened,
+        consequence="Пока сервер не запущен, уведомления об оплатах Prodamus и с лендинга не принимаются. Бот автоматически повторяет попытки запуска.",
+        action="Если через несколько минут не придёт сообщение о восстановлении — проверьте настройки порта и передайте разработчику логи сервера.",
+        tech_lines_html=[f"Порт: <code>{port}</code>"],
+        tech_header="Для диагностики:",
     )
+    delivered = 0
     for aid in set(admin_ids):
         try:
             await bot.send_message(aid, msg, parse_mode="HTML")
+            delivered += 1
         except Exception:
             pass
+    return delivered > 0
+
+
+async def _alert_admins_webhook_server_recovered(bot, port: int, downtime_seconds: float) -> bool:
+    if bot is None:
+        return False
+    try:
+        admin_ids = await get_all_admin_ids()
+    except Exception:
+        admin_ids = list(OWNER_IDS)
+    from error_reporting import format_admin_alert_card, format_age
+    msg = format_admin_alert_card(
+        icon="✅",
+        title="Сервер приёма платежей восстановил работу",
+        operation="Сервер приёма платежей (Prodamus / лендинг)",
+        what_happened=f"Сервер приёма платежей успешно запущен на порту {port}.",
+        consequence="Уведомления об оплатах Prodamus и с лендинга снова принимаются в штатном режиме.",
+        action="Вмешательство администратора не требуется.",
+        tech_lines_html=[f"Порт: <code>{port}</code> | Длительность сбоя: <code>{html.escape(format_age(downtime_seconds))}</code>"],
+        tech_header="Для диагностики:",
+    )
+    delivered = 0
+    for aid in set(admin_ids):
+        try:
+            await bot.send_message(aid, msg, parse_mode="HTML")
+            delivered += 1
+        except Exception:
+            pass
+    return delivered > 0
 
 
 async def run_landing_webhook_server(bot):
@@ -622,6 +674,7 @@ async def run_landing_webhook_server(bot):
 
     backoff_seconds = 5
     last_alert_at = None
+    first_failure_at = None
 
     while True:
         runner = None
@@ -648,7 +701,14 @@ async def run_landing_webhook_server(bot):
             await site.start()
 
             backoff_seconds = 5
-            last_alert_at = None
+            if last_alert_at is not None:
+                downtime_sec = (msk_now() - (first_failure_at or last_alert_at)).total_seconds()
+                try:
+                    await _alert_admins_webhook_server_recovered(bot, port, downtime_sec)
+                except Exception:
+                    pass
+                last_alert_at = None
+            first_failure_at = None
             logger.info(
                 "Webhook HTTP server listening on http://0.0.0.0:%s "
                 "(landing=/webhook/landing-payment/{secret}, prodamus=/webhooks/prodamus)",
@@ -682,11 +742,13 @@ async def run_landing_webhook_server(bot):
                 except Exception:
                     pass
             now = msk_now()
+            if first_failure_at is None:
+                first_failure_at = now
             if last_alert_at is None or (now - last_alert_at).total_seconds() >= 600:
-                last_alert_at = now
                 try:
                     failed_port = locals().get("port", 8081)
-                    await _alert_admins_webhook_server_failure(bot, failed_port, exc)
+                    if await _alert_admins_webhook_server_failure(bot, failed_port, exc):
+                        last_alert_at = now
                 except Exception:
                     pass
             await asyncio.sleep(backoff_seconds)

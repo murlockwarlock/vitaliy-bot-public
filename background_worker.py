@@ -333,35 +333,35 @@ async def process_queue(bot):
                     vector_logger.error("Indexing failed: file=%s error_type=%s", job_filename, type(e).__name__)
 
                     error_str = str(e)
-                    user_text = f"❌ Ошибка обработки {job_filename}:\n"
+                    user_text = f"❌ Не удалось обработать файл «{job_filename}»:\n"
 
-                    admin_alert = ""
+                    send_quota_alert = False
 
                     if "insufficient_quota" in error_str:
-                        user_text += "💰 На балансе провайдера закончились средства (insufficient_quota). Пополните счёт API."
-                        admin_alert = f"🚨 ВНИМАНИЕ! Закончились средства на балансе API индексации БЗ.\nОшибка: {type(e).__name__}"
+                        user_text += "На балансе API-провайдера (OpenAI) закончились средства или исчерпана квота. Пополните счёт и повторите загрузку."
+                        send_quota_alert = True
                     elif "Rate limit" in error_str or "429" in error_str:
-                        user_text += "🚦 Превышен лимит запросов к API (Rate limit). Попробуйте позже."
+                        user_text += "Провайдер временно ограничил частоту запросов. Попробуйте загрузить файл чуть позже."
                     elif "context_length_exceeded" in error_str:
-                        user_text += "📄 Файл слишком большой для обработки этой моделью."
+                        user_text += "Файл слишком большой для обработки этой моделью."
                     elif "invalid_api_key" in error_str:
-                        user_text += "🔑 Неверный API ключ для индексации БЗ."
+                        user_text += "Неверный или устаревший API-ключ для индексации базы знаний. Проверьте настройки ИИ."
                     elif isinstance(e, ValueError):
                         user_text += str(e)[:300]
                     else:
-                        user_text += f"Техническая ошибка ({type(e).__name__})."
+                        user_text += "Произошла техническая ошибка при обработке файла. Подробности записаны в логи."
 
                     try:
                         await bot.send_message(job_uploader_id, user_text)
                     except Exception:
                         pass
 
-                    if admin_alert:
-                        for owner_id in OWNER_IDS:
-                            try:
-                                await bot.send_message(owner_id, admin_alert)
-                            except Exception as alert_exc:
-                                vector_logger.warning("Failed to send KB quota alert owner=%s err=%s", owner_id, type(alert_exc).__name__)
+                    if send_quota_alert:
+                        try:
+                            from error_reporting import send_kb_quota_alert
+                            await send_kb_quota_alert(bot, filename=job_filename, recipient_ids=OWNER_IDS)
+                        except Exception as alert_exc:
+                            vector_logger.warning("Failed to send KB quota alert err=%s", type(alert_exc).__name__)
                 finally:
                     try:
                         await client.close()
