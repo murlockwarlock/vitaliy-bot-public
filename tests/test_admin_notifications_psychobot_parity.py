@@ -453,6 +453,41 @@ class TestAdminNotificationsPsychoBotParity(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Дневной итог Дневника", rec_txt)
             _assert_no_raw_jargon_or_leaks(self, rec_txt)
 
+            # Operator-class primary failure with successful fallback marks primary degraded for recovery alert;
+            # transient rate_limit fallback does NOT mark primary degraded.
+            bot.send_message.reset_mock()
+            await error_reporting.send_ai_fallback_used_alert(
+                bot=bot,
+                primary_provider="OpenRouter",
+                primary_model="gpt-5",
+                fallback_provider="OpenAI",
+                fallback_model="gpt-4o-mini",
+                request_type="chat",
+                primary_error="rate_limit",
+            )
+            self.assertFalse(
+                await error_reporting.send_ai_service_recovered_alert(
+                    bot=bot, provider="OpenRouter", model="gpt-5", request_type="chat"
+                )
+            )
+            error_reporting.reset_alert_cooldowns_for_tests()
+            auth_exc = RuntimeError("invalid api key")
+            auth_exc.status_code = 401
+            await error_reporting.send_ai_fallback_used_alert(
+                bot=bot,
+                primary_provider="OpenRouter",
+                primary_model="gpt-5",
+                fallback_provider="OpenAI",
+                fallback_model="gpt-4o-mini",
+                request_type="chat",
+                primary_error=auth_exc,
+            )
+            self.assertTrue(
+                await error_reporting.send_ai_service_recovered_alert(
+                    bot=bot, provider="OpenRouter", model="gpt-5", request_type="chat"
+                )
+            )
+
     async def test_kb_quota_and_webhook_server_alerts_plain_russian_and_safe(self):
         bot = AsyncMock()
         # KB quota alert preserves OWNER_IDS routing and deduplicates

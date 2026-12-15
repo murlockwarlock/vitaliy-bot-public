@@ -109,6 +109,18 @@ class Package2AiContourTests(unittest.IsolatedAsyncioTestCase):
                 p_cfg.low_balance_threshold = 5.0
             await session.commit()
 
+    async def asyncTearDown(self):
+        error_reporting.reset_alert_cooldowns_for_tests()
+        worker_supervisor.reset_worker_registry_for_tests()
+        async with async_session_maker() as session:
+            p_cfg = await session.get(PaymentConfig, 1)
+            if p_cfg is not None:
+                p_cfg.mode = "free"
+            top_j = await session.scalar(select(Topic).where(Topic.slug == "journal"))
+            if top_j is not None:
+                top_j.is_paid = False
+            await session.commit()
+
     async def _create_user(
         self,
         user_id: int,

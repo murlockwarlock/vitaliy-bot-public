@@ -1946,6 +1946,15 @@ async def send_ai_fallback_used_alert(
     )
     if sent:
         _fallback_used_cooldown.mark_sent(fingerprint)
+        if canon_cls in OPERATOR_CLASSES and (detail_code or "").lower() != "openrouter_in_flight_budget":
+            service_key = f"{clean_primary_prov}:{clean_primary_mod}:{req_type_clean}"
+            _degraded_ai_services[service_key] = {
+                "provider": clean_primary_prov,
+                "model": clean_primary_mod,
+                "request_type": req_type_clean,
+                "classification": cls_str,
+                "failed_at": _utc_now(),
+            }
     return sent
 
 
