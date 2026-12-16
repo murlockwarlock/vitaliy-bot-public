@@ -1,12 +1,15 @@
+import asyncio
 import html
 import logging
 import os
 import re
 import traceback
+import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence, Union
 from unittest.mock import AsyncMock
+from weakref import WeakKeyDictionary
 
 from aiogram import Bot
 
@@ -339,6 +342,7 @@ WORKER_LABELS: dict[str, str] = {
     "journal_reminder_worker": "Напоминания Дневника",
     "ai_logs_retention_worker": "Плановая очистка старых AI-логов",
     "telegram_payment_inbox_worker": "Обработка входящих платежей Telegram Pay",
+    "telegram_network_recovery_worker": "Проверка восстановления связи с Telegram",
 }
 
 CRITICAL_STAGES_PREFIXES = (
@@ -398,16 +402,42 @@ _GENERIC_PLACEHOLDER_BOT_NAMES = frozenset({
 TELEGRAM_NETWORK_ALERT_THRESHOLD = 3
 TELEGRAM_NETWORK_ALERT_WINDOW_SECONDS = 600  # 10 minutes
 TELEGRAM_NETWORK_REPEAT_SECONDS = 6 * 3600  # 6 hours (matches DEFAULT_NETWORK_REPEAT_SECONDS)
+TELEGRAM_NETWORK_RECOVERY_QUIET_SECONDS = 60  # Require error-free window before confirming recovery
+TELEGRAM_NETWORK_RECOVERY_PROBE_INTERVAL_SECONDS = 30  # Rate-limit getMe probes
 
-# Global keyed cooldowns & incident state
+# Critical stages that represent a single ongoing service (not distinct per-customer payment events)
+_SERVICE_LEVEL_CRITICAL_STAGES = frozenset({
+    "telegram_auth",
+    "webhook_server",
+    "webhook_http_server",
+})
+
+_EXTRA_EVENT_ID_KEYS = (
+    "event_id",
+    "payment_event_id",
+    "charge_id",
+    "telegram_payment_charge_id",
+    "provider_payment_charge_id",
+    "pre_checkout_query_id",
+    "payment_id",
+    "order_id",
+    "operation_key",
+    "reconciliation_id",
+    "update_id",
+)
+
+# Global keyed cooldowns, concurrency guards & incident state
 _default_admin_alert_cooldown = KeyedAlertCooldown(timedelta(minutes=15))
 _terminal_failure_cooldown = KeyedAlertCooldown(timedelta(minutes=30))
 _fallback_used_cooldown = KeyedAlertCooldown(timedelta(minutes=30))
 _kb_quota_alert_cooldown = KeyedAlertCooldown(timedelta(hours=6))
 _degraded_ai_services: dict[str, dict[str, Any]] = {}
 _telegram_network_error_events: deque[tuple[datetime, str]] = deque(maxlen=200)
+_telegram_network_error_seq: int = 0
 _active_telegram_network_incident: Optional[dict[str, Any]] = None
+_telegram_network_locks: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
 _active_worker_incidents: dict[str, dict[str, Any]] = {}
+_in_flight_alert_keys: set[str] = set()
 
 _active_bot: Optional[Bot] = None
 _bot_display_name: Optional[str] = None
@@ -499,16 +529,19 @@ def get_captured_test_alerts() -> list[dict[str, Any]]:
 
 
 def reset_alert_cooldowns_for_tests() -> None:
-    """Explicit test-only reset of all alert cooldown and incident states."""
-    global _active_telegram_network_incident, _bot_display_name
+    """Explicit test-only reset of all alert cooldown, concurrency, and incident states."""
+    global _active_telegram_network_incident, _telegram_network_error_seq, _bot_display_name
     _terminal_failure_cooldown.clear()
     _fallback_used_cooldown.clear()
     _default_admin_alert_cooldown.clear()
     _kb_quota_alert_cooldown.clear()
     _degraded_ai_services.clear()
     _telegram_network_error_events.clear()
+    _telegram_network_error_seq = 0
     _active_telegram_network_incident = None
+    _telegram_network_locks.clear()
     _active_worker_incidents.clear()
+    _in_flight_alert_keys.clear()
     _bot_display_name = None
 
 
@@ -1173,8 +1206,29 @@ def _summarize_telegram_network_categories(categories: Sequence[str]) -> tuple[s
     return ", ".join(labels[:3]), " / ".join(ordered_codes[:3])
 
 
+def _get_telegram_network_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _telegram_network_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _telegram_network_locks[loop] = lock
+    return lock
+
+
 def has_active_telegram_network_incident() -> bool:
     return _active_telegram_network_incident is not None
+
+
+def note_telegram_network_error_if_active(*, now: Optional[datetime] = None) -> None:
+    """Advance the monotonic Telegram error sequence and refresh `last_seen` when a critical path sees a network error."""
+    global _telegram_network_error_seq
+    _telegram_network_error_seq += 1
+    inc = _active_telegram_network_incident
+    if inc is not None:
+        current = now or _utc_now()
+        prev_last = inc.get("last_seen")
+        inc["last_seen"] = current if (prev_last is None or current >= prev_last) else prev_last
+        inc["error_seq"] = _telegram_network_error_seq
 
 
 async def record_telegram_network_error(
@@ -1189,8 +1243,8 @@ async def record_telegram_network_error(
     window_seconds: Optional[int] = None,
     repeat_seconds: Optional[int] = None,
 ) -> bool:
-    """Record a transient Telegram network failure and alert ONLY on repeated/prolonged outages."""
-    global _active_telegram_network_incident
+    """Record a transient Telegram network failure and alert ONLY on repeated/prolonged outages (concurrency-safe)."""
+    global _active_telegram_network_incident, _telegram_network_error_seq
     current = now or _utc_now()
     eff_threshold = max(1, int(TELEGRAM_NETWORK_ALERT_THRESHOLD if threshold is None else threshold))
     eff_window = max(10, int(TELEGRAM_NETWORK_ALERT_WINDOW_SECONDS if window_seconds is None else window_seconds))
@@ -1200,49 +1254,65 @@ async def record_telegram_network_error(
     if cls_code == "unknown":
         cls_code = "network_connection"
 
-    cutoff = current - timedelta(seconds=eff_window)
-    while _telegram_network_error_events and _telegram_network_error_events[0][0] < cutoff:
-        _telegram_network_error_events.popleft()
-    _telegram_network_error_events.append((current, cls_code))
+    lock = _get_telegram_network_lock()
+    async with lock:
+        _telegram_network_error_seq += 1
+        cutoff = current - timedelta(seconds=eff_window)
+        while _telegram_network_error_events and _telegram_network_error_events[0][0] < cutoff:
+            _telegram_network_error_events.popleft()
+        _telegram_network_error_events.append((current, cls_code))
 
-    count = len(_telegram_network_error_events)
-    if _active_telegram_network_incident is None and count < eff_threshold:
-        logger.debug(
-            "Transient Telegram network error suppressed (%s/%s in %ss): stage=%s method=%s class=%s",
-            count,
-            eff_threshold,
-            eff_window,
-            stage,
-            method_name or "-",
-            cls_code,
-        )
-        return False
-
-    categories = [cat for _, cat in _telegram_network_error_events]
-    summary_ru, summary_code = _summarize_telegram_network_categories(categories)
-
-    if _active_telegram_network_incident is None:
-        _active_telegram_network_incident = {
-            "first_seen": _telegram_network_error_events[0][0],
-            "last_seen": current,
-            "last_alerted": None,
-            "alert_count": 0,
-            "error_count": count,
-            "categories": list(dict.fromkeys(categories)),
-            "bot_name": bot_name,
-        }
-        is_reminder = False
-    else:
-        inc = _active_telegram_network_incident
-        inc["last_seen"] = current
-        inc["error_count"] = int(inc.get("error_count", 0)) + 1
-        for cat in categories:
-            if cat not in inc["categories"]:
-                inc["categories"].append(cat)
-        last_alerted = inc.get("last_alerted")
-        if last_alerted is not None and (current - last_alerted).total_seconds() < eff_repeat:
+        count = len(_telegram_network_error_events)
+        if _active_telegram_network_incident is None and count < eff_threshold:
+            logger.debug(
+                "Transient Telegram network error suppressed (%s/%s in %ss): stage=%s method=%s class=%s",
+                count,
+                eff_threshold,
+                eff_window,
+                stage,
+                method_name or "-",
+                cls_code,
+            )
             return False
-        is_reminder = inc.get("alert_count", 0) > 0
+
+        categories = [cat for _, cat in _telegram_network_error_events]
+        summary_ru, summary_code = _summarize_telegram_network_categories(categories)
+
+        if _active_telegram_network_incident is None:
+            _active_telegram_network_incident = {
+                "first_seen": _telegram_network_error_events[0][0],
+                "last_seen": current,
+                "last_alerted": None,
+                "alert_count": 0,
+                "error_count": count,
+                "error_seq": _telegram_network_error_seq,
+                "categories": list(dict.fromkeys(categories)),
+                "bot_name": bot_name,
+                "alert_in_flight": False,
+                "probe_in_flight": False,
+                "recovery_in_flight": False,
+                "last_probe_at": None,
+            }
+            observed_inc = _active_telegram_network_incident
+            is_reminder = False
+        else:
+            observed_inc = _active_telegram_network_incident
+            prev_last = observed_inc.get("last_seen")
+            observed_inc["last_seen"] = current if (prev_last is None or current >= prev_last) else prev_last
+            observed_inc["error_count"] = int(observed_inc.get("error_count", 0)) + 1
+            observed_inc["error_seq"] = _telegram_network_error_seq
+            for cat in categories:
+                if cat not in observed_inc["categories"]:
+                    observed_inc["categories"].append(cat)
+            if observed_inc.get("alert_in_flight"):
+                return False
+            last_alerted = observed_inc.get("last_alerted")
+            if last_alerted is not None and (current - last_alerted).total_seconds() < eff_repeat:
+                return False
+            is_reminder = int(observed_inc.get("alert_count", 0)) > 0
+
+        observed_inc["alert_in_flight"] = True
+        eff_bot_name = bot_name or observed_inc.get("bot_name")
 
     window_min = max(1, eff_window // 60)
     if is_reminder:
@@ -1259,7 +1329,7 @@ async def record_telegram_network_error(
     text = format_admin_alert_card(
         icon=icon,
         title=title,
-        bot_name=bot_name or _active_telegram_network_incident.get("bot_name"),
+        bot_name=eff_bot_name,
         what_happened=what_happened,
         consequence=(
             "Ответы бота, нажатия кнопок и уведомления могут временно приходить с задержкой "
@@ -1274,20 +1344,24 @@ async def record_telegram_network_error(
             f"Время: <code>{_format_msk_timestamp(current)}</code>",
         ],
     )
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="telegram_network_incident",
-        metadata={
-            "count": count,
-            "summary_code": summary_code,
-            "is_reminder": is_reminder,
-            "stage": stage,
-        },
-    )
-    if sent and _active_telegram_network_incident is not None:
-        _active_telegram_network_incident["last_alerted"] = current
-        _active_telegram_network_incident["alert_count"] = int(_active_telegram_network_incident.get("alert_count", 0)) + 1
+    sent = False
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="telegram_network_incident",
+            metadata={
+                "count": count,
+                "summary_code": summary_code,
+                "is_reminder": is_reminder,
+                "stage": stage,
+            },
+        )
+    finally:
+        observed_inc["alert_in_flight"] = False
+        if sent:
+            observed_inc["last_alerted"] = current
+            observed_inc["alert_count"] = int(observed_inc.get("alert_count", 0)) + 1
     return sent
 
 
@@ -1296,42 +1370,133 @@ async def record_telegram_network_success(
     *,
     bot_name: Optional[str] = None,
     now: Optional[datetime] = None,
+    min_quiet_seconds: Optional[int] = None,
+    probe_interval_seconds: Optional[int] = None,
 ) -> bool:
-    """Close an active Telegram network outage incident and send ONE recovery alert if it was alerted."""
-    global _active_telegram_network_incident
-    inc = _active_telegram_network_incident
-    if inc is None:
-        return False
+    """Confirm Telegram API recovery via getMe after an error-free quiet window, then send ONE recovery alert.
 
-    if int(inc.get("alert_count", 0)) <= 0:
-        # Outage alert was never delivered — close silently without confusing recovery notice
-        _active_telegram_network_incident = None
-        _telegram_network_error_events.clear()
+    Matches PsychoBot's monitor_psychobots.py principle: handler completion is never treated as proof of recovery.
+    Concurrency-safe: parallel callers share one probe and cannot emit duplicate recovery alerts; any new network
+    error recorded before or during the getMe probe aborts recovery.
+    """
+    global _active_telegram_network_incident, _telegram_network_error_seq
+    if _active_telegram_network_incident is None:
         return False
 
     current = now or _utc_now()
-    first_seen = inc.get("first_seen") or current
+    eff_quiet = (
+        TELEGRAM_NETWORK_RECOVERY_QUIET_SECONDS
+        if min_quiet_seconds is None
+        else max(0, int(min_quiet_seconds))
+    )
+    eff_probe_interval = (
+        TELEGRAM_NETWORK_RECOVERY_PROBE_INTERVAL_SECONDS
+        if probe_interval_seconds is None
+        else max(0, int(probe_interval_seconds))
+    )
+    target_bot = bot or get_active_bot()
+
+    lock = _get_telegram_network_lock()
+    async with lock:
+        observed_inc = _active_telegram_network_incident
+        if observed_inc is None:
+            return False
+        if (
+            observed_inc.get("alert_in_flight")
+            or observed_inc.get("probe_in_flight")
+            or observed_inc.get("recovery_in_flight")
+        ):
+            return False
+
+        last_seen = observed_inc.get("last_seen")
+        if last_seen is not None and (current - last_seen).total_seconds() < eff_quiet:
+            return False
+
+        last_probe_at = observed_inc.get("last_probe_at")
+        if last_probe_at is not None and eff_probe_interval > 0:
+            if (current - last_probe_at).total_seconds() < eff_probe_interval:
+                return False
+
+        get_me_fn = getattr(target_bot, "get_me", None) if target_bot is not None else None
+        if not callable(get_me_fn):
+            return False
+
+        observed_seq = _telegram_network_error_seq
+        observed_inc["probe_in_flight"] = True
+        observed_inc["last_probe_at"] = current
+
+    probe_ok = False
+    probe_transient_err = False
+    try:
+        try:
+            me = await get_me_fn()
+            probe_ok = me is not None and bool(getattr(me, "id", None))
+        except Exception as probe_exc:
+            probe_ok = False
+            probe_transient_err = is_transient_telegram_network_error(probe_exc)
+            logger.warning(
+                "Telegram recovery getMe probe failed: error_type=%s",
+                type(probe_exc).__name__,
+            )
+    except BaseException:
+        observed_inc["probe_in_flight"] = False
+        raise
+
+    async with lock:
+        observed_inc["probe_in_flight"] = False
+        if not probe_ok:
+            if probe_transient_err:
+                _telegram_network_error_seq += 1
+                prev_last = observed_inc.get("last_seen")
+                observed_inc["last_seen"] = current if (prev_last is None or current >= prev_last) else prev_last
+                observed_inc["error_seq"] = _telegram_network_error_seq
+            return False
+
+        # Abort if another error arrived while getMe was in flight or state changed concurrently
+        if (
+            _active_telegram_network_incident is not observed_inc
+            or _telegram_network_error_seq != observed_seq
+            or observed_inc.get("alert_in_flight")
+            or observed_inc.get("recovery_in_flight")
+        ):
+            return False
+
+        if int(observed_inc.get("alert_count", 0)) <= 0:
+            # Outage alert was never delivered — close silently without confusing recovery notice
+            _active_telegram_network_incident = None
+            _telegram_network_error_events.clear()
+            return False
+
+        observed_inc["recovery_in_flight"] = True
+        first_seen = observed_inc.get("first_seen") or current
+        eff_bot_name = bot_name or observed_inc.get("bot_name")
+
     duration_str = format_age((current - first_seen).total_seconds())
     text = format_admin_alert_card(
         icon="✅",
         title="Восстановление: связь с Telegram API / прокси в норме",
-        bot_name=bot_name or inc.get("bot_name"),
-        what_happened="Связь с Telegram восстановлена, бот снова стабильно обрабатывает запросы.",
+        bot_name=eff_bot_name,
+        what_happened="Связь с Telegram подтверждена повторной проверкой, бот снова стабильно обрабатывает запросы.",
         consequence="Временные задержки и ошибки доставки завершены; бот работает в штатном режиме.",
         action="Вмешательство администратора не требуется; если сбой повторится, придёт новое уведомление.",
         tech_lines_html=[
             f"Длительность сбоя: <code>{html.escape(duration_str)}</code> | Время: <code>{_format_msk_timestamp(current)}</code>",
         ],
     )
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="telegram_network_recovered",
-        metadata={"duration": duration_str},
-    )
-    if sent:
-        _active_telegram_network_incident = None
-        _telegram_network_error_events.clear()
+    sent = False
+    try:
+        sent = await _dispatch_admin_alert_text(
+            target_bot,
+            text,
+            alert_type="telegram_network_recovered",
+            metadata={"duration": duration_str},
+        )
+    finally:
+        observed_inc["recovery_in_flight"] = False
+        if sent and _active_telegram_network_incident is observed_inc:
+            _active_telegram_network_incident = None
+            while _telegram_network_error_events and _telegram_network_error_events[0][0] <= current:
+                _telegram_network_error_events.popleft()
     return sent
 
 
@@ -1519,7 +1684,8 @@ async def send_terminal_ai_failure_alert(
 
     b_name = resolve_bot_display_name(bot_name)
     fingerprint = f"Telegram:{b_name}:{req_type_clean}:{clean_primary_prov}:{clean_fb_prov or 'none'}:{cls_str}"
-    if not _terminal_failure_cooldown.can_send(fingerprint):
+    flight_key = f"terminal:{fingerprint}"
+    if flight_key in _in_flight_alert_keys or not _terminal_failure_cooldown.can_send(fingerprint):
         _terminal_failure_cooldown.record_suppressed(fingerprint)
         return False
 
@@ -1715,21 +1881,25 @@ async def send_terminal_ai_failure_alert(
     ]
     text = sanitize_secret_values("\n".join(text_lines))
 
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="terminal_ai_failure",
-        metadata={
-            "primary_provider": clean_primary_prov,
-            "primary_model": clean_primary_mod,
-            "fallback_provider": clean_fb_prov,
-            "fallback_model": clean_fb_mod if clean_fb_prov else None,
-            "ai_log_ids": ai_log_ids,
-            "classification": eff_cls_display,
-            "error_type": err_type_str,
-            "request_type": req_type_clean,
-        },
-    )
+    _in_flight_alert_keys.add(flight_key)
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="terminal_ai_failure",
+            metadata={
+                "primary_provider": clean_primary_prov,
+                "primary_model": clean_primary_mod,
+                "fallback_provider": clean_fb_prov,
+                "fallback_model": clean_fb_mod if clean_fb_prov else None,
+                "ai_log_ids": ai_log_ids,
+                "classification": eff_cls_display,
+                "error_type": err_type_str,
+                "request_type": req_type_clean,
+            },
+        )
+    finally:
+        _in_flight_alert_keys.discard(flight_key)
     if sent:
         _terminal_failure_cooldown.mark_sent(fingerprint)
         service_key = f"{clean_primary_prov}:{clean_primary_mod}:{req_type_clean}"
@@ -1758,7 +1928,8 @@ async def send_ai_service_recovered_alert(
     service_key = f"{clean_prov}:{clean_mod}:{req_type_clean}"
 
     prev_incident = _degraded_ai_services.get(service_key)
-    if prev_incident is None:
+    flight_key = f"ai_rec:{service_key}"
+    if prev_incident is None or flight_key in _in_flight_alert_keys:
         return False
 
     now = _utc_now()
@@ -1792,18 +1963,22 @@ async def send_ai_service_recovered_alert(
             f"Длительность: <code>{html.escape(duration_str)}</code> | Время: <code>{_format_msk_timestamp(now)}</code>",
         ],
     )
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="ai_service_recovered",
-        metadata={
-            "provider": clean_prov,
-            "model": clean_mod,
-            "previous_classification": prev_cls,
-            "request_type": req_type_clean,
-            "duration": duration_str,
-        },
-    )
+    _in_flight_alert_keys.add(flight_key)
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="ai_service_recovered",
+            metadata={
+                "provider": clean_prov,
+                "model": clean_mod,
+                "previous_classification": prev_cls,
+                "request_type": req_type_clean,
+                "duration": duration_str,
+            },
+        )
+    finally:
+        _in_flight_alert_keys.discard(flight_key)
     if sent:
         _degraded_ai_services.pop(service_key, None)
     return sent
@@ -1842,7 +2017,8 @@ async def send_ai_fallback_used_alert(
     b_name = resolve_bot_display_name(bot_name)
 
     fingerprint = f"fallback:Telegram:{b_name}:{req_type_clean}:{clean_primary_prov}:{clean_fallback_prov}"
-    if not _fallback_used_cooldown.can_send(fingerprint):
+    flight_key = f"fallback:{fingerprint}"
+    if flight_key in _in_flight_alert_keys or not _fallback_used_cooldown.can_send(fingerprint):
         _fallback_used_cooldown.record_suppressed(fingerprint)
         return False
 
@@ -1930,20 +2106,24 @@ async def send_ai_fallback_used_alert(
         tech_lines_html=tech_lines,
     )
 
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="fallback_used",
-        metadata={
-            "primary_provider": clean_primary_prov,
-            "primary_model": clean_primary_mod,
-            "fallback_provider": clean_fallback_prov,
-            "fallback_model": clean_fallback_mod,
-            "ai_log_ids": ai_log_ids,
-            "request_type": req_type_clean,
-            "classification": cls_str,
-        },
-    )
+    _in_flight_alert_keys.add(flight_key)
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="fallback_used",
+            metadata={
+                "primary_provider": clean_primary_prov,
+                "primary_model": clean_primary_mod,
+                "fallback_provider": clean_fallback_prov,
+                "fallback_model": clean_fallback_mod,
+                "ai_log_ids": ai_log_ids,
+                "request_type": req_type_clean,
+                "classification": cls_str,
+            },
+        )
+    finally:
+        _in_flight_alert_keys.discard(flight_key)
     if sent:
         _fallback_used_cooldown.mark_sent(fingerprint)
         if canon_cls in OPERATOR_CLASSES and (detail_code or "").lower() != "openrouter_in_flight_budget":
@@ -1984,6 +2164,9 @@ async def send_worker_recovered_alert(
     bot_name: Optional[str] = None,
 ) -> bool:
     """Send ONE recovery notice when a previously alerted background task resumes normally."""
+    flight_key = f"wrk_rec:{worker_name}"
+    if flight_key in _in_flight_alert_keys:
+        return False
     prev = _active_worker_incidents.get(worker_name)
     now = _utc_now()
     if downtime_seconds is None and prev and isinstance(prev.get("failed_at"), datetime):
@@ -2002,12 +2185,16 @@ async def send_worker_recovered_alert(
             f"Длительность: <code>{html.escape(duration_str)}</code> | Время: <code>{_format_msk_timestamp(now)}</code>",
         ],
     )
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="worker_recovered",
-        metadata={"worker": worker_name, "duration": duration_str},
-    )
+    _in_flight_alert_keys.add(flight_key)
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="worker_recovered",
+            metadata={"worker": worker_name, "duration": duration_str},
+        )
+    finally:
+        _in_flight_alert_keys.discard(flight_key)
     if sent:
         _active_worker_incidents.pop(worker_name, None)
     return sent
@@ -2029,7 +2216,8 @@ async def send_kb_quota_alert(
 ) -> bool:
     """Send deduplicated plain-Russian alert when KB indexing provider runs out of quota/balance."""
     key = "kb_indexing:insufficient_balance_quota"
-    if not _kb_quota_alert_cooldown.can_send(key):
+    flight_key = f"kb_quota:{key}"
+    if flight_key in _in_flight_alert_keys or not _kb_quota_alert_cooldown.can_send(key):
         _kb_quota_alert_cooldown.record_suppressed(key)
         return False
     safe_name = sanitize_secret_values(str(filename or "файл"))[:120]
@@ -2047,16 +2235,36 @@ async def send_kb_quota_alert(
             f"Время: <code>{_format_msk_timestamp()}</code>",
         ],
     )
-    sent = await _dispatch_admin_alert_text(
-        bot,
-        text,
-        alert_type="kb_quota_exhausted",
-        metadata={"filename": safe_name},
-        recipient_ids=recipient_ids,
-    )
+    _in_flight_alert_keys.add(flight_key)
+    try:
+        sent = await _dispatch_admin_alert_text(
+            bot,
+            text,
+            alert_type="kb_quota_exhausted",
+            metadata={"filename": safe_name},
+            recipient_ids=recipient_ids,
+        )
+    finally:
+        _in_flight_alert_keys.discard(flight_key)
     if sent:
         _kb_quota_alert_cooldown.mark_sent(key)
     return sent
+
+
+def _is_service_level_critical_stage(stage: Optional[str]) -> bool:
+    norm = str(stage or "").strip().lower()
+    return norm in _SERVICE_LEVEL_CRITICAL_STAGES or norm.startswith("worker:")
+
+
+def _resolve_event_id(event_id: Optional[str], extra: Optional[dict[str, Any]]) -> Optional[str]:
+    if event_id is not None and str(event_id).strip():
+        return str(event_id).strip()[:160]
+    if isinstance(extra, dict):
+        for key in _EXTRA_EVENT_ID_KEYS:
+            val = extra.get(key)
+            if val is not None and str(val).strip():
+                return f"{key}:{str(val).strip()}"[:160]
+    return None
 
 
 async def notify_admins_about_error(
@@ -2083,6 +2291,7 @@ async def notify_admins_about_error(
     critical: bool = False,
     suppress_transient: bool = True,
     trace_id: Optional[str] = None,
+    event_id: Optional[str] = None,
 ) -> bool:
     """General admin error notification: full diagnostics in logs, plain-Russian card in Telegram.
 
@@ -2137,6 +2346,9 @@ async def notify_admins_about_error(
         else:
             logger.error("%s%s", " ".join(log_parts), tb_frames)
 
+        if is_critical and is_transient_tg:
+            note_telegram_network_error_if_active()
+
         # Suppress single benign / transient Telegram network errors for non-critical flows
         if suppress_transient and not is_critical:
             if is_benign_tg:
@@ -2152,14 +2364,30 @@ async def notify_admins_about_error(
                 )
 
         active_cooldown = cooldown or _default_admin_alert_cooldown
-        dedup_key = cooldown_key
-        if not dedup_key:
-            err_sig = type(exception).__name__ if exception is not None else (details or title)
-            dedup_key = f"{stage}:{provider}:{err_sig}"
+        err_sig = type(exception).__name__ if exception is not None else (details or title)
+        eff_event_id = _resolve_event_id(event_id, extra)
+        if is_critical and not _is_service_level_critical_stage(stage):
+            # Per-event deduplication for critical payments, refunds, paid delivery, crisis, and data-loss alerts:
+            # deduplicate retries of the SAME event, never independent events sharing an exception type.
+            if eff_event_id:
+                base_key = cooldown_key or f"{stage}:{provider}:{err_sig}"
+                has_exact_id = (
+                    base_key == eff_event_id
+                    or base_key.endswith(f":{eff_event_id}")
+                    or f":{eff_event_id}:" in base_key
+                )
+                dedup_key = base_key if has_exact_id else f"{base_key}:event:{eff_event_id}"
+            elif cooldown_key:
+                dedup_key = f"{cooldown_key}:uniq:{uuid.uuid4().hex}"
+            else:
+                dedup_key = f"critical:{stage}:{uuid.uuid4().hex}"
+        else:
+            dedup_key = cooldown_key or f"{stage}:{provider}:{err_sig}"
 
-        if not active_cooldown.can_send(dedup_key):
+        flight_key = f"notify:{id(active_cooldown)}:{dedup_key}"
+        if flight_key in _in_flight_alert_keys or not active_cooldown.can_send(dedup_key):
             active_cooldown.record_suppressed(dedup_key)
-            logger.debug("Admin notification throttled by cooldown: %s", dedup_key)
+            logger.debug("Admin notification throttled by cooldown/in-flight: %s", dedup_key)
             return False
 
         eff_provider = provider
@@ -2220,20 +2448,25 @@ async def notify_admins_about_error(
             tech_header="Для диагностики:",
         )
 
-        sent = await _dispatch_admin_alert_text(
-            bot,
-            admin_text,
-            alert_type="general_error",
-            metadata={
-                "title": title,
-                "provider": eff_provider,
-                "model": model,
-                "stage": stage,
-                "classification": classification,
-                "critical": is_critical,
-                "trace_id": eff_trace_id,
-            },
-        )
+        _in_flight_alert_keys.add(flight_key)
+        try:
+            sent = await _dispatch_admin_alert_text(
+                bot,
+                admin_text,
+                alert_type="general_error",
+                metadata={
+                    "title": title,
+                    "provider": eff_provider,
+                    "model": model,
+                    "stage": stage,
+                    "classification": classification,
+                    "critical": is_critical,
+                    "trace_id": eff_trace_id,
+                    "event_id": eff_event_id,
+                },
+            )
+        finally:
+            _in_flight_alert_keys.discard(flight_key)
         if sent:
             active_cooldown.mark_sent(dedup_key)
         return sent

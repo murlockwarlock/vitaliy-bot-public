@@ -32,6 +32,7 @@ from background_worker import (
     payment_monitor_worker,
     main_bot_reminder_worker,
     journal_reminder_worker,
+    telegram_network_recovery_worker,
 )
 from payment_integrity import (
     create_payment_durable_dispatcher,
@@ -102,15 +103,32 @@ async def handle_dispatcher_error(event: ErrorEvent, bot: Bot) -> bool:
     chat_id = None
     update_kind = "message"
     is_payment_update = False
+    payment_event_id = None
     if update_obj is not None:
-        if getattr(update_obj, "pre_checkout_query", None) is not None:
+        pcq = getattr(update_obj, "pre_checkout_query", None)
+        sp = getattr(getattr(update_obj, "message", None), "successful_payment", None)
+        if pcq is not None:
             is_payment_update = True
             update_kind = "payment"
-        elif getattr(getattr(update_obj, "message", None), "successful_payment", None) is not None:
+            pcq_id = getattr(pcq, "id", None)
+            if pcq_id:
+                payment_event_id = f"pcq:{pcq_id}"
+        elif sp is not None:
             is_payment_update = True
             update_kind = "payment"
+            chg_id = (
+                getattr(sp, "telegram_payment_charge_id", None)
+                or getattr(sp, "provider_payment_charge_id", None)
+            )
+            if chg_id:
+                payment_event_id = f"chg:{chg_id}"
         elif getattr(update_obj, "callback_query", None) is not None:
             update_kind = "callback"
+
+        if is_payment_update and not payment_event_id:
+            upd_id = getattr(update_obj, "update_id", None)
+            if upd_id is not None:
+                payment_event_id = f"upd:{upd_id}"
 
         for attr in ("message", "callback_query", "pre_checkout_query", "edited_message"):
             inner = getattr(update_obj, attr, None)
@@ -227,6 +245,14 @@ async def handle_dispatcher_error(event: ErrorEvent, bot: Bot) -> bool:
         )
 
     try:
+        if is_payment_update:
+            eff_cooldown_key = (
+                f"dispatcher:payment:{payment_event_id}:{type(exc).__name__}"
+                if payment_event_id
+                else None
+            )
+        else:
+            eff_cooldown_key = f"dispatcher:{stage}:{type(exc).__name__}"
         await notify_admins_about_error(
             bot=bot,
             title=title,
@@ -243,11 +269,13 @@ async def handle_dispatcher_error(event: ErrorEvent, bot: Bot) -> bool:
                 "method": method_name,
                 "update_kind": update_kind,
                 "trace_id": trace_id,
+                **({"payment_event_id": payment_event_id} if payment_event_id else {}),
             },
             include_traceback=False,
-            cooldown_key=f"dispatcher:{stage}:{type(exc).__name__}",
+            cooldown_key=eff_cooldown_key,
             critical=is_payment_update or is_tg_auth,
             trace_id=trace_id,
+            event_id=payment_event_id if is_payment_update else None,
         )
     except Exception:
         pass
@@ -328,6 +356,7 @@ async def main():
     _spawn_supervised_worker(lambda: followup_worker(bot), "followup_worker")
     _spawn_supervised_worker(lambda: journal_reminder_worker(bot), "journal_reminder_worker")
     _spawn_supervised_worker(lambda: ai_logs_retention_worker(bot), "ai_logs_retention_worker")
+    _spawn_supervised_worker(lambda: telegram_network_recovery_worker(bot), "telegram_network_recovery_worker")
 
     try:
         async with async_session_maker() as session:

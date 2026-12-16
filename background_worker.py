@@ -1141,3 +1141,24 @@ async def ai_logs_retention_worker(bot=None):
         except Exception as exc:
             logger.exception("AI logs retention worker error: %s", type(exc).__name__)
         await asyncio.sleep(86400)
+
+
+async def telegram_network_recovery_worker(bot=None):
+    """Periodically probe Telegram API via getMe while a network outage incident is active."""
+    from error_reporting import (
+        TELEGRAM_NETWORK_RECOVERY_PROBE_INTERVAL_SECONDS,
+        has_active_telegram_network_incident,
+        record_telegram_network_success,
+    )
+
+    interval = max(10, int(TELEGRAM_NETWORK_RECOVERY_PROBE_INTERVAL_SECONDS))
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            if bot is not None and has_active_telegram_network_incident():
+                await record_telegram_network_success(bot)
+            worker_heartbeat("telegram_network_recovery_worker")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Telegram network recovery worker error: %s", type(exc).__name__)
