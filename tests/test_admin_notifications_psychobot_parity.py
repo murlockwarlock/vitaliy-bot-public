@@ -708,14 +708,19 @@ class TestAdminNotificationsPsychoBotParity(unittest.IsolatedAsyncioTestCase):
     async def test_paid_quick_note_undelivered_sends_critical_alert_per_note(self):
         import ai_integration
         import journal_handlers
-        from database import JournalAiOperation, QuickNote, User, async_session_maker, init_db
+        from database import JournalAiOperation, PaymentConfig, QuickNote, User, async_session_maker, init_db
         from sqlalchemy import delete
 
         await init_db()
         uid = 9301101
         admin_id = 999999999
         now = msk_now()
+        prev_pay_mode = None
         async with async_session_maker() as session:
+            pay_cfg = await session.get(PaymentConfig, 1)
+            if pay_cfg is not None:
+                prev_pay_mode = pay_cfg.mode
+                pay_cfg.mode = "token"
             await session.execute(delete(JournalAiOperation).where(JournalAiOperation.user_id == uid))
             await session.execute(delete(QuickNote).where(QuickNote.user_id == uid))
             await session.execute(delete(User).where(User.id == uid))
@@ -784,6 +789,10 @@ class TestAdminNotificationsPsychoBotParity(unittest.IsolatedAsyncioTestCase):
             _assert_no_raw_jargon_or_leaks(self, paid_alerts[0], "Обычная спокойная мысль")
         finally:
             async with async_session_maker() as session:
+                if prev_pay_mode is not None:
+                    pay_cfg = await session.get(PaymentConfig, 1)
+                    if pay_cfg is not None:
+                        pay_cfg.mode = prev_pay_mode
                 await session.execute(delete(JournalAiOperation).where(JournalAiOperation.user_id == uid))
                 await session.execute(delete(QuickNote).where(QuickNote.user_id == uid))
                 await session.execute(delete(User).where(User.id == uid))

@@ -974,7 +974,6 @@ async def run_quick_note_ai_analysis(
     if not res.cached and not _last_send_delivered.get() and not _last_send_blocked.get():
         try:
             async with async_session_maker() as op_session:
-                from database import JournalAiOperation
                 charged_op = await op_session.scalar(
                     select(JournalAiOperation)
                     .where(
