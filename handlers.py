@@ -3012,6 +3012,8 @@ class UserActivityMiddleware(BaseMiddleware):
 
 _ai_start_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 _last_send_delivered: contextvars.ContextVar[bool] = contextvars.ContextVar("_last_send_delivered", default=True)
+_last_send_blocked: contextvars.ContextVar[bool] = contextvars.ContextVar("_last_send_blocked", default=False)
+_last_send_error: contextvars.ContextVar[BaseException | None] = contextvars.ContextVar("_last_send_error", default=None)
 
 
 async def _clear_event_message_reply_markup(event) -> None:
@@ -4904,7 +4906,13 @@ _last_refund_alert_delivered: contextvars.ContextVar[bool] = contextvars.Context
 )
 
 
-async def _refund_user_tokens_atomic(user_id: int, amount: float, *, bot: Bot | None = None) -> bool:
+async def _refund_user_tokens_atomic(
+    user_id: int,
+    amount: float,
+    *,
+    bot: Bot | None = None,
+    event_id: str | None = None,
+) -> bool:
     """Atomically refund `amount` tokens after an AI/media processing failure.
 
     Returns True when refund succeeded (or amount <= 0), False on DB error (after CRITICAL log & admin alert).
@@ -4951,32 +4959,97 @@ async def _refund_user_tokens_atomic(user_id: int, amount: float, *, bot: Bot | 
         )
         alert_delivered = False
         try:
+            trace_id = get_trace_id()
+            eff_event_id = event_id or (f"trace:{trace_id}" if trace_id and trace_id != "-" else None)
             alert_delivered = bool(
                 await notify_admins_about_error(
                     bot=bot,
                     title="Сбой автоматического возврата токенов",
                     stage="token_refund",
                     user_id=user_id,
-                    details=(
-                        f"Не удалось вернуть {refund_amount:g} токенов пользователю {user_id} "
-                        f"(error_type={type(exc).__name__}, trace_id={get_trace_id()}). "
-                        "Требуется ручная проверка."
+                    exception=exc,
+                    what_happened=(
+                        f"После сбоя не удалось автоматически вернуть {refund_amount:g} токенов "
+                        "на баланс пользователя."
+                    ),
+                    consequence="Токены пока не возвращены автоматически, баланс пользователя может быть занижен.",
+                    action=(
+                        "Требуется вмешательство администратора: проверьте историю операций пользователя "
+                        "в админке и при необходимости начислите токены вручную."
                     ),
                     extra={
                         "user_id": user_id,
                         "refund_amount": refund_amount,
                         "error_type": type(exc).__name__,
-                        "trace_id": get_trace_id(),
+                        "trace_id": trace_id,
+                        **({"event_id": eff_event_id} if eff_event_id else {}),
                     },
-                    classification_override="application_internal",
                     include_traceback=False,
-                    cooldown_key=f"token_refund:{user_id}:{type(exc).__name__}",
+                    cooldown_key=(f"token_refund:{user_id}:{eff_event_id}:{type(exc).__name__}" if eff_event_id else None),
+                    critical=True,
+                    trace_id=(trace_id if trace_id and trace_id != "-" else None),
+                    event_id=eff_event_id,
                 )
             )
         except Exception:
             alert_delivered = False
         _last_refund_alert_delivered.set(alert_delivered)
         return False
+
+
+def _build_message_event_id(message: Any, claim_key: Any = None) -> str | None:
+    msg_id = getattr(message, "message_id", None) if message is not None else None
+    chat_id = getattr(getattr(message, "chat", None), "id", None) if message is not None else None
+    if msg_id is not None and chat_id is not None:
+        return f"msg:{chat_id}:{msg_id}"
+    if isinstance(claim_key, tuple) and len(claim_key) >= 4:
+        return f"claim:{claim_key[0]}:{claim_key[2]}:{claim_key[3]}"
+    trace_id = get_trace_id()
+    return f"trace:{trace_id}" if trace_id and trace_id != "-" else None
+
+
+async def _handle_undelivered_paid_response(
+    bot: Bot | None,
+    *,
+    user_id: int,
+    debited_tokens: float,
+    message: Any,
+    claim_key: Any = None,
+) -> bool:
+    """Refund debited tokens when a paid AI answer was not delivered, preserving critical per-event alerts."""
+    ev_id = _build_message_event_id(message, claim_key)
+    refund_ok = await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot, event_id=ev_id)
+    if refund_ok and not _last_send_blocked.get():
+        send_exc = _last_send_error.get()
+        try:
+            await notify_admins_about_error(
+                bot=bot,
+                title="Не удалось доставить оплаченный ответ",
+                stage="paid_delivery",
+                user_id=user_id,
+                exception=send_exc if isinstance(send_exc, Exception) else None,
+                what_happened=(
+                    f"Сгенерированный оплаченный ответ не удалось отправить пользователю в Telegram. "
+                    f"Списанные токены ({debited_tokens:g}) возвращены на баланс автоматически."
+                ),
+                consequence="Токены клиента не потеряны и ответ сохранён в истории диалога, но в чат он не пришёл.",
+                action=(
+                    "При единичном случае срочных действий не требуется — клиент может повторить запрос. "
+                    "При повторении проверьте связь с Telegram и передайте разработчику номер события."
+                ),
+                extra={
+                    "user_id": user_id,
+                    "refunded_tokens": debited_tokens,
+                    **({"event_id": f"paid_delivery:{ev_id}"} if ev_id else {}),
+                },
+                include_traceback=False,
+                cooldown_key=(f"paid_delivery:{ev_id}" if ev_id else None),
+                critical=True,
+                event_id=(f"paid_delivery:{ev_id}" if ev_id else None),
+            )
+        except Exception:
+            pass
+    return refund_ok
 
 
 def _format_refund_notice(
@@ -5314,6 +5387,8 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                         snapshot.user_id, snapshot.topic_slug, snapshot.dialogue_id
                     )
                     _last_send_delivered.set(True)
+                    _last_send_blocked.set(False)
+                    _last_send_error.set(None)
                     await send_ai_response(
                         message.chat.id,
                         response_text,
@@ -5325,7 +5400,13 @@ async def process_chat_photo(message: Message, bot: Bot, state: FSMContext | Non
                     if _last_send_delivered.get():
                         debited_tokens = 0.0
                     elif debited_tokens > 0:
-                        await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                        await _handle_undelivered_paid_response(
+                            bot,
+                            user_id=user_id,
+                            debited_tokens=debited_tokens,
+                            message=message,
+                            claim_key=claim_key,
+                        )
                         debited_tokens = 0.0
                 except Exception:
                     if crisis_was_detected_in_turn(user_id):
@@ -5598,6 +5679,8 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                         snapshot.user_id, snapshot.topic_slug, snapshot.dialogue_id
                     )
                     _last_send_delivered.set(True)
+                    _last_send_blocked.set(False)
+                    _last_send_error.set(None)
                     await send_ai_response(
                         message.chat.id,
                         response_text,
@@ -5609,7 +5692,13 @@ async def process_chat_audio(message: Message, bot: Bot, state: FSMContext | Non
                     if _last_send_delivered.get():
                         debited_tokens = 0.0
                     elif debited_tokens > 0:
-                        await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                        await _handle_undelivered_paid_response(
+                            bot,
+                            user_id=user_id,
+                            debited_tokens=debited_tokens,
+                            message=message,
+                            claim_key=claim_key,
+                        )
                         debited_tokens = 0.0
                 except Exception as exc:
                     if crisis_was_detected_in_turn(user_id) or user_in_crisis:
@@ -5924,6 +6013,8 @@ async def _process_chat_messages(
             )
             if response_text:
                 _last_send_delivered.set(True)
+                _last_send_blocked.set(False)
+                _last_send_error.set(None)
                 await send_ai_response(
                     message.chat.id,
                     response_text,
@@ -5935,7 +6026,13 @@ async def _process_chat_messages(
                 if _last_send_delivered.get():
                     debited_tokens = 0.0
                 elif debited_tokens > 0:
-                    await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
+                    await _handle_undelivered_paid_response(
+                        bot,
+                        user_id=user_id,
+                        debited_tokens=debited_tokens,
+                        message=message,
+                        claim_key=claim_key,
+                    )
                     debited_tokens = 0.0
             elif debited_tokens > 0:
                 await _refund_user_tokens_atomic(user_id, debited_tokens, bot=bot)
@@ -10305,6 +10402,17 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
     chunks = split_html_message(html_text, 4090)
     last_message = None
     delivered_count = 0
+    _last_send_blocked.set(False)
+    _last_send_error.set(None)
+
+    async def _record_send_failure(err: BaseException) -> None:
+        _last_send_error.set(err)
+        try:
+            from error_reporting import is_transient_telegram_network_error, record_telegram_network_error
+            if is_transient_telegram_network_error(err):
+                await record_telegram_network_error(bot, err, stage="send_message", method_name="SendMessage")
+        except Exception:
+            pass
 
     for i, chunk in enumerate(chunks):
         markup = reply_markup if i == len(chunks) - 1 else None
@@ -10316,6 +10424,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
             last_message = await _send_chunk(chunk, mode='HTML')
             delivered_count += 1
         except TelegramForbiddenError:
+            _last_send_blocked.set(True)
             logger.info(
                 "Delivery skipped: user blocked bot chat_id=%s trace_id=%s",
                 chat_id,
@@ -10335,6 +10444,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                 last_message = await _send_chunk(chunk, mode='HTML')
                 delivered_count += 1
             except TelegramForbiddenError:
+                _last_send_blocked.set(True)
                 logger.info("Delivery skipped after retry: user blocked bot chat_id=%s", chat_id)
                 break
             except Exception as retry_exc:
@@ -10344,6 +10454,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                     type(retry_exc).__name__,
                     get_trace_id(),
                 )
+                await _record_send_failure(retry_exc)
         except TelegramBadRequest:
             # HTML сломан в текущем чанке — снимаем теги именно с него без рассинхрона индексов
             try:
@@ -10352,6 +10463,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                 last_message = await _send_chunk(plain_chunk[:4090], mode=None)
                 delivered_count += 1
             except TelegramForbiddenError:
+                _last_send_blocked.set(True)
                 logger.info("Delivery skipped (plain fallback): user blocked bot chat_id=%s", chat_id)
                 break
             except Exception as e:
@@ -10361,6 +10473,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                     type(e).__name__,
                     get_trace_id(),
                 )
+                await _record_send_failure(e)
         except Exception as e:
             logger.error(
                 "General send error chat_id=%s error_type=%s trace_id=%s",
@@ -10368,6 +10481,7 @@ async def send_safe_response(chat_id, text, bot, reply_markup=None):
                 type(e).__name__,
                 get_trace_id(),
             )
+            await _record_send_failure(e)
 
         if i < len(chunks) - 1:
             await asyncio.sleep(0.3)
@@ -11895,10 +12009,25 @@ async def process_payment_invoice(callback: CallbackQuery, state: FSMContext, bo
             )
             if "PAYMENT_PROVIDER_INVALID" in error_text:
                 await callback.message.answer("⚠️ Извини, платёжная система временно недоступна. Администратор уже уведомлён.")
+                from error_reporting import format_admin_alert_card
+                prov_name = (provider.name or "не указан").strip()
+                alert_msg = format_admin_alert_card(
+                    icon="🚨",
+                    title="Ошибка настройки приёма оплат",
+                    operation="Создание счёта Telegram Pay",
+                    what_happened=(
+                        f"Платёжный провайдер «{prov_name}» отклонил токен оплаты "
+                        "(токен недействителен, устарел или указан с ошибкой)."
+                    ),
+                    consequence="Клиенты сейчас не могут создать счёт и оплатить этим способом. Деньги не списывались.",
+                    action=(
+                        "Требуется вмешательство администратора: откройте настройки платежей в админке бота "
+                        "и обновите платёжный токен провайдера."
+                    ),
+                )
                 for owner_id in OWNER_IDS:
                     try:
-                        safe_prov = html.escape(provider.name or "")
-                        await bot.send_message(owner_id, f"🚨 <b>КРИТИЧЕСКАЯ ОШИБКА ОПЛАТЫ!</b>\n\nПровайдер: {safe_prov}\nОшибка: Неверный токен (PAYMENT_PROVIDER_INVALID).\n\nЗамените токен в настройках!", parse_mode='HTML')
+                        await bot.send_message(owner_id, alert_msg, parse_mode='HTML')
                     except Exception:
                         pass
             else:
@@ -12099,10 +12228,11 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery, bot: Bot):
             pass
         await _notify_admins_telegram_reconciliation(
             bot,
-            "Ошибка проверки счёта Telegram Pay (pre_checkout)",
-            f"Клиент ID: <code>{getattr(getattr(pre_checkout_query, 'from_user', None), 'id', None)}</code>\n"
-            f"Ошибка: <code>{html.escape(str(exc)[:250])}</code>\n"
-            "Списание у клиента было отменено до оплаты.",
+            "Ошибка проверки счёта Telegram Pay",
+            f"• Клиент ID: <code>{getattr(getattr(pre_checkout_query, 'from_user', None), 'id', None)}</code>\n"
+            f"• Что произошло: при проверке счёта перед оплатой произошла техническая ошибка.\n"
+            f"• Последствия: списание у клиента было отменено до оплаты, деньги не списаны.\n"
+            f"• Что делать: если ошибка повторяется — передайте разработчику номер события <code>{html.escape(get_trace_id())}</code>.",
         )
 
 
@@ -12218,9 +12348,10 @@ async def _execute_telegram_payment_event(
                 await _notify_admins_telegram_reconciliation(
                     bot,
                     "Заблокирована повторная активация возвращённого платежа Telegram Pay",
-                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                    f"• Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
-                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Номер платежа: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>\n\n"
+                    "По этому платежу ранее был оформлен возврат, поэтому доступ повторно не выдавался.",
                 )
                 return "reconciliation"
             payments_logger.info(
@@ -12258,9 +12389,10 @@ async def _execute_telegram_payment_event(
             await _notify_admins_telegram_reconciliation(
                 bot,
                 "Заблокирована повторная активация возвращённого платежа Telegram Pay",
-                f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                f"• Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
-                f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                f"• Номер платежа: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>\n\n"
+                "По этому платежу ранее был оформлен возврат, поэтому доступ повторно не выдавался.",
             )
             return "reconciliation"
 
@@ -12511,10 +12643,11 @@ async def _execute_telegram_payment_event(
                 await _notify_admins_telegram_reconciliation(
                     bot,
                     "Заблокирована повторная активация возвращённого платежа Telegram Pay",
-                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                    f"• Intent: <code>{token}</code>\n"
-                    f"• Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
-                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Заказ: <code>{token}</code>\n"
+                    f"• Номер платежа: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>\n\n"
+                    "По этому платежу ранее был оформлен возврат, поэтому доступ повторно не выдавался.",
                 )
                 return "reconciliation"
 
@@ -12549,10 +12682,11 @@ async def _execute_telegram_payment_event(
                 await _notify_admins_telegram_reconciliation(
                     bot,
                     "Сверка Telegram Pay: повторная оплата оплаченного заказа",
-                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                    f"• Intent: <code>{fresh_intent.token}</code>\n"
-                    f"• Новый Charge ID: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
-                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>",
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Заказ: <code>{fresh_intent.token}</code>\n"
+                    f"• Новый номер платежа: <code>{html.escape(tg_charge_id or prov_charge_id)}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency or 'RUB')}</b>\n\n"
+                    "Откройте «Подписки и оплата → Сверка платежей» для проверки и решения.",
                 )
                 return "reconciliation"
 
@@ -12693,9 +12827,10 @@ async def _execute_telegram_payment_event(
                 await _notify_admins_telegram_reconciliation(
                     bot,
                     "Сверка Telegram Pay: пользователь не найден при пополнении",
-                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                    f"• User ID: <code>{payload_uid}</code>\n"
-                    f"• Сумма: <b>{amount_rub:.2f} RUB</b>",
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Клиент ID: <code>{payload_uid}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} RUB</b>\n\n"
+                    "Откройте «Подписки и оплата → Сверка платежей» для проверки.",
                 )
                 return "reconciliation"
 
@@ -12791,10 +12926,11 @@ async def _execute_telegram_payment_event(
                 await session.commit()
                 await _notify_admins_telegram_reconciliation(
                     bot,
-                    "Сверка Telegram Pay: некорректный legacy sub платёж",
-                    f"• Reconciliation ID: <code>{rec_ev.id if rec_ev else '-'}</code>\n"
-                    f"• Payload: <code>{html.escape(payload)}</code>\n"
-                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>",
+                    "Сверка Telegram Pay: некорректные данные платежа подписки",
+                    f"• Запись в сверке: #<code>{rec_ev.id if rec_ev else '-'}</code>\n"
+                    f"• Сумма: <b>{amount_rub:.2f} {html.escape(currency)}</b>\n\n"
+                    "Платёж поступил в устаревшем или неполном формате, доступ автоматически не выдавался. "
+                    "Откройте «Подписки и оплата → Сверка платежей» для проверки.",
                 )
                 return "reconciliation"
 
@@ -15189,7 +15325,7 @@ async def sub_toggle_renewal(callback: CallbackQuery, bot: Bot):
                         f"• Тариф: {plan_name_safe}\n"
                         f"• ID подписки Prodamus: <code>{html.escape(str(user_sub.prodamus_subscription_id))}</code>\n"
                         f"• Профиль Prodamus: <code>{html.escape(str(user_sub.prodamus_profile_id or 'не указан'))}</code>\n"
-                        f"• Ответ Prodamus: <code>{html.escape(str(details)[:300])}</code>"
+                        f"• Ответ Prodamus: <code>{html.escape(sanitize_secret_values(str(details))[:250])}</code>"
                     )
                 else:
                     user_sub.auto_renewal = False

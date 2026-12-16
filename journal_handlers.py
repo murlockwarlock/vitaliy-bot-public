@@ -966,7 +966,56 @@ async def run_quick_note_ai_analysis(
     )
 
     reply_markup = None if crisis_now else quick_note_ai_result_keyboard(note.id, asst_msg_id)
+    from handlers import _last_send_blocked, _last_send_delivered, _last_send_error
+    _last_send_delivered.set(True)
+    _last_send_blocked.set(False)
+    _last_send_error.set(None)
     await send_safe_response(chat_id, res.text, bot, reply_markup)
+    if not res.cached and not _last_send_delivered.get() and not _last_send_blocked.get():
+        try:
+            async with async_session_maker() as op_session:
+                charged_op = await op_session.scalar(
+                    select(JournalAiOperation)
+                    .where(
+                        JournalAiOperation.user_id == user_id,
+                        JournalAiOperation.operation_key.like(f"quick_note_ai:{note.id}:%"),
+                        JournalAiOperation.token_cost > 0,
+                        JournalAiOperation.charged_at.is_not(None),
+                        JournalAiOperation.refunded_at.is_(None),
+                    )
+                    .order_by(JournalAiOperation.id.desc())
+                    .limit(1)
+                )
+            if charged_op is not None:
+                from error_reporting import notify_admins_about_error
+                send_exc = _last_send_error.get()
+                await notify_admins_about_error(
+                    bot=bot,
+                    title="Не удалось доставить оплаченный ответ",
+                    stage="paid_delivery",
+                    operation_label="Анализ быстрой заметки",
+                    user_id=user_id,
+                    exception=send_exc if isinstance(send_exc, Exception) else None,
+                    what_happened=(
+                        f"Оплаченный разбор быстрой заметки не удалось отправить пользователю в Telegram "
+                        f"(списано {charged_op.token_cost:g} токенов)."
+                    ),
+                    consequence=(
+                        "Разбор сохранён в истории диалога, но в чат не пришёл; "
+                        "автоматический возврат токенов для этого шага не выполнялся."
+                    ),
+                    action=(
+                        "Проверьте связь с Telegram; при обращении клиента проверьте запись "
+                        "или начислите токены вручную."
+                    ),
+                    extra={"user_id": user_id, "operation_key": charged_op.operation_key},
+                    include_traceback=False,
+                    cooldown_key=f"paid_delivery:quick_note:{note.id}",
+                    critical=True,
+                    event_id=f"paid_delivery:quick_note:{note.id}",
+                )
+        except Exception:
+            logger.warning("Failed to dispatch paid quick-note delivery alert note_id=%s", note.id)
     if crisis_now:
         await send_crisis_contacts_if_active(bot, user_id, chat_id)
 
